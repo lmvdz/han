@@ -232,6 +232,8 @@ pub fn fake_driver(script: &Path) -> DriverConfig {
         strict_mode: None,
         auto_mode: None,
         session_log_dir: None,
+        toolset: han_mcp::Toolset::Team,
+        system_prompt: None,
     }
 }
 

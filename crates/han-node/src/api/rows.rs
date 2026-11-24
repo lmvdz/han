@@ -148,6 +148,9 @@ pub enum SandboxBackend {
     Bwrap,
     /// No sandbox.
     None,
+    /// The cloud instance the host runs in is the sandbox (a gVisor sandbox on Agent37, with the provider's
+    /// egress allow-list): the agent runs unconfined inside an instance that holds only this session.
+    Instance,
 }
 
 /// Whether the sandbox's gates are enforced or only advisory.

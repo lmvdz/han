@@ -892,6 +892,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
                 SandboxBackend::Mxc => "mxc",
                 SandboxBackend::Bwrap => "bubblewrap",
                 SandboxBackend::None => "none",
+                SandboxBackend::Instance => "cloud instance",
             };
             let fidelity = if sb.fidelity == Fidelity::Advisory {
                 "advisory"

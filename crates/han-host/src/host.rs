@@ -279,6 +279,8 @@ struct Shared {
     failure: Mutex<Option<String>>,
     /// The `land` finish flow, when the spec turns it on.
     land: Option<Arc<crate::land::Flow>>,
+    /// The person's node, when the session is the person's front door (its tools work there).
+    front_door: Option<crate::front_door::FrontDoor>,
     /// A turn is running: the agent is in the workspace.
     busy: AtomicBool,
 }
@@ -805,7 +807,30 @@ impl HostBridge for Bridge {
     }
 
     fn node(&self) -> Arc<dyn NodeApi> {
-        Arc::new(AgentApi(Arc::clone(&self.0.api)))
+        let api = self
+            .0
+            .front_door
+            .as_ref()
+            .map_or(&self.0.api, |f| &f.api);
+        Arc::new(AgentApi(Arc::clone(api)))
+    }
+
+    fn toolset(&self) -> han_mcp::Toolset {
+        self.0.cfg.driver.toolset
+    }
+
+    fn own_cards(&self) -> BoxFuture<'_, Result<Vec<han_mcp::CardView>, String>> {
+        let cards = self
+            .0
+            .front_door
+            .as_ref()
+            .and_then(|f| f.cards.clone());
+        Box::pin(async move {
+            match cards {
+                Some(path) => crate::front_door::read_cards(&path),
+                None => Err("no cards file was given to this front door".to_owned()),
+            }
+        })
     }
 
     fn space(&self) -> String {
@@ -914,6 +939,9 @@ pub struct HostDeps {
     /// Test only: changes the session's proxy configuration after the host has made it (to reach a mock
     /// provider on loopback, or to trust its certificate). A real session leaves it `None`.
     pub proxy_hook: Option<ProxyHook>,
+    /// The person's node, for a session of a front-door driver ([`han_mcp::Toolset::FrontDoor`]): its tools work
+    /// there and its turns come from the person's `Talk` view. `None` for every other session.
+    pub front_door: Option<crate::front_door::FrontDoor>,
 }
 
 /// A change to a session's [`ProxyConfig`], injected by a test.
@@ -1223,6 +1251,11 @@ async fn run_opened(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(SessionState, Option<String>, Option<String>), HostError> {
     let api = deps.api.clone();
+    if cfg.driver.toolset == han_mcp::Toolset::FrontDoor && deps.front_door.is_none() {
+        return Err(HostError::Agent(
+            "a front-door driver needs the person's node: its host endpoint".into(),
+        ));
+    }
     let narrowed;
     let cfg = match narrowed_budget(cfg, api.as_ref(), task.as_ref().map(|t| t.0.as_str())).await {
         Some(budget) => {
@@ -1322,6 +1355,14 @@ async fn run_opened(
         charged: Mutex::new(0),
         failure: Mutex::new(None),
         land,
+        // Everything the front door's tools send the person's node is masked like the rest (SR-52).
+        front_door: deps
+            .front_door
+            .clone()
+            .map(|f| crate::front_door::FrontDoor {
+                api: Arc::new(MaskedApi::new(f.api, masker.clone())),
+                cards: f.cards,
+            }),
         busy: AtomicBool::new(false),
     });
 
@@ -1564,7 +1605,7 @@ async fn run_opened(
             space: cfg.space.clone(),
             seq: 0,
         };
-        let text = r24::task_prompt(external.as_deref(), task_id);
+        let text = with_preamble(cfg, r24::task_prompt(external.as_deref(), task_id));
         let data = r24::task_data(ask.as_deref(), &r24::data_id());
         state = turn(
             &shared,
@@ -1579,7 +1620,26 @@ async fn run_opened(
         if let Some(m) = &mirror {
             m.rescan();
         }
+    } else if shared.front_door.is_some() {
+        let driver = Driver {
+            author: cfg.agent.clone(),
+            kind: DriverKind::Host,
+            space: cfg.space.clone(),
+            seq: 0,
+        };
+        let text = with_preamble(cfg, crate::front_door::KICKOFF.to_owned());
+        state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
     }
+
+    // A front door's turns come from the person's `Talk` view: new or changed messages, by id only (R-24).
+    let mut talk = shared
+        .front_door
+        .as_ref()
+        .map(|f| f.api.view(crate::front_door::talk_query()));
+    let mut talk_mirror = ViewMirror::new();
+    let mut attention = crate::front_door::Attention::default();
+    let mut next_talk_turn = tokio::time::Instant::now();
+    let mut reopen_talk = tokio::time::Instant::now();
 
     let mut steer_tick = tokio::time::interval(LAND_POLL);
     steer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1589,6 +1649,41 @@ async fn run_opened(
         }
         tokio::select! {
             _ = stop.changed() => break,
+            ev = next_event(&mut talk), if talk.is_some() => match ev {
+                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
+                    talk_mirror.apply(ev);
+                    if talk_mirror.needs_resync() {
+                        talk = None;
+                        reopen_talk = tokio::time::Instant::now();
+                    } else {
+                        attention.update(&talk_mirror.rows());
+                    }
+                }
+                // the view failed, lagged or ended: open it again shortly
+                _ => {
+                    talk = None;
+                    talk_mirror = ViewMirror::new();
+                    reopen_talk = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
+                }
+            },
+            _ = tokio::time::sleep_until(reopen_talk), if talk.is_none() && shared.front_door.is_some() => {
+                talk_mirror = ViewMirror::new();
+                talk = shared
+                    .front_door
+                    .as_ref()
+                    .map(|f| f.api.view(crate::front_door::talk_query()));
+            }
+            _ = tokio::time::sleep_until(next_talk_turn), if attention.has_pending() => {
+                let driver = Driver {
+                    author: cfg.agent.clone(),
+                    kind: DriverKind::Host,
+                    space: cfg.space.clone(),
+                    seq: 0,
+                };
+                let text = attention.take_turn();
+                state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
+                next_talk_turn = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
+            }
             // Between turns only: this arm runs when no turn does, so a rejection that arrives during a turn
             // waits for its end.
             _ = steer_tick.tick(), if shared.land.is_some() => {
@@ -1982,6 +2077,22 @@ async fn land_settle(shared: &Arc<Shared>) -> Option<String> {
 
 fn shared_bridge(shared: &Arc<Shared>) -> Arc<dyn HostBridge> {
     Arc::new(Bridge(shared.clone()))
+}
+
+/// The driver's standing instructions (its `system_prompt`, the host's own text) before a turn's text.
+fn with_preamble(cfg: &HostConfig, text: String) -> String {
+    match &cfg.driver.system_prompt {
+        Some(p) if !p.trim().is_empty() => format!("{}\n\n{text}", p.trim_end()),
+        _ => text,
+    }
+}
+
+/// The next event of a view that may be closed; a closed one never yields (its arm is off then).
+async fn next_event(view: &mut Option<ViewStream>) -> Option<ViewEvent> {
+    match view {
+        Some(v) => v.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn turn(

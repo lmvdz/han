@@ -1,6 +1,6 @@
 [package]
 name = "han-mcp"
-description = "HAN agent tools over MCP (rmcp): propose, the only route out of the sandbox, and team.sessions, team.who_is_on, team.read and team.overlaps over the node API, every answer a data envelope."
+description = "HAN agent tools over MCP (rmcp): propose, the only route out of the sandbox, and team.sessions, team.who_is_on, team.read and team.overlaps over the node API, every answer a data envelope; and the person's front door (talk, quotes, holds, work sessions) over the person's node as an agent's connection."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,3 +21,10 @@ workspace = true
 [dev-dependencies]
 rmcp = { version = "=3.5.1", features = ["client", "server"] }
 tokio = { workspace = true, features = ["test-util"] }
+# The front-door tests run against in-process nodes (crates/han-node/tests/common) with a credits ledger.
+han-core.workspace = true
+han-net.workspace = true
+han-node = { path = "../han-node", version = "0.1.0" }
+han-pay = { path = "../han-pay", version = "0.1.0" }
+han-presence = { path = "../han-presence", version = "0.1.0", features = ["test-doubles"] }
+han-seq.workspace = true

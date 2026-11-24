@@ -19,6 +19,7 @@
 
 pub mod acp;
 pub mod driver;
+pub mod front_door;
 pub mod glue;
 pub mod host;
 pub mod items;

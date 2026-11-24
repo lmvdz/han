@@ -28,6 +28,8 @@ mod model;
 #[cfg(feature = "runtime")]
 mod node;
 #[cfg(feature = "runtime")]
+mod pay;
+#[cfg(feature = "runtime")]
 pub mod presence;
 #[cfg(feature = "runtime")]
 mod retry;
@@ -44,6 +46,8 @@ pub mod views;
 
 #[cfg(feature = "runtime")]
 pub use node::{Freshness, Node, NodeConfig, NodeParts};
+#[cfg(feature = "runtime")]
+pub use pay::Credits;
 #[cfg(feature = "runtime")]
 pub use sync::{ServerKeys, StaticKeys, WellKnownKeys};
 #[cfg(feature = "runtime")]

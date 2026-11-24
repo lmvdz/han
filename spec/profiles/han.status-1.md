@@ -30,7 +30,7 @@ One item that says where a live session is, as its host sees it. It feeds the bo
 | `step`, `tool`, `plan` | the current step (at most 256 characters), the tool in use (at most 128), the plan with what is done (at most 64 items, each `text` at most 256 characters) |
 | `files` | the files changed so far, with changed line ranges `[start, len]` against `base` |
 | `tests`, `tokens` | test counts, token use and cost (in the space budget's unit, if any) |
-| `sandbox` | the session's sandbox backend as its host names it (for example `mxc`, `bwrap`, `seatbelt`, `wsl2`), at most 64 characters, or `none` (architecture.md §8.4, SR-34) |
+| `sandbox` | the session's sandbox backend as its host names it (for example `mxc`, `bwrap`, `seatbelt`, `wsl2`, or `instance` when a cloud instance holding only the session is the sandbox), at most 64 characters, or `none` (architecture.md §8.4, SR-34) |
 | `gate` | the host's gate fidelity: `every_call` when it sees every tool call, `prompt_only` when it sees only the calls the harness asks about (§8.4, SR-34) |
 | `seq` | a counter per session, starting at 1, one more on every item |
 | `at` | the host's Time when it made the item (informational) |

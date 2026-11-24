@@ -11,9 +11,17 @@
 //! Every implementation must keep instances from reaching each other, the host and private networks, whatever
 //! their egress list says ([`contract`] checks what can be checked from outside). [`agent37::Agent37`] is the
 //! hosted implementation.
+//!
+//! On top of the contract, [`roles`] says what each of a person's instances is (its template, egress,
+//! environment and start script, with no credential where none belongs) and [`orchestrate`] brings them up and
+//! down over any provider (docs/cloud.md).
 
 pub mod agent37;
 pub mod contract;
+#[cfg(any(test, feature = "memory"))]
+pub mod memory;
+pub mod orchestrate;
+pub mod roles;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -63,6 +71,21 @@ pub struct InstanceSpec {
     pub env: BTreeMap<String, String>,
     /// Egress.
     pub network: Network,
+    /// One-time spending headroom of the instance's own token for the provider's managed services (its model
+    /// router), in millionths of a dollar. `None` (or 0) lets the instance spend nothing.
+    pub budget_micros: Option<u64>,
+    /// Ports to serve at public HTTPS URLs (no credential: the service on the port authenticates).
+    pub public_ports: Vec<PublicPort>,
+}
+
+/// A port of an instance served at a public URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicPort {
+    /// The port in the instance.
+    pub port: u16,
+    /// A readable, stable host name prefix (`web` makes `web-<instance>`); `None` lets the provider pick an
+    /// unguessable one.
+    pub prefix: Option<String>,
 }
 
 impl InstanceSpec {
@@ -78,6 +101,17 @@ impl InstanceSpec {
             image: None,
             env: BTreeMap::new(),
             network,
+            budget_micros: None,
+            public_ports: Vec::new(),
+        }
+    }
+
+    /// A small sandbox created from the workspace template `template` (an image registered once with the
+    /// provider, such as [`roles::TEMPLATE`]).
+    pub fn from_template(name: &str, template: &str, network: Network) -> Self {
+        InstanceSpec {
+            image: Some(template.to_owned()),
+            ..InstanceSpec::sandbox(name, network)
         }
     }
 }
@@ -89,6 +123,9 @@ pub struct Instance {
     pub id: String,
     /// `provisioning`, `running`, `sleeping`, `stopped`, `failed` or the provider's own word.
     pub status: String,
+    /// The public URL of each public port, when the provider reported it.
+    #[serde(default)]
+    pub public_urls: BTreeMap<u16, String>,
 }
 
 /// How to run a command.

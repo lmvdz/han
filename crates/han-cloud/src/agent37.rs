@@ -103,9 +103,53 @@ fn instance(v: &Value) -> Result<Instance, CloudError> {
         (Some(id), Some(status)) => Ok(Instance {
             id: id.to_owned(),
             status: status.to_owned(),
+            public_urls: v["public_ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    let port = u16::try_from(p["port"].as_u64()?).ok()?;
+                    Some((port, p["url"].as_str()?.to_owned()))
+                })
+                .collect(),
         }),
         _ => Err(io(format!("not an instance: {v}"))),
     }
+}
+
+/// The body of `POST /v1/instances` for `spec`.
+fn create_body(spec: &InstanceSpec) -> Value {
+    let mut resources = json!({ "cpu": spec.cpu, "memory": spec.memory_gb });
+    if let Some(d) = spec.disk_gb {
+        resources["disk"] = json!(d);
+    }
+    let mut body = json!({
+        "name": spec.name,
+        "region": spec.region,
+        "resources": resources,
+        "env": spec.env,
+        "network": network_json(&spec.network),
+    });
+    if spec.isolation == Isolation::Vm {
+        body["type"] = json!("vm");
+    }
+    if let Some(t) = &spec.image {
+        body["template"] = json!(t);
+    }
+    if let Some(credit) = spec.budget_micros.filter(|c| *c > 0) {
+        body["budget"] = json!({ "credit_micros": credit });
+    }
+    if !spec.public_ports.is_empty() {
+        body["public_ports"] = spec
+            .public_ports
+            .iter()
+            .map(|p| match &p.prefix {
+                Some(prefix) => json!({ "port": p.port, "prefix": prefix }),
+                None => json!({ "port": p.port }),
+            })
+            .collect();
+    }
+    body
 }
 
 impl ComputeProvider for Agent37 {
@@ -114,24 +158,7 @@ impl ComputeProvider for Agent37 {
     }
 
     async fn create(&self, spec: &InstanceSpec) -> Result<Instance, CloudError> {
-        let mut resources = json!({ "cpu": spec.cpu, "memory": spec.memory_gb });
-        if let Some(d) = spec.disk_gb {
-            resources["disk"] = json!(d);
-        }
-        let mut body = json!({
-            "name": spec.name,
-            "region": spec.region,
-            "resources": resources,
-            "env": spec.env,
-            "network": network_json(&spec.network),
-        });
-        if spec.isolation == Isolation::Vm {
-            body["type"] = json!("vm");
-        }
-        if let Some(t) = &spec.image {
-            body["template"] = json!(t);
-        }
-        instance(&self.api(Method::POST, "", Some(body)).await?)
+        instance(&self.api(Method::POST, "", Some(create_body(spec))).await?)
     }
 
     async fn get(&self, id: &str) -> Result<Instance, CloudError> {
@@ -199,5 +226,39 @@ impl ComputeProvider for Agent37 {
         self.api(Method::DELETE, &format!("/{id}"), None)
             .await
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PublicPort;
+
+    #[test]
+    fn a_create_carries_budget_ports_and_template_and_reads_public_urls() {
+        let mut spec = InstanceSpec::from_template(
+            "han-person-lars",
+            "han",
+            Network::Allow(vec!["relay.example".into()]),
+        );
+        spec.budget_micros = Some(2_000_000);
+        spec.public_ports = vec![PublicPort {
+            port: 8080,
+            prefix: Some("web".into()),
+        }];
+        let body = create_body(&spec);
+        assert_eq!(body["template"], "han");
+        assert_eq!(body["budget"]["credit_micros"], 2_000_000);
+        assert_eq!(body["public_ports"][0]["prefix"], "web");
+        assert_eq!(body["network"]["allow"][0], "relay.example");
+        // no budget and no ports: neither member is sent
+        let plain = create_body(&InstanceSpec::sandbox("s", Network::DenyAll));
+        assert!(plain.get("budget").is_none() && plain.get("public_ports").is_none());
+        let made = instance(&json!({
+            "id": "ab12", "status": "running",
+            "public_ports": [{"port": 8080, "url": "https://web-ab12.agent37.app"}]
+        }))
+        .unwrap();
+        assert_eq!(made.public_urls[&8080], "https://web-ab12.agent37.app");
     }
 }

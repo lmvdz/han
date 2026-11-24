@@ -69,8 +69,8 @@ pub use journal::{EntryKind, GENESIS, JournalEntry, JournalHead};
 pub use ledger::{CreditsLedger, HoldRequest, LedgerConfig, LedgerRail};
 pub use service::{CreditsService, ServiceConfig};
 
-/// The ALPN a transport for [`CreditsService`] and [`CreditsClient`] speaks.
-pub const PAY_ALPN: &[u8] = b"han-pay/1";
+/// The ALPN a transport for [`CreditsService`] and [`CreditsClient`] speaks (`han_net::IrohTransport::pay`).
+pub const PAY_ALPN: &[u8] = han_net::PAY_ALPN;
 
 /// The credits ledger's default currency code.
 pub const CREDITS_CURRENCY: &str = "XHC";

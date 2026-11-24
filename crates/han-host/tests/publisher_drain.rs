@@ -133,6 +133,7 @@ async fn the_final_message_arrives_through_a_slow_node_after_stop() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));

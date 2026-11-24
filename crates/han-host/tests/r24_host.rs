@@ -121,6 +121,7 @@ async fn steering_a_guarded_agent_runs_strict_and_taints_it() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));

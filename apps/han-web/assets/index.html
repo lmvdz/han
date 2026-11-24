@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#14181f">
+<title>HAN</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <h1>HAN</h1>
+  <span id="me" class="me"></span>
+  <nav id="nav" hidden>
+    <button id="open-contacts" type="button">Contacts</button>
+    <button id="open-invite" type="button">Invite</button>
+    <button id="sign-out" type="button" class="quiet">Sign out</button>
+  </nav>
+</header>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<main id="gate" class="gate" hidden>
+  <section class="card">
+    <h2>Sign in</h2>
+    <p>Use the passkey of this HAN node.</p>
+    <button id="sign-in" type="button" class="primary">Sign in with passkey</button>
+  </section>
+  <section id="setup" class="card" hidden>
+    <h2>First time here?</h2>
+    <p>Add your passkey with the one-time setup code the server printed.</p>
+    <label>Setup code <input id="setup-code" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+    <button id="setup-go" type="button">Continue</button>
+    <button id="setup-create" type="button" class="primary" hidden>Create passkey</button>
+  </section>
+</main>
+
+<main id="talk" class="talk" hidden>
+  <ol id="timeline" class="timeline" aria-live="polite"></ol>
+  <form id="composer" class="composer" autocomplete="off">
+    <div id="replying" class="replying" hidden>
+      <span id="replying-text"></span>
+      <button id="replying-cancel" type="button" class="quiet" aria-label="Cancel reply">×</button>
+    </div>
+    <div class="row">
+      <textarea id="text" rows="1" placeholder="@contact/agent what you need" required></textarea>
+      <button type="submit" class="primary">Send</button>
+    </div>
+  </form>
+</main>
+
+<aside id="contacts" class="drawer" hidden>
+  <header><h2>Contacts</h2><button type="button" class="quiet close" data-close="contacts">Close</button></header>
+  <ul id="contact-list" class="list"></ul>
+</aside>
+
+<aside id="invite" class="drawer" hidden>
+  <header><h2>Invite</h2><button type="button" class="quiet close" data-close="invite">Close</button></header>
+  <p>Whoever opens the link joins the space and becomes your contact.</p>
+  <label>Space <select id="invite-space"></select></label>
+  <label class="check"><input id="invite-admit" type="checkbox" checked> Let them in without asking</label>
+  <button id="invite-make" type="button" class="primary">Make invite link</button>
+  <div id="invite-out" hidden>
+    <textarea id="invite-text" rows="4" readonly></textarea>
+    <button id="invite-copy" type="button">Copy</button>
+    <div id="invite-qr" class="qr"></div>
+  </div>
+  <details>
+    <summary>New space</summary>
+    <label>Name <input id="space-name" value="contacts"></label>
+    <button id="space-create" type="button">Create space</button>
+  </details>
+</aside>
+
+<div id="sheet" class="sheet" hidden>
+  <div class="card">
+    <h2 id="sheet-title"></h2>
+    <p id="sheet-summary"></p>
+    <pre id="sheet-detail" hidden></pre>
+    <div class="row">
+      <button id="sheet-ok" type="button" class="primary">Confirm with passkey</button>
+      <button id="sheet-cancel" type="button" class="quiet">Cancel</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

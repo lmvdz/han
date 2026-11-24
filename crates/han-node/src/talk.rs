@@ -13,8 +13,8 @@ use han_core::policy::{Body, PolicyEntry};
 use han_core::{LogRecord, PublicKey, grammar};
 use han_net::{Client, NodeAddr, Transport};
 use han_seq::time::format_time;
-use han_talk::{Accepted, Delivery, Inbox, Kind, Message, TalkError};
-use han_trust::{BookError, EffectGate, Level, TrustBook};
+use han_talk::{Accepted, Delivery, Inbox, Kind, Message, TalkError, Terms};
+use han_trust::{Action, BookError, EffectGate, Level, TrustBook, Verdict};
 use tokio::task::JoinHandle;
 
 use crate::api::{
@@ -30,19 +30,35 @@ pub(crate) const BOOK_KEY: &str = "trust-book";
 /// The most messages the `Talk` view holds; the oldest go first, counted.
 pub const MAX_TALK_ITEMS: usize = 1000;
 
-/// A message another node sent, as the node keeps it.
+/// The quotes of one request the node remembers (newest kept): an accept names one of them.
+const MAX_QUOTES: usize = 8;
+
+/// The longest question the front door asks the person (`TalkAsk`), in bytes.
+pub const MAX_ASK_BYTES: usize = 4 * 1024;
+
+/// A message another node sent (or a question of the front door), as the node keeps it.
 #[derive(Clone, Debug)]
 pub(crate) struct TalkItem {
     /// The arrival number.
     n: u64,
-    from: String,
-    actor: Option<String>,
-    level: String,
+    pub from: String,
+    pub actor: Option<String>,
+    pub level: String,
     auto_run: bool,
+    pub effects: TrustEffects,
     pub state: TalkState,
     pub message: Message,
+    routed_from: Option<String>,
     at: String,
     pub replied: bool,
+    /// The quotes this node sent in reply, `(reply id, terms)`, at most [`MAX_QUOTES`].
+    quotes: Vec<(String, Terms)>,
+    /// The task `TalkWork` made for it.
+    pub task: Option<String>,
+    /// A `TalkWork` on it is under way.
+    starting: bool,
+    /// A session was started on it.
+    pub started: bool,
 }
 
 impl TalkItem {
@@ -55,8 +71,10 @@ impl TalkItem {
             actor: self.actor.clone(),
             level: self.level.clone(),
             auto_run: self.auto_run,
+            effects: self.effects,
             state: self.state,
             to: m.to.clone(),
+            routed_from: self.routed_from.clone(),
             text: m.text.clone(),
             in_reply_to: m.in_reply_to.clone(),
             terms: m.terms.as_ref().map(|t| TalkTerms {
@@ -66,8 +84,12 @@ impl TalkItem {
                 criteria: t.criteria.clone(),
             }),
             deadline: m.deadline,
+            hold: (m.kind == Kind::Request && m.terms.is_some() && m.in_reply_to.is_some())
+                .then(|| han_pay::hold_id(&self.from, &m.id)),
             at: self.at.clone(),
             replied: self.replied,
+            task: self.task.clone(),
+            started: self.started,
         }
     }
 
@@ -92,14 +114,17 @@ pub(crate) struct TalkBox {
 }
 
 impl TalkBox {
-    /// Takes a message that arrived at `at`. A message whose id is held already is not taken twice.
-    fn take(&mut self, d: Delivery, at: String) {
+    /// Takes a message that arrived at `at` from a sender whose level allows `effects`. A message whose id is held
+    /// already is not taken twice. A request that accepts a quote this node sent (`inReplyTo` names the quote,
+    /// `terms` are the quote's, from the node it was sent to) for a request that may run may run too: the person
+    /// (or the sender's level) let that work start, and the quote came from here.
+    fn take(&mut self, d: Delivery, at: String, effects: TrustEffects) {
         if self.items.iter().any(|i| i.message.id == d.message.id) {
             return;
         }
         let state = match d.message.kind {
             Kind::Reply => TalkState::Reply,
-            Kind::Request if d.auto_run => TalkState::Runnable,
+            Kind::Request if d.auto_run || self.accepts_quote(&d) => TalkState::Runnable,
             Kind::Request => TalkState::Held,
         };
         self.next += 1;
@@ -109,14 +134,120 @@ impl TalkBox {
             actor: d.actor,
             level: d.level,
             auto_run: d.auto_run,
+            effects,
             state,
             message: d.message,
+            routed_from: None,
             at,
             replied: false,
+            quotes: Vec::new(),
+            task: None,
+            starting: false,
+            started: false,
         });
+        self.bound();
+    }
+
+    fn bound(&mut self) {
         while self.items.len() > MAX_TALK_ITEMS {
             self.items.pop_front();
             self.dropped += 1;
+        }
+    }
+
+    /// Whether `d` accepts, unchanged, a quote this node sent its sender for a request that may run.
+    fn accepts_quote(&self, d: &Delivery) -> bool {
+        let (Some(quote), Some(terms)) = (&d.message.in_reply_to, &d.message.terms) else {
+            return false;
+        };
+        self.items.iter().any(|i| {
+            i.from == d.from
+                && i.state == TalkState::Runnable
+                && i.quotes.iter().any(|(q, t)| q == quote && t == terms)
+        })
+    }
+
+    /// Puts a question of the front door for the person in the view, from `own` (this node), and returns its id.
+    fn ask(&mut self, own: String, about: Option<String>, text: String, at: String) -> String {
+        let message = Message {
+            id: han_talk::new_id(),
+            kind: Kind::Reply,
+            to: String::new(),
+            text,
+            in_reply_to: about,
+            terms: None,
+            deadline: None,
+        };
+        let id = message.id.clone();
+        self.next += 1;
+        self.items.push_back(TalkItem {
+            n: self.next,
+            from: own,
+            actor: None,
+            level: han_trust::OWN.to_owned(),
+            auto_run: false,
+            effects: TrustEffects::Ask,
+            state: TalkState::Ask,
+            message,
+            routed_from: None,
+            at,
+            replied: false,
+            quotes: Vec::new(),
+            task: None,
+            starting: false,
+            started: false,
+        });
+        self.bound();
+        id
+    }
+
+    /// Claims request `id` for `TalkWork`: it is a request that may run, its sender's level allows outside
+    /// effects, and no work on it started or is starting. Returns the item as it is and the task it already has.
+    pub fn claim_work(&mut self, id: &str) -> Result<TalkItem, NodeError> {
+        let item = self
+            .find_mut(id)
+            .ok_or_else(|| NodeError::not_found(format!("no message {id}")))?;
+        if item.message.kind != Kind::Request {
+            return Err(NodeError::invalid("only a request is worked on"));
+        }
+        if item.state != TalkState::Runnable {
+            return Err(NodeError::conflict(format!(
+                "the request is {}: work starts only on what the person accepted",
+                state_name(item.state)
+            )));
+        }
+        if item.effects == TrustEffects::Deny {
+            return Err(NodeError::denied(format!(
+                "the sender's level ({}) allows no outside effects: work for it would have no way out",
+                item.level
+            )));
+        }
+        if item.started || item.starting {
+            return Err(NodeError::conflict(
+                "work on this request has started: a request starts at most one session",
+            ));
+        }
+        if !item.quotes.is_empty() {
+            return Err(NodeError::conflict(
+                "this request was quoted: work starts on the request that accepts the quote",
+            ));
+        }
+        item.starting = true;
+        Ok(item.clone())
+    }
+
+    /// Records the task `TalkWork` made for request `id`.
+    pub fn work_task(&mut self, id: &str, task: &str) {
+        if let Some(i) = self.find_mut(id) {
+            i.task = Some(task.to_owned());
+        }
+    }
+
+    /// Ends a `TalkWork` on request `id`: `started` when the session started.
+    pub fn work_done(&mut self, id: &str, started: bool) {
+        if let Some(i) = self.find_mut(id) {
+            i.starting = false;
+            i.started |= started;
         }
     }
 
@@ -150,7 +281,7 @@ impl TalkBox {
             (
                 Facets {
                     actors: i.actor.iter().cloned().collect(),
-                    needs_me: i.state == TalkState::Held,
+                    needs_me: matches!(i.state, TalkState::Held | TalkState::Ask),
                     text: i.message.text.clone(),
                     ..Facets::default()
                 },
@@ -197,13 +328,18 @@ fn level_to_api(l: &Level) -> TrustLevel {
         auto_run: l.auto_run,
         watch: l.watch,
         steer: l.steer,
-        effects: match l.effects {
-            EffectGate::Deny => TrustEffects::Deny,
-            EffectGate::Ask => TrustEffects::Ask,
-            EffectGate::Policy => TrustEffects::Policy,
-        },
+        effects: effects_to_api(l.effects),
         spend_micros_per_day: l.spend_micros_per_day,
         requests_per_minute: l.requests_per_minute,
+    }
+}
+
+/// The API's name for an effect gate.
+pub(crate) fn effects_to_api(e: EffectGate) -> TrustEffects {
+    match e {
+        EffectGate::Deny => TrustEffects::Deny,
+        EffectGate::Ask => TrustEffects::Ask,
+        EffectGate::Policy => TrustEffects::Policy,
     }
 }
 
@@ -263,6 +399,16 @@ fn state_name(s: TalkState) -> &'static str {
         TalkState::Runnable => "runnable",
         TalkState::Declined => "declined",
         TalkState::Reply => "a reply",
+        TalkState::Ask => "a question for the person",
+    }
+}
+
+fn terms_to_talk(t: TalkTerms) -> Terms {
+    Terms {
+        price_micros: t.price_micros,
+        currency: t.currency,
+        due: t.due,
+        criteria: t.criteria,
     }
 }
 
@@ -323,7 +469,13 @@ pub(crate) fn spawn_pump<T: Transport>(inner: Weak<Inner<T>>, mut inbox: Inbox) 
         while let Some(d) = inbox.recv().await {
             let Some(inner) = inner.upgrade() else { return };
             let at = format_time(inner.now_secs());
-            inner.engine().talk_change(|t| t.take(d, at));
+            // the gate of the level the message was judged at, as the book has it now
+            let effects = inner
+                .book()
+                .levels
+                .get(&d.level)
+                .map_or(TrustEffects::Deny, |l| effects_to_api(l.effects));
+            inner.engine().talk_change(|t| t.take(d, at, effects));
         }
     })
 }
@@ -488,6 +640,66 @@ impl<T: Transport> Inner<T> {
             .ok_or_else(|| NodeError::not_found(format!("no message {id}")))
     }
 
+    /// Holds the price of the quote `message` accepts (`terms`, unchanged), for the node the quote came from,
+    /// keyed by the message's id; `targets` keeps only that node. Refused when the person's book allows no spend
+    /// on that peer. A face command asks it, so the person is the one deciding: a spend the level leaves to the
+    /// owner (`ask`) goes ahead. A price of 0 holds nothing.
+    async fn hold_for_accept(
+        &self,
+        message: &Message,
+        terms: &Terms,
+        targets: &mut Vec<NodeAddr>,
+    ) -> Result<Option<String>, NodeError> {
+        if let Some(why) = message.verdict() {
+            return Err(NodeError::invalid(why));
+        }
+        let quote_id = message.in_reply_to.as_deref().ok_or_else(|| {
+            NodeError::invalid("terms accept a quote: in_reply_to names it")
+        })?;
+        let quote = self.talk_item(quote_id)?;
+        if quote.message.kind != Kind::Reply || quote.message.terms.as_ref() != Some(terms) {
+            return Err(NodeError::invalid(
+                "the terms are not those of the quote in_reply_to names: accept a quote unchanged",
+            ));
+        }
+        let payee = quote.from;
+        targets.retain(|t| t.node == payee);
+        if targets.is_empty() {
+            return Err(NodeError::invalid(format!(
+                "the quote came from node {payee}, which `to` does not name"
+            )));
+        }
+        if terms.price_micros == 0 {
+            return Ok(None);
+        }
+        let spent = self.spent_today(&payee)?;
+        let decision = self.book().decide(
+            &payee,
+            Action::Spend {
+                amount: terms.price_micros,
+                spent,
+            },
+        );
+        if decision.verdict == Verdict::Deny {
+            return Err(NodeError::denied(format!(
+                "{}: the quote's node is at level {} in your trust book",
+                decision.reason, decision.level
+            )));
+        }
+        let memo = format!("han-talk accept {} of quote {quote_id}", message.id);
+        let hold = self
+            .pay_hold(
+                &payee,
+                terms.price_micros,
+                &terms.currency,
+                &memo,
+                &message.id,
+            )
+            .await?;
+        self.add_spent(&payee, terms.price_micros)?;
+        Ok(Some(hold.id))
+    }
+
     /// The trust book and `han-talk` commands.
     pub(crate) async fn talk_execute(&self, cmd: Command) -> Result<CallResult, NodeError> {
         match cmd {
@@ -545,8 +757,10 @@ impl<T: Transport> Inner<T> {
                 relays,
                 agent,
                 text,
+                in_reply_to,
+                terms,
             } => {
-                let targets: Vec<NodeAddr> = if to.starts_with('@') {
+                let mut targets: Vec<NodeAddr> = if to.starts_with('@') {
                     let book = self.book();
                     let contact = book
                         .contacts
@@ -570,11 +784,28 @@ impl<T: Transport> Inner<T> {
                 } else {
                     return Err(NodeError::invalid("to: a contact's actor or a node id"));
                 };
-                let message = Message::request(agent.as_deref().unwrap_or_default(), &text);
-                let accepted = self.talk_to(&targets, &message).await?;
+                let mut message = Message::request(agent.as_deref().unwrap_or_default(), &text);
+                message.in_reply_to = in_reply_to;
+                message.terms = terms.map(terms_to_talk);
+                let hold = match &message.terms {
+                    Some(terms) => self.hold_for_accept(&message, terms, &mut targets).await?,
+                    None => None,
+                };
+                let accepted = match self.talk_to(&targets, &message).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        // nothing was accepted: the price is the person's again (a failed release leaves the hold
+                        // to expire)
+                        if let Some(h) = &hold {
+                            let _ = self.pay_release(h).await;
+                        }
+                        return Err(e);
+                    }
+                };
                 Ok(CallResult::TalkSent {
                     id: message.id,
                     held: accepted.held,
+                    hold,
                 })
             }
             Command::TalkAccept { id } => self.engine().talk_change(|t| {
@@ -614,21 +845,95 @@ impl<T: Transport> Inner<T> {
                 });
                 Ok(CallResult::Done)
             }
-            Command::TalkReply { id, text } => {
+            Command::TalkReply { id, text, terms } => {
                 let item = self.talk_item(&id)?;
                 if item.message.kind != Kind::Request {
                     return Err(NodeError::invalid("only a request is replied to"));
                 }
-                let reply = Message::reply(&item.message, &text);
+                // A price commits the person: only a request they accepted (or whose sender's level lets it run)
+                // is quoted.
+                if terms.is_some() && item.state != TalkState::Runnable {
+                    return Err(NodeError::conflict(format!(
+                        "the request is {}: only a request that may run is quoted",
+                        state_name(item.state)
+                    )));
+                }
+                let mut reply = Message::reply(&item.message, &text);
+                reply.terms = terms.map(terms_to_talk);
                 let accepted = self.talk_to(&[item.sender()], &reply).await?;
                 self.engine().talk_change(|t| {
                     if let Some(i) = t.find_mut(&id) {
                         i.replied = true;
+                        if let Some(terms) = &reply.terms {
+                            if i.quotes.len() == MAX_QUOTES {
+                                i.quotes.remove(0);
+                            }
+                            i.quotes.push((reply.id.clone(), terms.clone()));
+                        }
                     }
                 });
                 Ok(CallResult::TalkSent {
                     id: reply.id,
                     held: accepted.held,
+                    hold: None,
+                })
+            }
+            Command::TalkRoute { id, agent } => {
+                let name_ok = (1..=64).contains(&agent.len())
+                    && agent
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+                if !name_ok {
+                    return Err(NodeError::invalid(
+                        "agent: an agent's card name, 1 to 64 of A-Z a-z 0-9 _ . -",
+                    ));
+                }
+                self.engine().talk_change(|t| {
+                    let item = t
+                        .find_mut(&id)
+                        .ok_or_else(|| NodeError::not_found(format!("no message {id}")))?;
+                    if item.message.kind != Kind::Request {
+                        return Err(NodeError::invalid("only a request is routed"));
+                    }
+                    if item.state != TalkState::Runnable {
+                        return Err(NodeError::conflict(format!(
+                            "the request is {}: a held request waits for the person to accept it",
+                            state_name(item.state)
+                        )));
+                    }
+                    if item.started || item.starting {
+                        return Err(NodeError::conflict("work on this request has started"));
+                    }
+                    let before = std::mem::replace(&mut item.message.to, agent);
+                    if item.routed_from.is_none() {
+                        item.routed_from = Some(before);
+                    }
+                    Ok(CallResult::Done)
+                })
+            }
+            Command::TalkAsk { about, text } => {
+                let text_ok = !text.trim().is_empty()
+                    && text.len() <= MAX_ASK_BYTES
+                    && !text.chars().any(|c| {
+                        (c.is_control() && c != '\n' && c != '\t') || ('\u{80}'..='\u{9f}').contains(&c)
+                    });
+                if !text_ok {
+                    return Err(NodeError::invalid(
+                        "text: 1 to 4 KiB, no control characters",
+                    ));
+                }
+                if let Some(a) = &about {
+                    self.talk_item(a)?;
+                }
+                let own = self.key.public_key().to_base64url();
+                let at = format_time(self.now_secs());
+                let id = self
+                    .engine()
+                    .talk_change(|t| t.ask(own, about, text, at));
+                Ok(CallResult::TalkSent {
+                    id,
+                    held: false,
+                    hold: None,
                 })
             }
             other => Err(NodeError::invalid(format!(
@@ -656,7 +961,11 @@ mod tests {
     fn the_talk_box_is_bounded_and_counts_what_it_lets_go() {
         let mut t = TalkBox::default();
         for i in 0..MAX_TALK_ITEMS + 3 {
-            t.take(delivery(&format!("m{i}"), i % 2 == 0), String::new());
+            t.take(
+                delivery(&format!("m{i}"), i % 2 == 0),
+                String::new(),
+                TrustEffects::Deny,
+            );
         }
         let rows = t.rows();
         assert_eq!(rows.len(), MAX_TALK_ITEMS + 1);
@@ -675,8 +984,117 @@ mod tests {
     fn a_message_id_is_taken_once() {
         let mut t = TalkBox::default();
         let d = delivery("x", true);
-        t.take(d.clone(), String::new());
-        t.take(d, String::new());
+        t.take(d.clone(), String::new(), TrustEffects::Ask);
+        t.take(d, String::new(), TrustEffects::Ask);
         assert_eq!(t.rows().len(), 1);
+    }
+
+    fn terms(price: u64) -> Terms {
+        Terms {
+            price_micros: price,
+            currency: "XHC".into(),
+            due: None,
+            criteria: "tests pass".into(),
+        }
+    }
+
+    /// An accept of `quote` with `terms`, from node `from`.
+    fn accept(from: &str, quote: &str, terms: Terms) -> Delivery {
+        let mut message = Message::request("", "I accept");
+        message.in_reply_to = Some(quote.into());
+        message.terms = Some(terms);
+        Delivery {
+            from: from.into(),
+            actor: None,
+            level: "contact".into(),
+            auto_run: false,
+            message,
+        }
+    }
+
+    fn state_of(t: &TalkBox, id: &str) -> TalkState {
+        t.find(id).unwrap().state
+    }
+
+    #[test]
+    fn an_accept_of_this_nodes_quote_for_a_runnable_request_may_run() {
+        let mut t = TalkBox::default();
+        let d = delivery("fix the bug", false);
+        let request = d.message.id.clone();
+        t.take(d, String::new(), TrustEffects::Ask);
+        t.find_mut(&request)
+            .unwrap()
+            .quotes
+            .push(("Q".repeat(22), terms(5)));
+
+        // the quoted request is held: an accept of its quote is held too
+        let a = accept("n", &"Q".repeat(22), terms(5));
+        let held = a.message.id.clone();
+        t.take(a, String::new(), TrustEffects::Ask);
+        assert_eq!(state_of(&t, &held), TalkState::Held);
+
+        t.find_mut(&request).unwrap().state = TalkState::Runnable;
+        // other terms, another quote, another sender: held
+        for a in [
+            accept("n", &"Q".repeat(22), terms(4)),
+            accept("n", &"R".repeat(22), terms(5)),
+            accept("other", &"Q".repeat(22), terms(5)),
+        ] {
+            let id = a.message.id.clone();
+            t.take(a, String::new(), TrustEffects::Ask);
+            assert_eq!(state_of(&t, &id), TalkState::Held);
+        }
+        // the quote unchanged, from the node it went to: may run
+        let a = accept("n", &"Q".repeat(22), terms(5));
+        let ok = a.message.id.clone();
+        t.take(a, String::new(), TrustEffects::Ask);
+        assert_eq!(state_of(&t, &ok), TalkState::Runnable);
+
+        // the quoted request itself is not worked on: the accept is
+        let e = t.claim_work(&request).unwrap_err();
+        assert!(matches!(e, NodeError::Conflict { .. }), "{e:?}");
+        t.claim_work(&ok).unwrap();
+    }
+
+    #[test]
+    fn work_is_claimed_once_and_only_for_what_may_run_with_effects() {
+        let mut t = TalkBox::default();
+        let held = delivery("held", false);
+        let held_id = held.message.id.clone();
+        t.take(held, String::new(), TrustEffects::Ask);
+        let e = t.claim_work(&held_id).unwrap_err();
+        assert!(matches!(e, NodeError::Conflict { .. }), "{e:?}");
+
+        let deny = delivery("no effects", true);
+        let deny_id = deny.message.id.clone();
+        t.take(deny, String::new(), TrustEffects::Deny);
+        let e = t.claim_work(&deny_id).unwrap_err();
+        assert!(matches!(e, NodeError::Denied { .. }), "{e:?}");
+
+        let ok = delivery("go", true);
+        let ok_id = ok.message.id.clone();
+        t.take(ok, String::new(), TrustEffects::Ask);
+        t.claim_work(&ok_id).unwrap();
+        // while it starts, and once it started, there is no second start
+        assert!(t.claim_work(&ok_id).is_err());
+        t.work_done(&ok_id, false);
+        t.claim_work(&ok_id).unwrap();
+        t.work_done(&ok_id, true);
+        assert!(t.claim_work(&ok_id).is_err());
+        assert!(t.find(&ok_id).unwrap().row().started);
+    }
+
+    #[test]
+    fn a_question_for_the_person_needs_them_and_runs_nothing() {
+        let mut t = TalkBox::default();
+        let id = t.ask("own".into(), None, "accept?".into(), String::new());
+        let rows = t.rows();
+        let (facets, Row::Talk(row)) = &rows[0] else {
+            panic!("a message")
+        };
+        assert!(facets.needs_me);
+        assert_eq!(row.id, id);
+        assert_eq!(row.state, TalkState::Ask);
+        assert!(t.claim_work(&id).is_err());
     }
 }

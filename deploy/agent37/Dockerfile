@@ -1,10 +1,10 @@
-# The image every HAN instance on Agent37 runs: a person's node, their front door, an agent session, an executor.
-# Build context: this folder plus a Linux `han` binary copied in as ./han (see docs/cloud.md). Registered as the
-# workspace template `han` with `npx agent37 templates build deploy/agent37 --name han`.
+# The image every HAN instance on Agent37 runs: a person's node, an agent session, an executor (docs/cloud.md).
+# Build context: this folder plus a Linux x86-64 `han` binary copied in as ./han. `deploy/agent37/build.sh <han>`
+# assembles the context and registers it as the workspace template `han` through the template-build API.
 FROM debian:bookworm-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client python3 \
+ && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client python3 xz-utils procps \
  && rm -rf /var/lib/apt/lists/*
 
 # Agent37 mounts the instance's persistent volume on /home/node, so everything baked in lives outside it.
@@ -12,6 +12,18 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash node
 COPY han /usr/local/bin/han
 COPY han-instance /usr/local/bin/han-instance
 RUN chmod 755 /usr/local/bin/han /usr/local/bin/han-instance
+
+# The session harness: the pi ACP adapter at the version and npm integrity the built-in driver pins, on the
+# checksum-verified Node 22 that `han agent setup-harness` downloads, and the pi CLI it drives. Node and pi are put
+# on /usr/local/bin, the PATH an agent gets.
+ARG PI_VERSION=0.73.1
+RUN han agent setup-harness pi --data /tmp/han-setup --dir /opt/han/pi \
+ && NODE_DIR=$(ls -d /opt/han/pi/runtime/node-v22*) \
+ && ln -s "$NODE_DIR/bin/node" /usr/local/bin/node \
+ && PATH="$NODE_DIR/bin:$PATH" npm install -g --no-audit --no-fund --prefix /opt/han/pi-cli "@mariozechner/pi-coding-agent@$PI_VERSION" \
+ && ln -s /opt/han/pi-cli/bin/pi /usr/local/bin/pi \
+ && rm -rf /tmp/han-setup /root/.npm \
+ && chmod -R a+rX /opt/han
 
 USER node
 WORKDIR /home/node

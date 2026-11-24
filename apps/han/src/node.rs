@@ -112,6 +112,15 @@ pub struct NodeOpts {
     /// the next start.
     #[arg(long)]
     home: Option<HomeRef>,
+    /// Where agent sessions run: `local` (a `han host` beside this node, in the agent's sandbox) or `cloud`
+    /// (each on a fresh instance of its own, started by `han cloud sessions serve`; for a node that is itself a
+    /// cloud instance).
+    #[arg(long, default_value = "local", value_parser = ["local", "cloud"])]
+    sessions: String,
+    /// The node id of the credits issuer (`han credits serve`): the node pays and is paid on its ledger over
+    /// `han-pay/1`, through this node's relays. Without it, payments are unavailable.
+    #[arg(long, env = "HAN_CREDITS_ISSUER")]
+    credits_issuer: Option<String>,
 }
 
 /// The arguments of `han node` that reproduce `o` (for a service).
@@ -137,6 +146,12 @@ fn run_args(o: &NodeOpts) -> Result<Vec<String>, String> {
     }
     if let Some(h) = &o.home {
         a.extend(["--home".into(), h.to_string()]);
+    }
+    if o.sessions != "local" {
+        a.extend(["--sessions".into(), o.sessions.clone()]);
+    }
+    if let Some(i) = &o.credits_issuer {
+        a.extend(["--credits-issuer".into(), i.clone()]);
     }
     Ok(a)
 }
@@ -354,6 +369,21 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = NodeConfig::new(actor);
     config.key_id = args.key_id;
     config.data_dir = Some(args.data.clone());
+    if let Some(issuer) = &args.credits_issuer {
+        // the rail acts for this node's own account: the key its han-pay/1 connection proves
+        let relays = match relay_choice(&args.relay) {
+            han_net::RelayChoice::Custom(urls) => urls,
+            _ => Vec::new(),
+        };
+        config.credits = Some(han_node::Credits::new(han_pay::CreditsClient::new(
+            transport.pay_dialer(),
+            han_net::NodeAddr {
+                node: issuer.clone(),
+                addrs: Vec::new(),
+                relays,
+            },
+        )));
+    }
     // Install the supplied ticket before Node::start can dial an older saved pin.
     config.initial_home = match args.home {
         Some(HomeRef::Ticket(ticket)) => Some(ticket),
@@ -375,8 +405,16 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
         keys,
         server_keys: Arc::new(WellKnownKeys::new(Fetcher::new())),
         // Hosts are told the host endpoint and no other (SR-107).
-        // and are started only where the agent's sandbox works (the gate says why not).
-        supervisor: Arc::new(GatedSpawner::new(spawner, ShimCommand::of_current_exe()?)),
+        // and are started only where the agent's sandbox works (the gate says why not). A cloud node starts
+        // only its front door itself: each working session gets an instance of its own.
+        supervisor: {
+            let local = GatedSpawner::new(spawner, ShimCommand::of_current_exe()?);
+            if args.sessions == "cloud" {
+                Arc::new(crate::cloud::supervisor(&args.data, Box::new(local)))
+            } else {
+                Arc::new(local)
+            }
+        },
         talk: transport.talk(),
     })?;
 

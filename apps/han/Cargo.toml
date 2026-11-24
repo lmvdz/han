@@ -19,10 +19,13 @@ han-net.workspace = true
 han-node.workspace = true
 han-registry.workspace = true
 han-seq.workspace = true
+han-cloud = { path = "../../crates/han-cloud", version = "0.1.0" }
 han-exec = { path = "../../crates/han-exec", version = "0.1.0" }
 han-host = { path = "../../crates/han-host", version = "0.1.0" }
+han-pay = { path = "../../crates/han-pay", version = "0.1.0" }
 han-faces = { path = "../han-faces", version = "0.1.0" }
 han-tui = { path = "../han-tui", version = "0.1.0" }
+han-web = { path = "../han-web", version = "0.1.0" }
 han-vcs = { path = "../../crates/han-vcs", version = "0.1.0" }
 han-review = { path = "../../crates/han-review", version = "0.1.0" }
 getrandom.workspace = true
@@ -36,6 +39,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+han-cloud = { path = "../../crates/han-cloud", version = "0.1.0", features = ["memory"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

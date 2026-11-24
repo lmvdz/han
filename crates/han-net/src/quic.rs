@@ -2,7 +2,8 @@
 //!
 //! The node id is the Ed25519 public key of the device's signing key (N-01), so one key both signs entries
 //! and authenticates the endpoint. The same endpoint may also speak [`TALK_ALPN`], the person-to-person
-//! messages of `han-talk` (round 33, G3): [`IrohTransport::talk`] is a [`Transport`] for it.
+//! messages of `han-talk` (round 33, G3): [`IrohTransport::talk`] is a [`Transport`] for it; and [`PAY_ALPN`],
+//! the credits rail of `han-pay`: [`IrohTransport::pay`].
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -29,6 +30,9 @@ pub const ALPN: &[u8] = b"han/1";
 
 /// The ALPN of person-to-person messages between nodes (`han-talk`).
 pub const TALK_ALPN: &[u8] = b"han-talk/1";
+
+/// The ALPN of the credits rail between nodes and an issuer's ledger (`han-pay`).
+pub const PAY_ALPN: &[u8] = b"han-pay/1";
 
 /// Concurrent streams of each kind a peer may open: one unidirectional stream per live call, at most
 /// `maxFollows` of them, and some for the control stream.
@@ -60,6 +64,8 @@ pub struct IrohOptions {
     pub incoming_filter: Option<IncomingFilter>,
     /// Also accept [`TALK_ALPN`] connections, for [`IrohTransport::talk`].
     pub talk: bool,
+    /// Also accept [`PAY_ALPN`] connections, for [`IrohTransport::pay`] (an issuer serving its ledger).
+    pub pay: bool,
 }
 
 impl IrohOptions {
@@ -71,17 +77,34 @@ impl IrohOptions {
             relay: RelayChoice::N0,
             incoming_filter: None,
             talk: false,
+            pay: false,
         }
     }
 }
 
-/// A QUIC endpoint speaking `han/1` (or, from [`IrohTransport::talk`], `han-talk/1`).
+/// A QUIC endpoint speaking `han/1` (or, from [`IrohTransport::talk`], `han-talk/1`; from
+/// [`IrohTransport::pay`], `han-pay/1`).
 #[derive(Clone)]
 pub struct IrohTransport {
     endpoint: Endpoint,
     alpn: &'static [u8],
     incoming: Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>,
     talk: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
+    pay: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
+}
+
+type Queue = (
+    Option<mpsc::UnboundedSender<IrohConnection>>,
+    Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
+);
+
+fn queue(on: bool) -> Queue {
+    if on {
+        let (t, r) = mpsc::unbounded_channel();
+        (Some(t), Some(Arc::new(Mutex::new(r))))
+    } else {
+        (None, None)
+    }
 }
 
 fn dial_err(e: impl std::fmt::Display) -> NetError {
@@ -109,10 +132,15 @@ impl IrohTransport {
             }
         }
         .secret_key(SecretKey::from_bytes(&opts.secret))
-        .alpns(if opts.talk {
-            vec![ALPN.to_vec(), TALK_ALPN.to_vec()]
-        } else {
-            vec![ALPN.to_vec()]
+        .alpns({
+            let mut alpns = vec![ALPN.to_vec()];
+            if opts.talk {
+                alpns.push(TALK_ALPN.to_vec());
+            }
+            if opts.pay {
+                alpns.push(PAY_ALPN.to_vec());
+            }
+            alpns
         })
         .transport_config(config);
         if let Some(addr) = opts.bind {
@@ -120,18 +148,21 @@ impl IrohTransport {
         }
         let endpoint = builder.bind().await.map_err(dial_err)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let (talk_tx, talk_rx) = if opts.talk {
-            let (t, r) = mpsc::unbounded_channel();
-            (Some(t), Some(Arc::new(Mutex::new(r))))
-        } else {
-            (None, None)
-        };
-        tokio::spawn(pump(endpoint.clone(), opts.incoming_filter, tx, talk_tx));
+        let (talk_tx, talk_rx) = queue(opts.talk);
+        let (pay_tx, pay_rx) = queue(opts.pay);
+        tokio::spawn(pump(
+            endpoint.clone(),
+            opts.incoming_filter,
+            tx,
+            talk_tx,
+            pay_tx,
+        ));
         Ok(IrohTransport {
             endpoint,
             alpn: ALPN,
             incoming: Arc::new(Mutex::new(rx)),
             talk: talk_rx,
+            pay: pay_rx,
         })
     }
 
@@ -144,7 +175,35 @@ impl IrohTransport {
             alpn: TALK_ALPN,
             incoming: Arc::clone(&talk),
             talk: Some(talk),
+            pay: self.pay.clone(),
         })
+    }
+
+    /// The same endpoint as a [`Transport`] of `han-pay/1`: it dials with that ALPN (a node reaching the issuer's
+    /// ledger) and accepts the pay connections (the issuer serving it). `None` unless bound with
+    /// [`IrohOptions::pay`]; a node that only dials uses [`IrohTransport::pay_dialer`].
+    pub fn pay(&self) -> Option<IrohTransport> {
+        let pay = self.pay.clone()?;
+        Some(IrohTransport {
+            endpoint: self.endpoint.clone(),
+            alpn: PAY_ALPN,
+            incoming: Arc::clone(&pay),
+            talk: self.talk.clone(),
+            pay: Some(pay),
+        })
+    }
+
+    /// The same endpoint dialling `han-pay/1` only: it accepts nothing on that ALPN (a client of an issuer's
+    /// ledger needs no listener), so its `accept` ends at once.
+    pub fn pay_dialer(&self) -> IrohTransport {
+        let (_, rx) = mpsc::unbounded_channel();
+        IrohTransport {
+            endpoint: self.endpoint.clone(),
+            alpn: PAY_ALPN,
+            incoming: Arc::new(Mutex::new(rx)),
+            talk: self.talk.clone(),
+            pay: self.pay.clone(),
+        }
     }
 
     /// The addresses this endpoint is bound to, with the unspecified address replaced by loopback: enough to
@@ -183,6 +242,7 @@ async fn pump(
     filter: Option<IncomingFilter>,
     out: mpsc::UnboundedSender<IrohConnection>,
     talk: Option<mpsc::UnboundedSender<IrohConnection>>,
+    pay: Option<mpsc::UnboundedSender<IrohConnection>>,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     while let Some(incoming) = endpoint.accept().await {
@@ -216,7 +276,8 @@ async fn pump(
                 continue;
             }
         }
-        let (out, talk, in_flight) = (out.clone(), talk.clone(), Arc::clone(&in_flight));
+        let (out, talk, pay, in_flight) =
+            (out.clone(), talk.clone(), pay.clone(), Arc::clone(&in_flight));
         in_flight.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             if let Ok(accepting) = incoming.accept()
@@ -228,6 +289,10 @@ async fn pump(
                     && let Some(talk) = talk
                 {
                     let _ = talk.send(conn);
+                } else if conn.alpn() == PAY_ALPN
+                    && let Some(pay) = pay
+                {
+                    let _ = pay.send(conn);
                 }
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);

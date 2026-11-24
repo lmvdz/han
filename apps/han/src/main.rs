@@ -4,6 +4,8 @@
 
 mod actor;
 mod agent;
+mod cloud;
+mod credits;
 #[cfg(feature = "conformance")]
 mod conform;
 mod dev;
@@ -68,6 +70,8 @@ enum Cmd {
     Contacts(han_faces::contacts::ContactsArgs),
     /// Send requests to other people's nodes, read what arrived, accept, decline or reply, through the running node.
     Talk(han_faces::talk::TalkArgs),
+    /// The web and phone face: one page, signed in with your passkey, bridged to the running node.
+    Web(Box<han_web::WebArgs>),
     /// Run a home: the sequencer of one server on a QUIC endpoint.
     #[command(args_conflicts_with_subcommands = true)]
     Seq(Box<seq::SeqArgs>),
@@ -81,6 +85,10 @@ enum Cmd {
     Actor(actor::ActorArgs),
     /// Set an executor up.
     Executor(executor::ExecutorArgs),
+    /// A person's HAN on a compute provider: the person's instance, the session broker, the executor.
+    Cloud(cloud::CloudArgs),
+    /// An issuer's credits ledger: serve it to people's nodes on `han-pay/1`, grant credits, show a balance.
+    Credits(credits::CreditsArgs),
     /// Say what is wrong on this machine, each problem with its cause and the exact command that fixes it.
     Doctor(doctor::DoctorArgs),
     /// Linux runners: the root-level setup (users, units, polkit rule).
@@ -152,6 +160,7 @@ async fn run(cli: Cli) {
         Cmd::Outbox(a) => han_faces::outbox::run(a).await,
         Cmd::Contacts(a) => han_faces::contacts::run(a).await,
         Cmd::Talk(a) => han_faces::talk::run(a).await,
+        Cmd::Web(a) => han_web::run(*a).await,
         Cmd::Seq(a) => seq::run(*a).await,
         Cmd::Ticket(a) => seq::ticket(&a),
         Cmd::Dial(a) => dial::run(a).await,
@@ -160,6 +169,8 @@ async fn run(cli: Cli) {
         Cmd::Home(a) => homecmd::run(a).await,
         Cmd::Actor(a) => actor::run(a).await,
         Cmd::Executor(a) => executor::run(a).await,
+        Cmd::Cloud(a) => Box::pin(cloud::run(a)).await,
+        Cmd::Credits(a) => credits::run(a).await,
         Cmd::Doctor(a) => doctor::run(a).await,
         Cmd::Runner(a) => runner::run(a).await,
         Cmd::Dev(a) => dev::run(a).await,

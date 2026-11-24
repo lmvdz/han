@@ -1,0 +1,8 @@
+# HAN_GITHUB_TOKEN=<repo-scoped PAT> cargo test -p han-queue --test live -- --ignored --nocapture   (2026-11-24)
+pull request #1 https://github.com/lmvdz/han-journey/pull/1
+batch 1: 1 on a1ffff0ba1db as 8f824e8b7b9e
+batch 1: testing on refs/heads/queue/1
+batch 1: green
+batch 1: landed 8f824e8b7b9e744841751cf1630f1c12f1f71b3c
+landed 8f824e8b7b9e744841751cf1630f1c12f1f71b3c; main is 8f824e8b7b9e744841751cf1630f1c12f1f71b3c
+test a_trivial_change_is_queued_tested_and_landed_on_the_real_repository ... ok   (42.05 s)

@@ -1,0 +1,39 @@
+{
+  "name": "gatekeeper",
+  "harness": "pi",
+  "command": ["{node}", "{node_flags}", "{adapter_dir}/dist/index.js"],
+  "env": [
+    ["PI_CODING_AGENT_DIR", "{agent_dir}"],
+    ["PI_ACP_PI_COMMAND", "{pi_command}"]
+  ],
+  "mcp": {"kind": "pi_mcp_json", "exposure": "direct"},
+  "credentials": {
+    "mode": "api_key",
+    "provider_base": "https://api.agent37.com/llm/v1",
+    "header": "bearer",
+    "dummy_key": "han-dummy-key-not-a-secret",
+    "paths": ["/chat/completions", "/models"],
+    "provider_id": "agent37",
+    "api": "openai-completions",
+    "models": ["default"]
+  },
+  "connect_hosts": [],
+  "tested_version": "0.0.34",
+  "adapter": {
+    "package": "pi-acp",
+    "version": "0.0.34",
+    "integrity": "sha512-MrCp37UbpUzkTkzTIMJQf1RYrT+kr4fgGDGFoLmBN26UupuCZp0XxVIY+7XYsMo3yDnzDeZUJ0jPyM3Si6Bkkg==",
+    "entry": "dist/index.js"
+  },
+  "gate_fidelity": "prompt_only",
+  "isolation": {
+    "config_dir_env": "PI_CODING_AGENT_DIR",
+    "gaps": [
+      "pi has no permission prompts: the sandbox is the only gate (prompt_only). The front door's tools are the only way it acts: it cannot accept held requests, spend, capture or propose an effect, because those commands are not served to it.",
+      "Its model calls go through the host's proxy to the instance's model router with the operator's key; it reaches no other host."
+    ]
+  },
+  "node_flags": ["--preserve-symlinks", "--preserve-symlinks-main"],
+  "session_log_dir": "sessions",
+  "toolset": "front_door"
+}

@@ -350,6 +350,11 @@ impl Drop for Waiting<'_> {
 /// stretch the unlock window. `presence` is the check to ask; none means the backend the stored setting
 /// names. `unlock_secs` is the unlock window in seconds ([`UNLOCK_SECS_RANGE`]). Blocks while the person
 /// answers.
+///
+/// One change needs nobody: the first configuration of a node that was never configured nor started (no
+/// setting and no seal in `node.db`) may move the backend to `passkey`, keeping the strictest requirement and
+/// window. That is how a cloud node, where no operating-system prompt exists, is made a person's; it weakens
+/// nothing, since every later check then needs the person's passkey. Any later change needs the current backend.
 pub fn change(
     db: &NodeDb,
     seal: Option<(&dyn KeyStore, &str)>,
@@ -359,6 +364,14 @@ pub fn change(
     presence: Option<Arc<dyn Presence>>,
     timeout: Duration,
 ) -> Result<(Require, BackendChoice), NodeError> {
+    // Read before `load`, which seals what it finds on a first start.
+    let never_configured = [REQUIRE_KEY, BACKEND_KEY, UNLOCK_SECS_KEY, SEAL_KEY]
+        .iter()
+        .try_fold(true, |none, k| {
+            db.config(k)
+                .map(|v| none && v.is_none())
+                .map_err(|e| NodeError::unavailable(format!("node.db: {e}")))
+        })?;
     let Settings {
         require: old_require,
         backend: old_backend,
@@ -386,7 +399,11 @@ pub fn change(
     }
     // Any change needs a person while any check is required, so a requirement that lists only cancels cannot
     // be dropped, or `face.unlock` left out of it, by a process that cannot be at the device.
-    if old_require != Require::Kinds(Vec::new()) {
+    let first_passkey = never_configured
+        && new_backend == BackendChoice::Passkey
+        && (&new_require, new_window) == (&old_require, old_window)
+        && (&old_require, old_window) == (&Require::All, DEFAULT_UNLOCK);
+    if old_require != Require::Kinds(Vec::new()) && !first_passkey {
         let check = presence.unwrap_or_else(|| old_backend.build());
         let prompt = PresencePrompt {
             action: "presence.set".into(),
@@ -824,6 +841,76 @@ mod tests {
         );
         script.allow();
         change(&db, None, none(), None, None, Some(script), t).unwrap();
+    }
+
+    #[test]
+    fn a_never_configured_node_may_move_to_passkey_once_without_a_person() {
+        let (db, keys) = (NodeDb::in_memory().unwrap(), keys("first-passkey"));
+        let seal = Some((&keys as &dyn KeyStore, "presence-seal-test"));
+        let t = Duration::from_secs(1);
+        // nobody to ask (a refusing check): the first configuration to passkey still goes through
+        let (r, b) = change(
+            &db,
+            seal,
+            None,
+            Some(BackendChoice::Passkey),
+            None,
+            Some(<dyn Presence>::deny_all()),
+            t,
+        )
+        .unwrap();
+        assert_eq!((r, b), (Require::All, BackendChoice::Passkey));
+        assert_eq!(load(&db, seal).backend, BackendChoice::Passkey);
+        // configured now: any later change needs the current backend, which refuses here
+        for (require, backend) in [
+            (None, Some(BackendChoice::None)),
+            (Some(Require::Kinds(Vec::new())), None),
+        ] {
+            assert!(
+                change(
+                    &db,
+                    seal,
+                    require,
+                    backend,
+                    None,
+                    Some(<dyn Presence>::deny_all()),
+                    t
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            load(&db, seal),
+            Settings {
+                require: Require::All,
+                backend: BackendChoice::Passkey,
+                unlock: DEFAULT_UNLOCK
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_configuration_exception_covers_only_passkey_at_the_strictest() {
+        let t = Duration::from_secs(1);
+        let deny = || Some(<dyn Presence>::deny_all());
+        // a fresh node: weakening the requirement, stretching the window or another backend needs a person
+        let fresh = NodeDb::in_memory().unwrap();
+        let none = Some(Require::Kinds(Vec::new()));
+        let p = Some(BackendChoice::Passkey);
+        assert!(change(&fresh, None, none, p, None, deny(), t).is_err());
+        assert!(change(&fresh, None, None, p, Some(3600), deny(), t).is_err());
+        let other = Some(BackendChoice::None);
+        assert!(change(&fresh, None, None, other, None, deny(), t).is_err());
+        assert_eq!(read(&fresh).unwrap(), Settings::default());
+        // a node that has started once (its settings sealed) is configured: it needs a person
+        let (started, keys) = (NodeDb::in_memory().unwrap(), keys("started"));
+        let seal = Some((&keys as &dyn KeyStore, "presence-seal-test"));
+        let _ = load(&started, seal);
+        assert!(change(&started, seal, None, p, None, deny(), t).is_err());
+        // so is one whose settings were ever written
+        let written = NodeDb::in_memory().unwrap();
+        written.set_config(REQUIRE_KEY, "all").unwrap();
+        assert!(change(&written, None, None, p, None, deny(), t).is_err());
     }
 
     #[test]

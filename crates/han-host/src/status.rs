@@ -472,6 +472,7 @@ pub fn sandbox_note(s: &Sandbox, gaps: &[String]) -> String {
         SandboxBackend::Mxc => "mxc",
         SandboxBackend::Bwrap => "bwrap",
         SandboxBackend::None => "none",
+        SandboxBackend::Instance => "instance",
     };
     match s.fidelity {
         Fidelity::Advisory => format!("guarded: advisory (sandbox {backend})"),

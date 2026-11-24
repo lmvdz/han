@@ -35,6 +35,9 @@ use crate::views::{Engine, NodeInfo};
 #[path = "passkey_flow.rs"]
 mod passkey_flow;
 
+#[path = "talk_work.rs"]
+mod talk_work;
+
 /// How a node is set up.
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -82,6 +85,9 @@ pub struct NodeConfig {
     pub headless_dir: Option<PathBuf>,
     /// The user id that must own the marker (0, root, by default). Only tests set it.
     pub headless_owner: u32,
+    /// The credits rail the node pays and is paid on (`Pay*` commands, accepting a quote). Its account must be
+    /// this node's id. Absent, those commands are `unavailable`.
+    pub credits: Option<crate::pay::Credits>,
 }
 
 impl NodeConfig {
@@ -108,6 +114,7 @@ impl NodeConfig {
             unlock_window: None,
             headless_dir: None,
             headless_owner: 0,
+            credits: None,
         }
     }
 
@@ -2432,7 +2439,21 @@ impl<T: Transport> Node<T> {
             | Command::TalkSend { .. }
             | Command::TalkAccept { .. }
             | Command::TalkDecline { .. }
-            | Command::TalkReply { .. }) => inner.talk_execute(cmd).await,
+            | Command::TalkReply { .. }
+            | Command::TalkRoute { .. }
+            | Command::TalkAsk { .. }) => inner.talk_execute(cmd).await,
+            Command::TalkWork {
+                id,
+                space,
+                agent,
+                repo,
+                harness,
+            } => self.talk_work(id, space, agent, repo, harness).await,
+            cmd @ (Command::PayHold { .. }
+            | Command::PayCapture { .. }
+            | Command::PayRelease { .. }
+            | Command::PayHoldGet { .. }
+            | Command::PayBalance) => inner.pay_execute(cmd).await,
         }
     }
 }

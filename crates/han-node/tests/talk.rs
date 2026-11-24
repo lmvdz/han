@@ -78,10 +78,12 @@ async fn send(from: &dyn NodeApi, to: &str, text: &str) -> Result<(String, bool)
             relays: vec![],
             agent: Some("coder".into()),
             text: text.into(),
+            in_reply_to: None,
+            terms: None,
         })
         .await?
     {
-        CallResult::TalkSent { id, held } => Ok((id, held)),
+        CallResult::TalkSent { id, held, .. } => Ok((id, held)),
         other => panic!("not sent: {other:?}"),
     }
 }
@@ -304,6 +306,7 @@ async fn held_requests_are_accepted_or_declined_and_requests_are_replied_to() {
         Command::TalkReply {
             id: third.clone(),
             text: "done: see the branch".into(),
+            terms: None,
         },
     )
     .await
@@ -321,6 +324,7 @@ async fn held_requests_are_accepted_or_declined_and_requests_are_replied_to() {
         .call(Command::TalkReply {
             id: answer,
             text: "thanks".into(),
+            terms: None,
         })
         .await
         .unwrap_err();

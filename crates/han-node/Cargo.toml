@@ -13,6 +13,7 @@ default = ["runtime"]
 runtime = [
     "dep:han-core",
     "dep:han-net",
+    "dep:han-pay",
     "dep:han-presence",
     "dep:han-seq",
     "dep:han-talk",
@@ -42,6 +43,7 @@ ts-rs = "12"
 
 han-core = { workspace = true, optional = true }
 han-net = { workspace = true, optional = true }
+han-pay = { path = "../han-pay", version = "0.1.0", optional = true }
 han-presence = { path = "../han-presence", version = "0.1.0", optional = true }
 han-seq = { workspace = true, optional = true }
 han-talk = { path = "../han-talk", version = "0.1.0", optional = true }

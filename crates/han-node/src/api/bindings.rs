@@ -4,6 +4,7 @@
 use ts_rs::{Config, TS};
 
 use super::command::{ApprovalEvidence, EvidenceRef};
+use super::pay::{BalanceInfo, HoldInfo, HoldStatus, ReceiptInfo};
 use super::talk::{
     ContactRow, TalkDroppedRow, TalkRow, TalkState, TalkTerms, TrustBookInfo, TrustEffects,
     TrustLevel,
@@ -131,6 +132,10 @@ pub fn typescript() -> String {
         TalkTerms,
         TalkRow,
         TalkDroppedRow,
+        HoldStatus,
+        HoldInfo,
+        ReceiptInfo,
+        BalanceInfo,
     );
     out.truncate(out.trim_end().len());
     out.push('\n');

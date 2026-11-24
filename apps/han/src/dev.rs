@@ -1059,6 +1059,8 @@ fn fake_driver(program: &Path, script: &Path) -> han_host::driver::DriverConfig 
         strict_mode: None,
         auto_mode: None,
         session_log_dir: None,
+        toolset: Default::default(),
+        system_prompt: None,
     }
 }
 

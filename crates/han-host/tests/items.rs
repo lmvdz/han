@@ -116,6 +116,7 @@ async fn the_agents_messages_thoughts_and_tool_calls_reach_the_node_masked() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));

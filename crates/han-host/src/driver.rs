@@ -247,6 +247,14 @@ pub struct DriverConfig {
     /// directory), for example pi's `sessions`.
     #[serde(default)]
     pub session_log_dir: Option<String>,
+    /// Which HAN tools the agent is served: `team` (default) or `front_door`, the person's gatekeeper, whose
+    /// tools work on the person's node and whose turns come from the person's `Talk` view.
+    #[serde(default)]
+    pub toolset: han_mcp::Toolset,
+    /// Standing instructions the host puts before the first turn's text: trusted operator configuration, like the
+    /// rest of the driver. Never assembled from delivered data.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 impl DriverConfig {
@@ -398,7 +406,7 @@ impl DriverConfig {
     }
 }
 
-/// The shipped drivers: `pi`, `claude` and `codex`.
+/// The shipped drivers: `pi`, `claude`, `codex` and `gatekeeper` (the person's front door).
 pub fn builtin(name: &str) -> Option<DriverConfig> {
     match name {
         "pi" => Some(pi()),
@@ -407,9 +415,22 @@ pub fn builtin(name: &str) -> Option<DriverConfig> {
             DriverConfig::from_json(include_str!("../drivers/codex.json"))
                 .expect("the shipped Codex driver is valid"),
         ),
+        "gatekeeper" => Some(gatekeeper()),
         _ => None,
     }
 }
+
+/// The person's front door: Claude Code with the front-door tools only, and its standing instructions
+/// (`drivers/gatekeeper.md`).
+pub fn gatekeeper() -> DriverConfig {
+    let mut cfg = DriverConfig::from_json(include_str!("../drivers/gatekeeper.json"))
+        .expect("the shipped gatekeeper driver is valid");
+    cfg.system_prompt = Some(GATEKEEPER_PROMPT.to_owned());
+    cfg
+}
+
+/// The gatekeeper's standing instructions.
+pub const GATEKEEPER_PROMPT: &str = include_str!("../drivers/gatekeeper.md");
 
 /// The registries and docs every harness may reach without credentials (SR-38 default allow-list). The crates.io
 /// hosts are not here: they come with the Rust toolchain ([`crate::toolchain`]), only when it is enabled.
@@ -476,6 +497,8 @@ fn pi() -> DriverConfig {
         strict_mode: None,
         auto_mode: None,
         session_log_dir: Some("sessions".into()),
+        toolset: han_mcp::Toolset::Team,
+        system_prompt: None,
     }
 }
 
@@ -531,6 +554,8 @@ fn claude() -> DriverConfig {
         strict_mode: Some("default".into()),
         auto_mode: Some("acceptEdits".into()),
         session_log_dir: None,
+        toolset: han_mcp::Toolset::Team,
+        system_prompt: None,
     }
 }
 
@@ -737,7 +762,7 @@ pub fn prepare_session_dir(cfg: &DriverConfig, ctx: &PrepareCtx) -> io::Result<P
         models,
         ..
     } = &cfg.credentials
-        && cfg.name == "pi"
+        && cfg.harness == "pi"
     {
         // pi's per-session models.json: the base URL is the proxy, the key a dummy, and the session token
         // a header the proxy checks and strips (M4 spike Q3).

@@ -5,6 +5,7 @@
 //! | MXC ProcessContainer | Windows 11 (no admin), on a build where a container can use its own loopback port (a self-test proves it, see below) | rw = worktree and temp, ro = listed paths, everything else denied | egress denied except one container-local loopback port: the in-sandbox shim, which forwards to a per-session named pipe bridged to the proxy | **resolves** (the host DNS client answers; SR-27 gap) | wall time only |
 //! | bubblewrap | Linux | a new root: system dirs read-only, listed paths ro/rw, private `/tmp`, no home | a new network namespace with only `lo`: the shim forwards to a bind-mounted unix socket bridged to the proxy; a seccomp filter allows only AF_UNIX, AF_INET, AF_INET6 and AF_NETLINK sockets, so no AF_VSOCK (a VM host's hypervisor), AF_PACKET, bluetooth, CAN, TIPC or KCM; `--disable-userns` stops nested user namespaces (listed as a gap when bwrap lacks it) | blocked (no resolver reachable) | address space through `prlimit` if present; wall time |
 //! | none | any | advisory | advisory (proxy settings only) | advisory | wall time |
+//! | instance | a cloud instance that is itself the sandbox (`HAN_INSTANCE_ISOLATION` set by the provisioner at creation: a gVisor sandbox on Agent37) | the instance's own disk, holding only this session; nothing confines the agent inside it, so it can read what the host keeps there (the agent's key, the host node's data) | the provider's egress allow-list for the whole instance; the proxy only if the agent honours the proxy settings | resolves names on the allow-list | the instance's size; wall time |
 //!
 //! MXC fails closed. Since Windows 11 Insider 26220 (`processmodel.dll`, October 2026) a loopback connect from
 //! inside a BaseContainer fails with `WSAEACCES` (10013), even to the container's own listener, and the only
@@ -47,26 +48,34 @@ use tokio::task::JoinHandle;
 /// Which backend to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Preference {
-    /// The best one this OS has: MXC on Windows, bubblewrap on Linux; otherwise none (advisory).
+    /// The best one this OS has: MXC on Windows, bubblewrap on Linux, else the instance when the host runs in
+    /// an isolated cloud instance; otherwise none (advisory).
     #[default]
     Auto,
     /// MXC, or fail.
     Mxc,
     /// bubblewrap, or fail.
     Bwrap,
+    /// The cloud instance the host runs in is the sandbox, or fail when the host does not run in one.
+    Instance,
     /// No sandbox (advisory).
     None,
 }
 
 impl Preference {
-    /// The preference a name stands for (`auto`, `mxc`, `bwrap`, `none`; empty is `auto`).
+    /// The preference a name stands for (`auto`, `mxc`, `bwrap`, `instance`, `none`; empty is `auto`).
     pub fn parse(name: &str) -> Result<Preference, String> {
         Ok(match name {
             "auto" | "" => Preference::Auto,
             "mxc" => Preference::Mxc,
             "bwrap" => Preference::Bwrap,
+            "instance" => Preference::Instance,
             "none" => Preference::None,
-            other => return Err(format!("unknown sandbox {other}: auto, mxc, bwrap or none")),
+            other => {
+                return Err(format!(
+                    "unknown sandbox {other}: auto, mxc, bwrap, instance or none"
+                ));
+            }
         })
     }
 }
@@ -245,6 +254,9 @@ pub fn probe(shim: &ShimCommand) -> Vec<BackendAvailability> {
     };
     native
         .into_iter()
+        .chain(std::iter::once(instance_availability(
+            std::env::var(INSTANCE_ENV).ok().as_deref(),
+        )))
         .chain(std::iter::once(BackendAvailability {
             backend: SandboxBackend::None,
             available: true,
@@ -252,6 +264,25 @@ pub fn probe(shim: &ShimCommand) -> Vec<BackendAvailability> {
             loopback_blocked: false,
         }))
         .collect()
+}
+
+/// The environment variable that says the host runs in an isolated cloud instance, and which. The provisioner
+/// sets it when it creates the instance (`han cloud`, for example `agent37 gvisor sandbox`); the provider replays
+/// it on every start. Nothing inside the instance sets it.
+pub const INSTANCE_ENV: &str = "HAN_INSTANCE_ISOLATION";
+
+/// Whether the `instance` backend is there, given the value of [`INSTANCE_ENV`].
+pub fn instance_availability(isolation: Option<&str>) -> BackendAvailability {
+    let isolation = isolation.map(str::trim).filter(|v| !v.is_empty());
+    BackendAvailability {
+        backend: SandboxBackend::Instance,
+        available: isolation.is_some(),
+        detail: match isolation {
+            Some(what) => format!("the instance is the sandbox: {what}"),
+            None => format!("not in an isolated cloud instance ({INSTANCE_ENV} is not set)"),
+        },
+        loopback_blocked: false,
+    }
 }
 
 /// Which backend a session with `pref` gets, given what `available` says, or why it gets none. This is the
@@ -273,6 +304,7 @@ pub fn admit(
     match pref {
         Preference::Mxc => named(SandboxBackend::Mxc),
         Preference::Bwrap => named(SandboxBackend::Bwrap),
+        Preference::Instance => named(SandboxBackend::Instance),
         Preference::None if allow_advisory => Ok(SandboxBackend::None),
         Preference::None => Err(SandboxError::AdvisoryNotAllowed(
             "the session asked for no sandbox".into(),
@@ -416,7 +448,8 @@ pub async fn launch(spec: SandboxSpec) -> Result<Sandboxed, SandboxError> {
         SandboxBackend::Mxc => mxc::launch(&spec).await?,
         #[cfg(target_os = "linux")]
         SandboxBackend::Bwrap => bwrap::launch(&spec).await?,
-        SandboxBackend::None => launch_none(&spec).await?,
+        SandboxBackend::None => launch_none(&spec)?,
+        SandboxBackend::Instance => launch_instance(&spec)?,
         #[allow(unreachable_patterns)]
         other => {
             return Err(SandboxError::Unavailable(format!(
@@ -581,7 +614,42 @@ pub(crate) fn from_tokio_child(
     }
 }
 
-async fn launch_none(spec: &SandboxSpec) -> Result<Sandboxed, SandboxError> {
+fn launch_none(spec: &SandboxSpec) -> Result<Sandboxed, SandboxError> {
+    let info = SandboxInfo {
+        backend: SandboxBackend::None,
+        fidelity: Fidelity::Advisory,
+        gaps: vec![
+            "no sandbox: filesystem, network, process and resource limits are advisory".into(),
+            "egress goes to the proxy only if the agent honours the proxy settings".into(),
+            "killing reaches the agent process, not necessarily its children".into(),
+        ],
+        dns_blocked: false,
+        proxy_inside: spec.proxy.as_ref().map(|p| p.addr),
+    };
+    launch_unconfined(spec, info)
+}
+
+/// The instance is the sandbox: the provider isolates it (from other instances, the provider's hosts and
+/// private networks) and limits its egress to an allow-list, and it holds this one session. Inside it the
+/// agent runs as a plain process, as advisory mode would, so what the instance holds besides the agent is
+/// within its reach; the gaps say so.
+fn launch_instance(spec: &SandboxSpec) -> Result<Sandboxed, SandboxError> {
+    let info = SandboxInfo {
+        backend: SandboxBackend::Instance,
+        fidelity: Fidelity::Enforced,
+        gaps: vec![
+            "the instance is the sandbox: inside it the agent is not confined, so it can read what the host keeps there (the agent's key, the host node's data, the model budget token)".into(),
+            "egress is limited by the instance's allow-list; the proxy sees it only if the agent honours the proxy settings".into(),
+            "killing reaches the agent process, not necessarily its children (deleting the instance ends them all)".into(),
+        ],
+        dns_blocked: false,
+        proxy_inside: spec.proxy.as_ref().map(|p| p.addr),
+    };
+    launch_unconfined(spec, info)
+}
+
+/// Starts the agent as a plain child process with its explicit environment.
+fn launch_unconfined(spec: &SandboxSpec, info: SandboxInfo) -> Result<Sandboxed, SandboxError> {
     let port = spec.proxy.as_ref().map(|p| p.addr.port());
     let env = build_env(spec, port, &spec.temp);
     let mut cmd = tokio::process::Command::new(&spec.program);
@@ -608,17 +676,6 @@ async fn launch_none(spec: &SandboxSpec) -> Result<Sandboxed, SandboxError> {
     let child = cmd
         .spawn()
         .map_err(|e| SandboxError::Spawn(format!("{}: {e}", spec.program.display())))?;
-    let info = SandboxInfo {
-        backend: SandboxBackend::None,
-        fidelity: Fidelity::Advisory,
-        gaps: vec![
-            "no sandbox: filesystem, network, process and resource limits are advisory".into(),
-            "egress goes to the proxy only if the agent honours the proxy settings".into(),
-            "killing reaches the agent process, not necessarily its children".into(),
-        ],
-        dns_blocked: false,
-        proxy_inside: spec.proxy.as_ref().map(|p| p.addr),
-    };
     Ok(from_tokio_child(child, info, Vec::new()))
 }
 
@@ -732,5 +789,83 @@ mod tests {
             admit(Preference::None, true, &found).unwrap(),
             SandboxBackend::None
         );
+    }
+
+    #[test]
+    fn the_instance_is_a_sandbox_only_where_the_provisioner_said_so() {
+        assert_eq!(Preference::parse("instance").unwrap(), Preference::Instance);
+        let outside = [
+            av(SandboxBackend::Bwrap, false, false),
+            instance_availability(None),
+            none(),
+        ];
+        assert!(!instance_availability(Some("  ")).available);
+        // named and absent: an error, never advisory
+        assert!(matches!(
+            admit(Preference::Instance, true, &outside),
+            Err(SandboxError::Unavailable(m)) if m.contains(INSTANCE_ENV)
+        ));
+        let inside = [
+            av(SandboxBackend::Bwrap, false, false),
+            instance_availability(Some("agent37 gvisor sandbox")),
+            none(),
+        ];
+        assert_eq!(
+            admit(Preference::Instance, false, &inside).unwrap(),
+            SandboxBackend::Instance
+        );
+        // auto takes a working native sandbox first, else the instance, and never advisory before it
+        assert_eq!(
+            admit(Preference::Auto, false, &inside).unwrap(),
+            SandboxBackend::Instance
+        );
+        let both = [
+            av(SandboxBackend::Bwrap, true, false),
+            instance_availability(Some("agent37 gvisor sandbox")),
+            none(),
+        ];
+        assert_eq!(
+            admit(Preference::Auto, false, &both).unwrap(),
+            SandboxBackend::Bwrap
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_launch_says_what_it_does_not_confine() {
+        let dir = std::env::temp_dir().join(format!("han-instance-launch-{}", std::process::id()));
+        let program = if cfg!(windows) {
+            PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()))
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        let args = if cfg!(windows) {
+            vec!["/C".into(), "exit 0".into()]
+        } else {
+            vec!["-c".into(), "exit 0".into()]
+        };
+        let spec = SandboxSpec {
+            session: "s".into(),
+            backend: Preference::Instance,
+            program,
+            args,
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            rw: Vec::new(),
+            ro: Vec::new(),
+            volatile_dirs: Vec::new(),
+            temp: dir.clone(),
+            proxy: None,
+            allow_advisory: false,
+            limits: Limits::default(),
+            shim: dummy_shim(),
+            inside_port: None,
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = launch_instance(&spec).unwrap();
+        assert_eq!(s.info.backend, SandboxBackend::Instance);
+        assert_eq!(s.info.fidelity, Fidelity::Enforced);
+        assert!(s.info.gaps.iter().any(|g| g.contains("agent's key")));
+        assert_eq!(s.wait().await, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

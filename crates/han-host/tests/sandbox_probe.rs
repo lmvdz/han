@@ -574,6 +574,7 @@ async fn wall_time_and_kill_end_the_tree() {
             SandboxBackend::Mxc => Preference::Mxc,
             SandboxBackend::Bwrap => Preference::Bwrap,
             SandboxBackend::None => Preference::None,
+            SandboxBackend::Instance => Preference::Instance,
         })
         .unwrap_or_else(|| {
             eprintln!(

@@ -128,8 +128,10 @@ and per node (4), a request timeout (30 s), frames at `han/1`'s maximum, memos a
 per account are the ledger's bound. A client retries a request once on a fresh connection when its connection fails:
 every request is idempotent.
 
-The iroh endpoint accepts `han/1` and `han-talk/1` today; serving `han-pay/1` on it needs its ALPN added there the way
-`han-talk/1` was (`IrohTransport::talk`). `MemTransport` carries it as is.
+The iroh endpoint serves `han-pay/1` when bound with `IrohOptions::pay` (`IrohTransport::pay`; `han credits serve`);
+a node that only pays dials it with `IrohTransport::pay_dialer` (`han node --credits-issuer <node id>`), and the node
+API exposes the rail as `PayHold`, `PayCapture` (face commands), `PayRelease`, `PayHoldGet` and `PayBalance`. Accepting a
+quote (`TalkSend` with `terms`) makes the hold. `MemTransport` carries it as is. See `docs/gatekeeper.md`.
 
 ## A priced outcome on the rail
 

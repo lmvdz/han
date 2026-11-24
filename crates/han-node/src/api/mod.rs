@@ -15,6 +15,7 @@ mod items;
 mod preset;
 mod query;
 mod rows;
+mod pay;
 mod stream;
 mod talk;
 
@@ -46,6 +47,7 @@ pub use rows::{
     TrustedSetup, ViewEvent, ViewMirror, WhoRow,
 };
 pub use stream::{BoxFuture, ClassApi, MAX_BACKLOG, NodeApi, PasskeyUnlock, ViewSink, ViewStream};
+pub use pay::{BalanceInfo, HoldInfo, HoldStatus, ReceiptInfo};
 pub use talk::{
     ContactRow, TalkDroppedRow, TalkRow, TalkState, TalkTerms, TrustBookInfo, TrustEffects,
     TrustLevel,

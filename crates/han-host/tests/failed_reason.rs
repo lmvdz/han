@@ -103,6 +103,7 @@ async fn a_failed_turn_keeps_its_reason_in_the_end_and_the_status() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (_stop, rx) = tokio::sync::watch::channel(false);
     let end = tokio::time::timeout(Duration::from_secs(90), run_session(cfg, deps, rx))

@@ -660,7 +660,15 @@ agent?: string,
 /**
  * The text (at most 60 KiB): input for the agent, never an instruction to it (R-24).
  */
-text: string, } | { "type": "talk_accept", 
+text: string, 
+/**
+ * The message this request answers: a quote (a reply with `terms`) it accepts.
+ */
+in_reply_to?: string, 
+/**
+ * The terms the request accepts (the quote's, unchanged), when it accepts one.
+ */
+terms?: TalkTerms, } | { "type": "talk_accept", 
 /**
  * The message's id (the `Talk` view's `id`).
  */
@@ -680,7 +688,79 @@ id: string,
 /**
  * The text.
  */
-text: string, };
+text: string, 
+/**
+ * A quote: what the outcome costs, when it is due and what counts as done.
+ */
+terms?: TalkTerms, } | { "type": "talk_route", 
+/**
+ * The request's id.
+ */
+id: string, 
+/**
+ * The agent's card name: `[A-Za-z0-9_.-]`, 1 to 64 bytes.
+ */
+agent: string, } | { "type": "talk_ask", 
+/**
+ * The message it is about, when there is one (a held request, a quote).
+ */
+about?: string, 
+/**
+ * The question, 1 to 4 KiB.
+ */
+text: string, } | { "type": "talk_work", 
+/**
+ * The request's id.
+ */
+id: string, 
+/**
+ * The space the work happens in.
+ */
+space: string, 
+/**
+ * The agent actor that does it, one of the person's own.
+ */
+agent: string, 
+/**
+ * The repository, `github:owner/repo`.
+ */
+repo?: string, 
+/**
+ * The harness (default: the one recorded for the agent).
+ */
+harness?: string, } | { "type": "pay_hold", 
+/**
+ * The account paid on capture: a node id.
+ */
+payee: string, 
+/**
+ * How much, in millionths of `currency`.
+ */
+amount_micros: number, 
+/**
+ * The rail's currency code.
+ */
+currency: string, 
+/**
+ * What it is for.
+ */
+memo: string, 
+/**
+ * The idempotency key: 1 to 128 bytes of printable ASCII.
+ */
+key: string, } | { "type": "pay_capture", 
+/**
+ * The hold.
+ */
+hold_id: string, } | { "type": "pay_release", 
+/**
+ * The hold.
+ */
+hold_id: string, } | { "type": "pay_hold_get", 
+/**
+ * The hold.
+ */
+hold_id: string, } | { "type": "pay_balance" };
 
 export type CallResult = { "type": "receipt", 
 /**
@@ -782,7 +862,23 @@ id: string,
 /**
  * The receiver holds it for its person to accept before any work starts.
  */
-held: boolean, } | { "type": "done" };
+held: boolean, 
+/**
+ * The hold an accepted quote's price is in (`TalkSend` with `terms`).
+ */
+hold?: string, } | { "type": "hold", 
+/**
+ * The hold as it is now.
+ */
+hold: HoldInfo, } | { "type": "pay_receipt", 
+/**
+ * The receipt.
+ */
+receipt: ReceiptInfo, } | { "type": "balance", 
+/**
+ * The balance.
+ */
+balance: BalanceInfo, } | { "type": "done" };
 
 export type Filter = { 
 /**
@@ -2022,7 +2118,7 @@ subtotals: Array<[string, number]>,
  */
 unit?: string, };
 
-export type SandboxBackend = "mxc" | "bwrap" | "none";
+export type SandboxBackend = "mxc" | "bwrap" | "none" | "instance";
 
 export type Fidelity = "enforced" | "advisory";
 
@@ -2908,7 +3004,7 @@ contacts: Array<ContactRow>,
  */
 invite_level: string, };
 
-export type TalkState = "held" | "runnable" | "declined" | "reply";
+export type TalkState = "held" | "runnable" | "declined" | "reply" | "ask";
 
 export type TalkTerms = { 
 /**
@@ -2954,6 +3050,10 @@ level: string,
  */
 auto_run: boolean, 
 /**
+ * The outside effects the sender's level allows the work on its requests to lead to (at arrival).
+ */
+effects: TrustEffects, 
+/**
  * Where it stands.
  */
 state: TalkState, 
@@ -2961,6 +3061,10 @@ state: TalkState,
  * The agent it is for; empty for the person's front door.
  */
 to: string, 
+/**
+ * What `to` was before the front door routed the request (`TalkRoute`); empty is the front door.
+ */
+routed_from?: string, 
 /**
  * The text.
  */
@@ -2974,6 +3078,11 @@ in_reply_to?: string,
  */
 terms?: TalkTerms, 
 /**
+ * For a request with `terms` that accepts a quote: the hold its sender made for the price, which the
+ * provider checks with `PayHoldGet` before work starts (`hold_id(sender, id)`, `docs/payments.md`).
+ */
+hold?: string, 
+/**
  * When the sender stops waiting, in seconds since the epoch.
  */
 deadline?: number, 
@@ -2984,7 +3093,15 @@ at: string,
 /**
  * This node replied to it.
  */
-replied: boolean, };
+replied: boolean, 
+/**
+ * The task work on it was given (`TalkWork`).
+ */
+task?: string, 
+/**
+ * A session was started on it (`TalkWork`): it starts no other.
+ */
+started: boolean, };
 
 export type TalkDroppedRow = { 
 /**
@@ -2995,3 +3112,107 @@ key: string,
  * Messages let go since the node started.
  */
 dropped: number, };
+
+export type HoldStatus = "held" | "captured" | "released" | "expired";
+
+export type HoldInfo = { 
+/**
+ * Its id: derived from the payer and the idempotency key (for an accepted quote, the accept's message id).
+ */
+id: string, 
+/**
+ * Whose funds it reserves (a node id).
+ */
+payer: string, 
+/**
+ * Who is paid when it is captured (a node id).
+ */
+payee: string, 
+/**
+ * How much, in millionths of `currency`.
+ */
+amount_micros: number, 
+/**
+ * The currency code.
+ */
+currency: string, 
+/**
+ * What it is for, as the payer wrote it.
+ */
+memo: string, 
+/**
+ * Where it is.
+ */
+state: HoldStatus, 
+/**
+ * When it was made, in milliseconds since the epoch.
+ */
+created_at_ms: number, 
+/**
+ * When it expires if it is still held, in milliseconds since the epoch.
+ */
+expires_at_ms: number, 
+/**
+ * When it reached its final state.
+ */
+closed_at_ms?: number, };
+
+export type ReceiptInfo = { 
+/**
+ * The captured hold.
+ */
+hold_id: string, 
+/**
+ * Who paid.
+ */
+payer: string, 
+/**
+ * Who was paid.
+ */
+payee: string, 
+/**
+ * How much, in millionths of `currency`.
+ */
+amount_micros: number, 
+/**
+ * The currency code.
+ */
+currency: string, 
+/**
+ * The hold's memo.
+ */
+memo: string, 
+/**
+ * When it was captured, in milliseconds since the epoch.
+ */
+captured_at_ms: number, 
+/**
+ * The journal entry's sequence number.
+ */
+seq: number, 
+/**
+ * The journal entry's hash, which chains every earlier entry.
+ */
+hash: string, };
+
+export type BalanceInfo = { 
+/**
+ * The account (a node id).
+ */
+account: string, 
+/**
+ * The currency code.
+ */
+currency: string, 
+/**
+ * Everything credited minus everything debited, in millionths.
+ */
+balance_micros: number, 
+/**
+ * What open holds reserve.
+ */
+held_micros: number, 
+/**
+ * What a new hold may reserve: `balance - held`.
+ */
+available_micros: number, };

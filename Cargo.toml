@@ -23,6 +23,7 @@ members = [
     "apps/han",
     "apps/han-tui",
     "apps/han-faces",
+    "apps/han-web",
     "integrations/han-github",
 ]
 

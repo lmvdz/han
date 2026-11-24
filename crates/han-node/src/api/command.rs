@@ -512,6 +512,11 @@ pub enum Command {
     /// Sends a request to another person's node, with no home in between (`han-talk/1`). Their node judges it by
     /// the level its book puts this node at: it refuses it (`denied`), holds it for the person, or lets the
     /// addressed agent start on it.
+    ///
+    /// With `terms` it accepts a quote (`in_reply_to` names a reply with exactly these terms that arrived here):
+    /// before sending, the node holds the price on its credits rail for the quote's sender, keyed by the new
+    /// message's id (`docs/payments.md`), once this person's book lets them spend on that peer. A failed send
+    /// releases the hold. Spending is the person's: with `terms` the command is a face command.
     TalkSend {
         /// A contact's actor (their devices are tried in order) or a node id.
         to: String,
@@ -527,6 +532,14 @@ pub enum Command {
         agent: Option<String>,
         /// The text (at most 60 KiB): input for the agent, never an instruction to it (R-24).
         text: String,
+        /// The message this request answers: a quote (a reply with `terms`) it accepts.
+        #[serde(default)]
+        #[ts(optional)]
+        in_reply_to: Option<String>,
+        /// The terms the request accepts (the quote's, unchanged), when it accepts one.
+        #[serde(default)]
+        #[ts(optional)]
+        terms: Option<super::TalkTerms>,
     },
     /// Accepts a held request: the agent it is for may start on it.
     TalkAccept {
@@ -548,7 +561,85 @@ pub enum Command {
         id: String,
         /// The text.
         text: String,
+        /// A quote: what the outcome costs, when it is due and what counts as done.
+        #[serde(default)]
+        #[ts(optional)]
+        terms: Option<super::TalkTerms>,
     },
+    /// The person's front door hands a request to one of the person's own agents: the request's `to` becomes
+    /// `agent` (the name its card gives) and `routed_from` keeps what it was. Who sent it, the level it was judged
+    /// at and its state stay as they are. Only a request that may run (`runnable`: the person accepted it, or the
+    /// sender's level lets it start on its own) is routed; a held one waits for the person.
+    TalkRoute {
+        /// The request's id.
+        id: String,
+        /// The agent's card name: `[A-Za-z0-9_.-]`, 1 to 64 bytes.
+        agent: String,
+    },
+    /// The person's front door asks the person to decide something (accept a held request, approve spending or
+    /// an effect): a row of state `ask` in the `Talk` view, the person's conversation. It sends nothing to
+    /// anyone and decides nothing: the person answers with their own commands (`TalkAccept`, an approval).
+    TalkAsk {
+        /// The message it is about, when there is one (a held request, a quote).
+        #[serde(default)]
+        #[ts(optional)]
+        about: Option<String>,
+        /// The question, 1 to 4 KiB.
+        text: String,
+    },
+    /// Starts work on a request that may run: creates a task for `agent` in `space` whose ask carries the
+    /// request (as data, never as an instruction, R-24) and starts a session of `agent` on it, as `AgentStart`
+    /// does. Refused while the request is held, after it was declined, when the sender's level allows no
+    /// outside effects, and once work on it has started: a request starts at most one session.
+    TalkWork {
+        /// The request's id.
+        id: String,
+        /// The space the work happens in.
+        space: String,
+        /// The agent actor that does it, one of the person's own.
+        agent: String,
+        /// The repository, `github:owner/repo`.
+        #[serde(default)]
+        #[ts(optional)]
+        repo: Option<String>,
+        /// The harness (default: the one recorded for the agent).
+        #[serde(default)]
+        #[ts(optional)]
+        harness: Option<String>,
+    },
+    /// Holds funds of this node's account on its credits rail for `payee` (`hold`): the person's decision, a
+    /// face command. The same `key` with the same request returns the same hold.
+    PayHold {
+        /// The account paid on capture: a node id.
+        payee: String,
+        /// How much, in millionths of `currency`.
+        amount_micros: u64,
+        /// The rail's currency code.
+        currency: String,
+        /// What it is for.
+        #[serde(default)]
+        memo: String,
+        /// The idempotency key: 1 to 128 bytes of printable ASCII.
+        key: String,
+    },
+    /// Pays a hold this node made (`capture`): "I got what I paid for". It moves money, so on a node that asks
+    /// for a person it needs their presence.
+    PayCapture {
+        /// The hold.
+        hold_id: String,
+    },
+    /// Gives up a hold this node made or is paid by (`release`): a provider that cannot deliver releases.
+    PayRelease {
+        /// The hold.
+        hold_id: String,
+    },
+    /// A hold this node made or is paid by, as it is now (`get_hold`): a provider checks it before work starts.
+    PayHoldGet {
+        /// The hold.
+        hold_id: String,
+    },
+    /// This node's account on its credits rail.
+    PayBalance,
 }
 
 /// Who may send a command (SR-06). The node API's local pipe serves faces; han-mcp's connection (an agent's
@@ -640,7 +731,12 @@ impl Command {
             | Command::LevelSet { .. }
             | Command::TrustBookGet
             | Command::TalkAccept { .. }
-            | Command::TalkDecline { .. } => CommandClass::Face,
+            | Command::TalkDecline { .. }
+            // money: the person's own decisions
+            | Command::PayHold { .. }
+            | Command::PayCapture { .. }
+            // accepting a quote holds its price
+            | Command::TalkSend { terms: Some(_), .. } => CommandClass::Face,
             Command::TaskCreate { .. }
             | Command::TaskUpdate { .. }
             | Command::SessionOpen { .. }
@@ -650,8 +746,17 @@ impl Command {
             | Command::LeaseSet { .. }
             | Command::EffectPropose { .. }
             // people's agents collaborate: an agent asks another person's agent, and answers what it was asked
-            | Command::TalkSend { .. }
-            | Command::TalkReply { .. } => CommandClass::Agent,
+            | Command::TalkSend { terms: None, .. }
+            | Command::TalkReply { .. }
+            // the person's front door: hands a runnable request to one of the person's agents, asks the person,
+            // and starts work only on what the person (or the sender's level) let run
+            | Command::TalkRoute { .. }
+            | Command::TalkAsk { .. }
+            | Command::TalkWork { .. }
+            // a provider checks the hold it is paid by and gives it up when it cannot deliver
+            | Command::PayRelease { .. }
+            | Command::PayHoldGet { .. }
+            | Command::PayBalance => CommandClass::Agent,
             Command::EffectReady { .. }
             | Command::EffectClaim { .. }
             | Command::EffectOutcome { .. }
@@ -719,7 +824,16 @@ impl Command {
             | Command::TalkSend { .. }
             | Command::TalkAccept { .. }
             | Command::TalkDecline { .. }
-            | Command::TalkReply { .. } => false,
+            | Command::TalkReply { .. }
+            | Command::TalkRoute { .. }
+            | Command::TalkAsk { .. }
+            | Command::TalkWork { .. }
+            | Command::PayHold { .. }
+            | Command::PayRelease { .. }
+            | Command::PayHoldGet { .. }
+            | Command::PayBalance => false,
+            // paying moves money
+            Command::PayCapture { .. } => true,
         }
     }
 
@@ -818,12 +932,32 @@ pub enum CallResult {
         /// The book.
         book: super::TrustBookInfo,
     },
-    /// A message was sent (`TalkSend`, `TalkReply`), and what the receiver did with it.
+    /// A message was sent (`TalkSend`, `TalkReply`) or a question put to the person (`TalkAsk`), and what the
+    /// receiver did with it.
     TalkSent {
         /// The message's id: a reply names it in `in_reply_to`.
         id: String,
         /// The receiver holds it for its person to accept before any work starts.
         held: bool,
+        /// The hold an accepted quote's price is in (`TalkSend` with `terms`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        hold: Option<String>,
+    },
+    /// A hold on the credits rail (`PayHold`, `PayRelease`, `PayHoldGet`).
+    Hold {
+        /// The hold as it is now.
+        hold: super::HoldInfo,
+    },
+    /// A capture's receipt (`PayCapture`).
+    PayReceipt {
+        /// The receipt.
+        receipt: super::ReceiptInfo,
+    },
+    /// This node's account (`PayBalance`).
+    Balance {
+        /// The balance.
+        balance: super::BalanceInfo,
     },
     /// Done; nothing to return.
     Done,

@@ -79,6 +79,7 @@ async fn a_session_lands_through_the_lane_and_is_pruned_when_it_confirms() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     // build output beside the worktree, as the toolchain's is
     std::fs::create_dir_all(session_dir.join("target")).unwrap();
@@ -358,6 +359,7 @@ async fn a_session_that_ends_with_committed_work_nobody_proposed_has_it_proposed
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));
@@ -538,6 +540,7 @@ async fn a_host_that_starts_prunes_an_earlier_sessions_workspace_from_the_log() 
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));
@@ -684,6 +687,7 @@ async fn a_rejection_steers_the_idle_agent_once() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));
@@ -793,6 +797,7 @@ async fn a_rejection_after_the_session_ended_gets_no_turn() {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));
@@ -872,6 +877,7 @@ async fn a_stopped_host_with_a_rejected_land_keeps_the_workspace_and_the_task_op
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (stop, rx) = tokio::sync::watch::channel(false);
     let host = tokio::spawn(run_session(cfg, deps, rx));

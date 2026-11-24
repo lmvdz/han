@@ -71,15 +71,18 @@ fn state(s: TalkState) -> &'static str {
         TalkState::Runnable => "runnable",
         TalkState::Declined => "declined",
         TalkState::Reply => "reply",
+        TalkState::Ask => "ask",
     }
 }
 
 fn sent(r: CallResult) -> Result<(), Box<dyn std::error::Error>> {
     match r {
-        CallResult::TalkSent { id, held: true } => {
+        CallResult::TalkSent { id, held: true, .. } => {
             println!("sent {id}: held until they accept it");
         }
-        CallResult::TalkSent { id, held: false } => println!("sent {id}: it may start"),
+        CallResult::TalkSent {
+            id, held: false, ..
+        } => println!("sent {id}: it may start"),
         other => return Err(format!("unexpected answer: {other:?}").into()),
     }
     Ok(())
@@ -101,6 +104,8 @@ pub async fn run(args: TalkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     relays: Vec::new(),
                     agent,
                     text,
+                    in_reply_to: None,
+                    terms: None,
                 })
                 .await?,
         )?,
@@ -160,7 +165,15 @@ pub async fn run(args: TalkArgs) -> Result<(), Box<dyn std::error::Error>> {
             println!("declined {id}; the sender was told");
         }
         TalkCmd::Reply { id, text } => {
-            sent(client.call(Command::TalkReply { id, text }).await?)?;
+            sent(
+                client
+                    .call(Command::TalkReply {
+                        id,
+                        text,
+                        terms: None,
+                    })
+                    .await?,
+            )?;
         }
     }
     Ok(())

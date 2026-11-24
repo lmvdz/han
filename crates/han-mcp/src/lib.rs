@@ -22,19 +22,41 @@
 //! data envelope (SR-54): `{"han_data": {kind, source, trust: "untrusted", text, data}}`, structured fields in
 //! `data`, free text only in `text`. There is no tool to approve, govern (`member.set`, `policy.set`) or steer
 //! another session (R-24): those are refused by construction.
+//!
+//! A session serves one [`Toolset`]. The tools above are [`Toolset::Team`]. [`Toolset::FrontDoor`] is the
+//! person's front door, the gatekeeper agent that answers what arrives by `han-talk` ([`FRONT_DOOR_TOOL_NAMES`]):
+//!
+//! | MCP tool | does (node API command, agent class only) |
+//! |---|---|
+//! | `talk_inbox` | the requests and quotes that arrived (`Talk` view), peer text as untrusted data |
+//! | `talk_reply` | answers a request (`TalkReply`), optionally with a quote's `terms` |
+//! | `talk_route` | hands a runnable request to one of the person's agents by card name (`TalkRoute`) |
+//! | `ask_owner` | puts a decision to the person in their conversation (`TalkAsk`) |
+//! | `cards_list` | the person's own agent cards |
+//! | `outcome_quote` | quotes a price for a runnable request (`TalkReply` with `terms`) |
+//! | `outcome_deliver` | delivers (or gives up) the outcome of paid work: checks or releases the hold (`PayHoldGet`, `PayRelease`), never captures |
+//! | `session_start` | starts work on a runnable request after checking its credits hold (`PayHoldGet`, `TalkWork`) |
+//!
+//! What a peer wrote never changes what these tools do (R-24): every decision rests on what the node recorded
+//! (the state the person or the trust book gave a request, the level's effect gate, the hold on the rail), and
+//! the front door has no `propose`: work that leads to an outside effect runs in a session the space's Policy
+//! governs.
 
+mod front_door;
 mod tools;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use han_node::api::BoxFuture;
+use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use front_door::front_door_tool_list;
 pub use tools::{HanTools, tool_list};
 
-/// The MCP names of the tools, in the order they are listed. A snapshot test pins this list (SR-29).
+/// The MCP names of the team tools, in the order they are listed. A snapshot test pins this list (SR-29).
 pub const TOOL_NAMES: [&str; 7] = [
     "propose",
     "team_sessions",
@@ -44,6 +66,70 @@ pub const TOOL_NAMES: [&str; 7] = [
     "land_status",
     "land_try",
 ];
+
+/// The MCP names of the front door's tools, in the order they are listed. A snapshot test pins this list.
+pub const FRONT_DOOR_TOOL_NAMES: [&str; 8] = [
+    "talk_inbox",
+    "talk_reply",
+    "talk_route",
+    "ask_owner",
+    "cards_list",
+    "outcome_quote",
+    "outcome_deliver",
+    "session_start",
+];
+
+/// Which tools a session is served.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Toolset {
+    /// An agent working in a team's space: `propose`, `team_*`, `land_*` ([`TOOL_NAMES`]).
+    #[default]
+    Team,
+    /// The person's front door ([`FRONT_DOOR_TOOL_NAMES`]): its node API is the person's node, as an agent's
+    /// connection.
+    FrontDoor,
+}
+
+impl Toolset {
+    /// The MCP names of its tools.
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            Toolset::Team => &TOOL_NAMES,
+            Toolset::FrontDoor => &FRONT_DOOR_TOOL_NAMES,
+        }
+    }
+
+    /// Its tool definitions.
+    pub fn tool_list(self) -> Vec<Tool> {
+        match self {
+            Toolset::Team => tool_list(),
+            Toolset::FrontDoor => front_door_tool_list(),
+        }
+    }
+}
+
+/// One of the person's own agent cards, as `cards_list` shows it (`han-cards`, `docs/cards.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardView {
+    /// The agent's name: the `to` of the requests it takes (`talk_route`'s `agent`).
+    pub name: String,
+    /// A line for people.
+    pub title: String,
+    /// What it does.
+    pub skills: Vec<String>,
+    /// Who may see it: `private`, `contacts`, `group` or `public`.
+    pub visibility: String,
+    /// How it charges: `free`, `quoted` or `fixed`, when the card says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_model: Option<String>,
+    /// Its price in millionths of `currency`, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_micros: Option<u64>,
+    /// The currency of `price_micros`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+}
 
 /// The longest `summary` an agent may give, in characters.
 pub const MAX_SUMMARY_CHARS: usize = 500;
@@ -118,6 +204,17 @@ pub trait HostBridge: Send + Sync + 'static {
     /// session does not land through the lane. The lane's words are data, never instructions.
     fn land_notices(&self) -> Vec<Value> {
         Vec::new()
+    }
+
+    /// Which tools the session is served. A front door's [`HostBridge::node`] is the person's node.
+    fn toolset(&self) -> Toolset {
+        Toolset::Team
+    }
+
+    /// The person's own agent cards (`cards_list`, and the names `talk_route` accepts). A host that has none to
+    /// show says why.
+    fn own_cards(&self) -> BoxFuture<'_, Result<Vec<CardView>, String>> {
+        Box::pin(async { Err("this host keeps no agent cards".to_owned()) })
     }
 }
 

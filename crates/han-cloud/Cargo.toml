@@ -1,18 +1,23 @@
 [package]
 name = "han-cloud"
-description = "Where a person's HAN parts run when nothing runs on their own hardware: a compute-provider contract (isolated instances, egress allowlists, exec, fork) with an Agent37 implementation and an SSH-host implementation."
+description = "Where a person's HAN parts run when nothing runs on their own hardware: a compute-provider contract (isolated instances, egress allowlists, exec, fork) with an Agent37 implementation, the roles of a person's instances (person, agent session, executor) and the orchestration that brings them up and down."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The in-memory provider (`han_cloud::memory`), for tests of code that drives a provider.
+memory = []
+
 [dependencies]
+base64.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "macros"] }

@@ -79,6 +79,9 @@ pub enum TalkState {
     Declined,
     /// A reply to a request: nothing to run.
     Reply,
+    /// A question the person's front door asks the person (`TalkAsk`): nothing to run, nothing sent to anyone.
+    /// `in_reply_to` names the message it is about.
+    Ask,
 }
 
 /// What a message quotes, or the terms a request accepts.
@@ -114,10 +117,16 @@ pub struct TalkRow {
     pub level: String,
     /// The sender's level let the request start work without the person accepting it.
     pub auto_run: bool,
+    /// The outside effects the sender's level allows the work on its requests to lead to (at arrival).
+    pub effects: TrustEffects,
     /// Where it stands.
     pub state: TalkState,
     /// The agent it is for; empty for the person's front door.
     pub to: String,
+    /// What `to` was before the front door routed the request (`TalkRoute`); empty is the front door.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub routed_from: Option<String>,
     /// The text.
     pub text: String,
     /// The request a reply answers.
@@ -128,6 +137,11 @@ pub struct TalkRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub terms: Option<TalkTerms>,
+    /// For a request with `terms` that accepts a quote: the hold its sender made for the price, which the
+    /// provider checks with `PayHoldGet` before work starts (`hold_id(sender, id)`, `docs/payments.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hold: Option<String>,
     /// When the sender stops waiting, in seconds since the epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -136,6 +150,12 @@ pub struct TalkRow {
     pub at: String,
     /// This node replied to it.
     pub replied: bool,
+    /// The task work on it was given (`TalkWork`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task: Option<String>,
+    /// A session was started on it (`TalkWork`): it starts no other.
+    pub started: bool,
 }
 
 /// How many messages the `Talk` view let go because it was full (the oldest go first). The row has the empty

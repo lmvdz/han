@@ -218,6 +218,7 @@ async fn resolve(
             SandboxBackend::Mxc => Preference::Mxc,
             SandboxBackend::Bwrap => Preference::Bwrap,
             SandboxBackend::None => Preference::None,
+            SandboxBackend::Instance => Preference::Instance,
         },
     )
 }
@@ -326,9 +327,9 @@ impl Egress {
         )
         .await?;
         // Inside a sandbox the agent reaches the proxy through the shim's loopback port; without one, the
-        // proxy's own port.
+        // proxy's own port (the instance backend has no sandbox inside its instance either).
         let inside_port = match backend {
-            Preference::None => None,
+            Preference::None | Preference::Instance => None,
             _ => Some(sandbox::pick_inside_port().map_err(|e| e.to_string())?),
         };
         let port = inside_port.unwrap_or_else(|| self.proxy.addr().port());

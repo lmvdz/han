@@ -233,6 +233,7 @@ async fn story(backend: &str) {
         vcs: Arc::new(GitVcs::new(root.join("coder").join("objects"))),
         signer: Some((CODER.into(), "d1".into(), seed(2))),
         proxy_hook: None,
+        front_door: None,
     };
     let (host_stop, host_rx) = tokio::sync::watch::channel(false);
     let host_task = tokio::spawn(run_session(cfg, deps, host_rx));
