@@ -684,6 +684,9 @@ impl Home {
                             PinKey {
                                 public_key: k.public_key,
                                 status: han_core::policy::KeyStatus::Valid,
+                                alg: None,
+                                credential_id: None,
+                                rp_id: None,
                             },
                         )
                     })
@@ -782,6 +785,7 @@ impl Home {
                 attempt: eff.claims.len() as u64 + 1,
                 window: state.policy.launch_window,
             }),
+            presence_challenge: None, // a claim carries no presence (P-18)
         };
         let now = self.now_str();
         let pinned = self
@@ -872,8 +876,12 @@ impl Home {
             }
             return Err(self.profile_missing(g, &entry.author, None));
         };
-        if !author.keys.contains_key(&entry.key_id) {
-            return Err(WireError::denied("no valid key")); // R-12: nothing to verify against
+        if author
+            .keys
+            .get(&entry.key_id)
+            .is_none_or(|k| k.alg.is_some())
+        {
+            return Err(WireError::denied("no valid key")); // R-12, P-18: nothing to verify against; a passkey signs no entry
         }
         let public = author
             .public_key(&entry.key_id)

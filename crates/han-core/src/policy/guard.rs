@@ -309,10 +309,10 @@ pub(super) fn approval_candidates<'e>(
         .collect()
 }
 
-/// E3: a candidate is consumed if its key is valid (no candidate's author is guarded: the fold drops such
-/// approvals).
+/// E3: a candidate is consumed if its key is valid and its passkey presence holds (P-18); no
+/// candidate's author is guarded: the fold drops such approvals.
 pub(super) fn usable(ctx: &Ctx, a: &Approval) -> bool {
-    key_status(ctx, &a.author, &a.key_id) == Key::Valid
+    key_status(ctx, &a.author, &a.key_id) == Key::Valid && super::presence::holds(ctx, a)
 }
 
 /// How E3 resolves for a pick.
@@ -364,7 +364,7 @@ pub(super) fn guard_approval<'e>(
         }
         match key_status(ctx, &a.author, &a.key_id) {
             Key::Unpinned => return (Pick::Unpinned, Some(a)),
-            Key::Valid => return (Pick::Ok, Some(a)),
+            Key::Valid if super::presence::holds(ctx, a) => return (Pick::Ok, Some(a)),
             _ => {}
         }
     }

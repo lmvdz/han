@@ -19,6 +19,7 @@ mod doc;
 mod fold;
 pub(crate) mod gate;
 mod guard;
+pub mod presence;
 mod state;
 
 use std::collections::BTreeMap;
@@ -117,12 +118,22 @@ pub enum KeyStatus {
     Revoked,
 }
 
-/// A key as a pinned profile shows it. Policy reads only `status`.
+/// A key as a pinned profile shows it. Policy reads its `status`, and of a passkey (P-18) its
+/// `alg`, `publicKey` and `rpId`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyView {
     /// Valid or revoked.
     pub status: KeyStatus,
+    /// The public key (a passkey's is checked against its assertions).
+    #[serde(default)]
+    pub public_key: String,
+    /// `webauthn-es256` for a passkey; absent for an Ed25519 key.
+    #[serde(default)]
+    pub alg: Option<String>,
+    /// A passkey's relying party id.
+    #[serde(default)]
+    pub rp_id: Option<String>,
 }
 
 /// A profile pinned for an entry (`ProfileView` of `han.ts`). Policy reads only `actorKind`,

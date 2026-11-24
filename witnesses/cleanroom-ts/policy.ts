@@ -4,6 +4,7 @@ import {
   isActorId, isAction, isHex, isInt, isKeyId, isKind, isNonce, isPublicKey, isServerName, isSig, isSpaceId, isTime, isUnit,
   isProfileSpace, profileActorOf, serverOf, spaceServer, jcs, utf8len, jsonInts, isExtensionKind, sha256,
 } from "./wire.js";
+import { badPresence, isPasskey, PASSKEY_ALG, presenceCheck, presenceHolds } from "./presence.js";
 
 type A = any;
 const ok: Decision = { allow: true };
@@ -235,6 +236,7 @@ const idList = (a: A, max = 64) => Array.isArray(a) && a.length <= max && a.ever
 /** Closed body schema per kind; returns a reason or null. */
 export function badBody(kind: string, b: A): string | null {
   const c = (req: string[], opt: string[] = []) => closed(b, req, opt);
+  const pres = () => "presence" in b ? badPresence(b.presence, isKeyId) : null;   // P-18
   let e: string | null;
   switch (kind) {
     case "space.create": {
@@ -254,14 +256,19 @@ export function badBody(kind: string, b: A): string | null {
       return null;
     }
     case "member.set":
-      if ((e = c(["actor", "role"]))) return e;
+      if ((e = c(["actor", "role"], ["presence"])) || (e = pres())) return e;
       if (!isActorId(b.actor)) return "actor";
       return [...ROLES, "none"].includes(b.role) ? null : "role";
-    case "policy.set": return (e = c(["policy"])) ? e : badPolicyDoc(b.policy);
-    case "key.add":
-      if ((e = c(["keyId", "publicKey"]))) return e;
-      return isKeyId(b.keyId) && isPublicKey(b.publicKey) ? null : "key fields";
-    case "key.revoke": return (e = c(["keyId"])) ? e : isKeyId(b.keyId) ? null : "keyId";
+    case "policy.set": return (e = c(["policy"], ["presence"])) || (e = pres()) ? e : badPolicyDoc(b.policy);
+    case "key.add": {
+      if ((e = c(["keyId", "publicKey"], ["alg", "credentialId", "rpId", "presence"])) || (e = pres())) return e;
+      if (!isKeyId(b.keyId) || !isPublicKey(b.publicKey)) return "key fields";
+      const passkey = ["alg", "credentialId", "rpId"].filter((k) => k in b).length;
+      if (passkey !== 0 && passkey !== 3) return "a passkey's alg, credentialId and rpId come together";
+      if (passkey && !(b.alg === PASSKEY_ALG && typeof b.credentialId === "string" && /^[A-Za-z0-9_-]{1,1366}$/.test(b.credentialId) && isServerName(b.rpId))) return "passkey fields";
+      return null;
+    }
+    case "key.revoke": return (e = c(["keyId"], ["presence"])) || (e = pres()) ? e : isKeyId(b.keyId) ? null : "keyId";
     case "message":
       if ((e = c([], ["to"]))) return e;
       return !("to" in b) || (Array.isArray(b.to) && b.to.length <= 64 && b.to.every(isActorId)) ? null : "to";
@@ -286,7 +293,7 @@ export function badBody(kind: string, b: A): string | null {
       if ("change" in b && (e = badChange(b.change))) return e;
       return null;
     case "effect.approve":
-      if ((e = c(["proposal", "planDigest"], ["expiresAt", "evidence"]))) return e;
+      if ((e = c(["proposal", "planDigest"], ["expiresAt", "evidence", "presence"])) || (e = pres())) return e;
       if (!isHex(b.proposal) || !isHex(b.planDigest)) return "approve fields";
       if ("evidence" in b) {
         if ((e = closed(b.evidence, ["kind", "over"]))) return "evidence: " + e;
@@ -311,7 +318,7 @@ export function badBody(kind: string, b: A): string | null {
     case "checkpoint": return (e = c(["through"])) ? e : isInt(b.through) ? null : "through";
     case "redact": return (e = c(["target"])) ? e : isHex(b.target) ? null : "target";
     case "space.move":
-      if ((e = c(["to", "accept"]))) return e;
+      if ((e = c(["to", "accept"], ["presence"])) || (e = pres())) return e;
       if (!isServerName(b.to)) return "to";
       if ((e = closed(b.accept, ["keyId", "sig"]))) return "accept: " + e;
       return isKeyId(b.accept.keyId) && typeof b.accept.sig === "string" ? null : "accept fields" // sig grammar relaxed: vectors use a placeholder;
@@ -322,7 +329,7 @@ export function badBody(kind: string, b: A): string | null {
     case "session.close": return (e = c(["session"])) ? e : isHex(b.session) ? null : "session";
     case "session.input": return (e = c(["session"])) ? e : isHex(b.session) ? null : "session";
     case "agent.unguard":
-      if ((e = c(["agent"]))) return e;
+      if ((e = c(["agent"], ["presence"])) || (e = pres())) return e;
       return isActorId(b.agent) ? null : "agent";
     default:
       if (!isExtensionKind(kind)) return "unknown kind";
@@ -568,7 +575,7 @@ function namedActors(state: SpaceState | undefined, e: A): string[] {
  *  proposer and executor) and the E3 candidates in order up to and including the n-th usable by the profiles in `ctx` (n = the approvals the claim consumes, P-17): a valid key and an author not guarded at the claim (every one before it included, guarded ones too).
  *  The sequencer calls it again with what it fetched until it names nothing new: three calls at most. */
 /** E3: a candidate counts if its key is valid and its author is not guarded at the claim (a guarded agent's approval never counts, P-15). */
-function usable(s: SpaceState, ctx: PolicyCtx, x: A): boolean { return keyValid(ctx, x.author, x.keyId); }
+function usable(s: SpaceState, ctx: PolicyCtx, x: A): boolean { return keyValid(ctx, x.author, x.keyId) && presenceHolds((ctx.profiles as A)?.[x.author], x); }
 
 export function relevantActors(state: SpaceState | undefined, entry: Entry, ctx: PolicyCtx): ActorId[] {
   const e = entry as A;
@@ -599,6 +606,9 @@ export function decide(state: SpaceState | undefined, entry: Entry, ctx: PolicyC
   }
   // step 3: the author's key (R-12)
   if (!authorKeyValid(state, ctx, e)) return deny("author key not valid");
+  // step 3a: passkey presence (P-18), judged on the author's view (in its own profile space, that space's state, §4.3)
+  const view = state?.profile !== undefined && a === profileActorOf(state.space) ? state.profile : (ctx.profiles as A)?.[a];
+  const pr = presenceCheck(e, view); if (pr) return deny(pr);
   // step 4: no state yet
   if (!state) {
     if (e.kind !== "space.create") return inv("first entry must be space.create");
@@ -703,7 +713,8 @@ export function decide(state: SpaceState | undefined, entry: Entry, ctx: PolicyC
 function decideKey(s: SpaceState, e: A): Decision {
   const b = e.body as A, a = e.author as string;
   if (a !== profileActorOf(s.space) && a !== "@:" + spaceServer(s.space)) return deny("only the actor or its server");
-  if (e.kind === "key.add") return b.keyId in s.profile!.keys ? inv("keyId is single-use") : ok;
+  if (e.kind === "key.add" && b.keyId in s.profile!.keys) return inv("keyId is single-use");
+  if (e.kind === "key.add") return "alg" in b && s.profile!.actorKind !== "human" ? inv("only a human holds a passkey") : ok;
   return s.profile!.keys[b.keyId]?.status === "valid" ? ok : inv("key is not currently valid");
 }
 
@@ -868,7 +879,7 @@ function e3(s: SpaceState, ef: A, ctx: PolicyCtx): E3 {
       for (const x of ef.approvals) {
         if (x.author !== g || !openApproval(x, ctx.time)) continue;
         if (!(ctx.profiles as A)?.[g]) return { ok: false, code: "invalid", why: "guard has no pinned profile" };
-        if (keyValid(ctx, g, x.keyId)) { found = x; break; }
+        if (keyValid(ctx, g, x.keyId) && presenceHolds((ctx.profiles as A)?.[g], x)) { found = x; break; }
       }
     }
     if (!found) return { ok: false, code: "denied", why: "a guard has not approved" };
@@ -1073,7 +1084,12 @@ export function fold(state: SpaceState | undefined, record: LogRecord, ctx: Poli
       for (const ef of Object.values(s.effects) as A[]) ef.approvals = ef.approvals.filter((x: A) => x.consumedBy || !approvalDead(s, x));
       break;
     }
-    case "key.add": s.profile!.keys[b.keyId] = { publicKey: b.publicKey, status: "valid" }; break;
+    case "key.add": {
+      const k: A = { publicKey: b.publicKey, status: "valid" };
+      if (isPasskey(b)) { k.alg = b.alg; k.credentialId = b.credentialId; k.rpId = b.rpId; }   // P-18
+      s.profile!.keys[b.keyId] = k;
+      break;
+    }
     case "key.revoke": s.profile!.keys[b.keyId].status = "revoked"; break;
     case "task": {
       const parent = b.parent !== undefined ? (s.tasks as A)[b.parent] : undefined;
@@ -1129,6 +1145,7 @@ export function fold(state: SpaceState | undefined, record: LogRecord, ctx: Poli
       const ap: A = { id, author: a, keyId: e.keyId, actorKind: kindOf(ctx, a) };
       if (b.expiresAt !== undefined) ap.expiresAt = b.expiresAt;
       if (b.evidence !== undefined) ap.evidence = { kind: b.evidence.kind, over: b.evidence.over };
+      if (b.presence !== undefined) ap.presence = b.presence.keyId;   // P-18: re-checked at the claim (E3)
       ef.approvals.push(ap);
       dropExpired(ef, time);
       break;

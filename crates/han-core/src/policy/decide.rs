@@ -115,6 +115,9 @@ pub fn decide(state: Option<&SpaceState>, entry: &PolicyEntry, ctx: &Ctx) -> Ver
     if key_status(ctx, author, &entry.key_id) != Key::Valid {
         return deny("author key not valid");
     }
+    if let Some(v) = super::presence::check(entry, ctx) {
+        return v; // P-18, step 3a
+    }
     let Some(state) = state else {
         return decide_create(entry, ctx);
     };
@@ -234,13 +237,18 @@ fn decide_profile(state: &SpaceState, entry: &PolicyEntry, ctx: &Ctx) -> Verdict
         return deny(format!("{} not allowed in a profile space", entry.kind));
     };
     match &entry.body {
-        Body::KeyAdd(KeyAdd { key_id, .. }) | Body::KeyRevoke(KeyRevoke { key_id }) => {
+        Body::KeyAdd(KeyAdd { key_id, .. }) | Body::KeyRevoke(KeyRevoke { key_id, .. }) => {
             if author != actor && author != server {
                 return deny("only the actor or its server manages keys");
             }
             let adding = matches!(entry.body, Body::KeyAdd(_));
             if adding && profile.keys.contains_key(key_id) {
                 return invalid("keyIds are single-use");
+            }
+            if matches!(&entry.body, Body::KeyAdd(b) if b.alg.is_some())
+                && profile.actor_kind != ActorKind::Human
+            {
+                return invalid("only a human holds a passkey"); // P-18
             }
             if !adding
                 && profile.keys.get(key_id).map(|k| k.status) != Some(super::KeyStatus::Valid)

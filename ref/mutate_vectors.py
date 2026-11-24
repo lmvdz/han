@@ -84,7 +84,7 @@ MUTATIONS = [  # (rule, description, exact text in policy.py, replacement); text
     ('P-08', 'expired approvals accepted', '    if b.get("expiresAt") and ts(b["expiresAt"]) <= ts(ctx["time"]): return deny("approval already expired")', '    pass'),
     # 'guard approval needs no role' is retired in round 29: T2 drops the open approvals of a guard that loses its role, so the check is equivalent
     ('P-15', 'guard approval ignores expiry', '        if a.get("expiresAt") and ts(a["expiresAt"]) <= ts(ctx["time"]): continue\n        st = key_status(ctx, a["author"], a["keyId"])', '        st = key_status(ctx, a["author"], a["keyId"])'),
-    ('P-15', 'guard approval ignores keys', '        if st == "valid": return "ok", a\n    return "none", None\n\ndef live', '        return "ok", a\n    return "none", None\n\ndef live'),
+    ('P-15', 'guard approval ignores keys', '        if st == "valid" and presence_holds(ctx, a): return "ok", a\n    return "none", None\n\ndef live', '        return "ok", a\n    return "none", None\n\ndef live'),
     ('P-08', 'no supersede', 'if old.get("consumedBy") or (old["author"] != author and old in keep)]', 'if old.get("consumedBy") or old in keep]'),
     ('P-08', 'returned approvals unsuperseded', '                        gone.append(a)                         # superseded while it was consumed', '                        pass'),
     ('P-15', 'agent closing unguards itself', '        del s["sessions"][b["session"]]', '        if author == s["sessions"][b["session"]]["actor"]: s["guarded"].pop(author, None)\n        del s["sessions"][b["session"]]'),
@@ -343,6 +343,28 @@ MUTATIONS = [  # (rule, description, exact text in policy.py, replacement); text
     ('P-06', 'a try is claimed beyond the budget', 'if remaining(state, effect_source(state, eff)) < eff["cost"]["amount"]: return deny("E6 budget")', 'if eff["action"] != CHECK_ONLY and remaining(state, effect_source(state, eff)) < eff["cost"]["amount"]: return deny("E6 budget")'),
     ('§2', 'opaque Json nests 33 deep (X18)', '    if depth >= 32: return False', '    if depth > 32: return False'),
     ('P-08', 'a denied server\'s open approvals stay (X7)', '            or server_of(a["author"]) in s["policy"]["servers"]["deny"])', '            or False)'),
+    # P-18 passkey presence (DECISIONS-g2)
+    ('P-18', 'a device key approves alone', '        return deny("a passkey assertion is required (P-18)") if needs_presence(entry, p) or adds_passkey else None', '        return None'),
+    ('P-18', 'a passkey signs entries', '    if is_passkey(p["keys"][entry["keyId"]]): return deny("a passkey signs no entry (R-12)")\n', ''),
+    ('P-18', 'the challenge is not checked', '        return "clientDataJSON is not a webauthn.get over this entry"', '        pass'),
+    ('P-18', 'the challenge leaves the nonce out', '    e = {k: v for k, v in entry.items() if k not in ("sig", "id")}\n    e["body"] = dict(',
+              '    e = {k: v for k, v in entry.items() if k not in ("sig", "id", "nonce")}\n    e["body"] = dict('),
+    ('P-18', 'any rpId', '    if ad[:32] != hashlib.sha256(key["rpId"].encode("ascii")).digest(): return "authenticatorData is for another rpId"\n', ''),
+    ('P-18', 'UP not required', '    if not ad[32] & 0x01: return "the user was not present (UP)"\n', ''),
+    ('P-18', 'UV not required', '    if not ad[32] & 0x04: return "the user was not verified (UV)"\n', ''),
+    ('P-18', 'high-S accepted', '    return p256.verify(pk, ad + hashlib.sha256(cd).digest(), sig)',
+              '    rs = p256.parse_der(sig)\n    if rs and rs[1] > p256.HALF_N: sig = p256.encode_der(rs[0], p256.N - rs[1])\n    return p256.verify(pk, ad + hashlib.sha256(cd).digest(), sig)'),
+    ('P-18', 'revoked passkeys assert', '    valid = {kid: k for kid, k in p["keys"].items() if is_passkey(k) and k["status"] == "valid"}', '    valid = {kid: k for kid, k in p["keys"].items() if is_passkey(k)}'),
+    ('P-18', 'any passkey adds another', '        if valid: return deny("a new passkey needs the assertion of a valid one (P-18)")\n', ''),
+    ('P-18', 'leaving needs presence', '    if entry["kind"] == "member.set" and b["actor"] == entry["author"] and b["role"] == "none": return False\n', ''),
+    ('P-18', 'governance needs no presence', 'PRESENCE_KINDS = ("effect.approve", "policy.set", "space.move", "agent.unguard", "member.set", "key.add", "key.revoke")', 'PRESENCE_KINDS = ("effect.approve",)'),
+    ('P-18', 'revoking the last passkey frees the device', '    return bool(p) and p["actorKind"] == "human" and any(is_passkey(k) for k in p["keys"].values())',
+              '    return bool(p) and p["actorKind"] == "human" and any(is_passkey(k) and k["status"] == "valid" for k in p["keys"].values())'),
+    ('P-18', 'E3 ignores a revoked passkey', '        return bool(k) and is_passkey(k) and k["status"] == "valid"\n    return not passkey_bound(p)', '        return True\n    return not passkey_bound(p)'),
+    ('P-18', 'E3 counts device approvals made before binding', '        return bool(k) and is_passkey(k) and k["status"] == "valid"\n    return not passkey_bound(p)', '        return bool(k) and is_passkey(k) and k["status"] == "valid"\n    return True'),
+    ('P-18', 'guards ignore presence', '        if st == "valid" and presence_holds(ctx, a): return "ok", a', '        if st == "valid": return "ok", a'),
+    ('P-18', 'agents hold passkeys', '        if kind == "key.add" and "alg" in b and state["profile"]["actorKind"] != "human": return invalid("only a human holds a passkey")\n', ''),
+    ('P-18', 'non-canonical base64url', '    return raw if b64e(raw) == v else None', '    return raw'),
 ]
 
 def load_mutant(old, new):

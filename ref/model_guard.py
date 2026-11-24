@@ -542,7 +542,7 @@ MUTATIONS = {
     "unguardable-agents-claimable": ('        if g is None: return deny("E3 a guarded agent has no confirmed operator")', '        if g is None: continue'),
     "agents-without-an-operator-dropped": ('    return list(dict.fromkeys(guard_status(state, ctx, a).get("guard") for a in need))', '    return list(dict.fromkeys(g for g in (guard_status(state, ctx, a).get("guard") for a in need) if g))'),
     # "guard-approval-needs-no-role" (round 27) is retired in round 29: T2 drops a guard's open approvals when it loses its role, so E3's role check can no longer fire (an equivalent mutant)
-    "guard-key-ignored": ('        if st == "valid": return "ok", a\n    return "none", None\n\ndef live', '        return "ok", a\n    return "none", None\n\ndef live'),
+    "guard-key-ignored": ('        if st == "valid" and presence_holds(ctx, a): return "ok", a\n    return "none", None\n\ndef live', '        return "ok", a\n    return "none", None\n\ndef live'),
     "guard-approval-reused": ('        for a in chosen: a["consumedBy"] = eid', '        pass'),
     "owners-stand-in": [('    if not (author in guards and role in READ_ROLES):', '    if not ((author in guards or role == "owner") and role in READ_ROLES):'),
                         ('        if a["author"] != g or a.get("consumedBy")', '        if (a["author"] != g and role_of(state, a["author"]) != "owner") or a.get("consumedBy")')],

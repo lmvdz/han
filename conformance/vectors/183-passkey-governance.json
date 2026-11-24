@@ -1,0 +1,567 @@
+{
+ "name": "passkey-governance",
+ "rules": [
+  "P-18",
+  "P-03",
+  "P-04"
+ ],
+ "description": "G2: a passkey-bound owner's grants, policy and moves need its passkey; leaving does not; presence on another kind is invalid",
+ "profiles": {
+  ".": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@g:a.example": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@m:a.example": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@o:a.example": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@p:b.example": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@x:c.example": {
+   "actorKind": "service",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "a": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "b": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "e": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "l": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "m": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "p": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "x": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  }
+ },
+ "steps": [
+  {
+   "entry": {
+    "id": "7aa73054fd300440fa27325b0f0b4089afbbb42cdec4c13c449ccffeb002b3fc",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "space.create",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "policy": {
+      "visibility": "members",
+      "join": "invite",
+      "membersMayInvite": false,
+      "allowAgents": "any",
+      "approvals": [],
+      "separateApprover": false,
+      "budget": null,
+      "maxDelegationDepth": 4,
+      "minDurability": "local",
+      "launchWindow": 30,
+      "extensionsMinRole": "member",
+      "sessions": {
+       "watch": "member",
+       "read": "member",
+       "steer": "owner",
+       "modes": [
+        "auto",
+        "guarded"
+       ]
+      },
+      "servers": {
+       "deny": []
+      }
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-C",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:01Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "fad46c5650a2641d1c21ee25c943f575bc75a3c89382fb687f56b1cc72a57445",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@m:a.example",
+     "role": "member"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-m1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:02Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "9bd709d301c73160a7e92a0dd6331763f9328e9a4c8855f8f55d844f6bb9e400",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@p:b.example",
+     "role": "member"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-m2",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:03Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "d111ff9ad09027de8d8ea97f60c0d99fbf3adb4d0ff7f3c751d41301d32bf221",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@x:c.example",
+     "role": "member"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-m3",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:04Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "b85d6e9f7ddf76dc5b48cbb24390a4548563dc74cb4b95fbc1de9efc099b5136",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "message",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {},
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-m0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:05Z",
+   "expect": "allow",
+   "profiles": {
+    "@o:a.example": {
+     "actorKind": "human",
+     "operatorConfirmed": false,
+     "keys": {
+      "k1": {
+       "publicKey": "pk",
+       "status": "valid"
+      },
+      "pkO": {
+       "publicKey": "BLlzuJBlM4QsBGWNEFZVyeA2N3YLqEwAcGOaM1asXgdQR-ak01vA6paQp0yT83XsCxlcQ0j7rT-VSwFbh-UiyI4",
+       "status": "valid",
+       "alg": "webauthn-es256",
+       "credentialId": "YyjCRf8vaMB1ezs7t-uD3Q",
+       "rpId": "han.example"
+      }
+     }
+    },
+    "@m:a.example": {
+     "actorKind": "human",
+     "operatorConfirmed": false,
+     "keys": {
+      "k1": {
+       "publicKey": "pk",
+       "status": "valid"
+      },
+      "pkM": {
+       "publicKey": "BPk7G2zTlSstYyjgDwnJtYR7gKB_xtxX0sy5YgbVXvSAVtV0FgeWfZ40i1ON16hi-32zHkBLxWdqc4TTXygfGgw",
+       "status": "valid",
+       "alg": "webauthn-es256",
+       "credentialId": "kR_a1dGFFPSqmDWJBm0Pkg",
+       "rpId": "han.example"
+      }
+     }
+    }
+   }
+  },
+  {
+   "entry": {
+    "id": "8787b6e1e78259f6a71aca16e1799fe6165e908b8a967d93490325a701b361e5",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@g:a.example",
+     "role": "guest"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-g0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:06Z",
+   "expect": "denied",
+   "note": "granting a role is governance"
+  },
+  {
+   "entry": {
+    "id": "907e02efc6d125d28c0863f0998d694ff246039d381758967ac6c2525f6515f4",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@g:a.example",
+     "role": "guest",
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiX1FtbXFKX1ZLbXR1TUR0bzBKRlk2S3Vtem9zRzZxOEFoSVZ1NTdJcDZMSSIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEQCIBT2gklFwdUkTsjoGBBAirwOsOFO1paPqOg76fZPI60TAiAW8EOF9wTrGAEEWT5Kbi5upFCots2x-hscKSfKjBFWvA"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-g1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:07Z",
+   "expect": "allow",
+   "check": {
+    "roles.@g:a.example": "guest"
+   }
+  },
+  {
+   "entry": {
+    "id": "f5ffacadd8440893a1d4aba48d61da4af98c122506261e7ddb0bcd92ea985d5a",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "policy.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "policy": {
+      "visibility": "members",
+      "join": "open",
+      "membersMayInvite": false,
+      "allowAgents": "any",
+      "approvals": [],
+      "separateApprover": false,
+      "budget": null,
+      "maxDelegationDepth": 4,
+      "minDurability": "local",
+      "launchWindow": 30,
+      "extensionsMinRole": "member",
+      "sessions": {
+       "watch": "member",
+       "read": "member",
+       "steer": "owner",
+       "modes": [
+        "auto",
+        "guarded"
+       ]
+      },
+      "servers": {
+       "deny": []
+      }
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-pol0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:08Z",
+   "expect": "denied"
+  },
+  {
+   "entry": {
+    "id": "b4f65d7ed15b0e4aa4b836c47df649fb50053d3a38c147468af87774985aa44a",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "policy.set",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "policy": {
+      "visibility": "members",
+      "join": "open",
+      "membersMayInvite": false,
+      "allowAgents": "any",
+      "approvals": [],
+      "separateApprover": false,
+      "budget": null,
+      "maxDelegationDepth": 4,
+      "minDurability": "local",
+      "launchWindow": 30,
+      "extensionsMinRole": "member",
+      "sessions": {
+       "watch": "member",
+       "read": "member",
+       "steer": "owner",
+       "modes": [
+        "auto",
+        "guarded"
+       ]
+      },
+      "servers": {
+       "deny": []
+      }
+     },
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiV3ZHM1UyTXFvamp0UE45cWViVFZSeDJLX3VCSkxCdDI5aU9leURGLVhPayIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEQCIGaNSs8dla8VJkB3TocO_9juSGiH-9EzydlnJ3KxMXOhAiAxL3oiYdu9xr_PqQobgiJe2LHUTGlA6WNzpFriVR7xvA"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-pol1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:09Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "3c8d47077d22a417c94c9e6be788b1fab7dfeab8c7c46a742b222f1cc967bb54",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "member.set",
+    "author": "@m:a.example",
+    "keyId": "k1",
+    "body": {
+     "actor": "@m:a.example",
+     "role": "none"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-l0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:10Z",
+   "expect": "allow",
+   "note": "leaving only gives up authority"
+  },
+  {
+   "entry": {
+    "id": "87aac88744a9129463874c607c4b35052d6fec048d36acc00523461a8bbecc71",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "space.move",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "to": "b.example",
+     "accept": {
+      "keyId": "h1",
+      "sig": "signature-checked-by-Log-and-mirrors"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-mv0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:11Z",
+   "expect": "denied"
+  },
+  {
+   "entry": {
+    "id": "a53be97ad4a16faf9c0bb264d4122cccf70acdc9a359e13ddd9b36e3b5c90224",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "message",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY1kwNEhfTEVFR0V2T2NpVC03TjRZc0tuNDFhOWtpc2JhLV9qTW5RNWQ4ayIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIQDGeF5gxrFvlbHY1y6GI3FwAcOLNcYKgpzC80fUD98wawIgCnL_1M2LgFegKF18_zraiVa7CHABCKPvyyZM16LxOVI"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-bad",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:12Z",
+   "expect": "invalid",
+   "note": "presence only on the kinds that take it"
+  },
+  {
+   "entry": {
+    "id": "72032432e9d26b277758972dee668724a55d0c574a593e10eb68dd9fb6bdbe10",
+    "v": 1,
+    "space": "s1:a.example",
+    "kind": "space.move",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "to": "b.example",
+     "accept": {
+      "keyId": "h1",
+      "sig": "signature-checked-by-Log-and-mirrors"
+     },
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiMlNBTDI5a0VwQ2NDQnYtdFN4ZEpxXzRzdFoxbzlsbk5GbjBhVXVNM1JyMCIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIQC_LX1sM4DyP2hFdlNmIOkYfrosvyiBzW5rP4xYm0bBCQIgR8ebtqHRYrz2fcUFuXbrO8KGp4D5MgGeqTMIDwxbFVQ"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-mv1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:13Z",
+   "expect": "allow"
+  }
+ ],
+ "ids": {
+  "C": "7aa73054fd300440fa27325b0f0b4089afbbb42cdec4c13c449ccffeb002b3fc",
+  "bad": "a53be97ad4a16faf9c0bb264d4122cccf70acdc9a359e13ddd9b36e3b5c90224",
+  "g0": "8787b6e1e78259f6a71aca16e1799fe6165e908b8a967d93490325a701b361e5",
+  "g1": "907e02efc6d125d28c0863f0998d694ff246039d381758967ac6c2525f6515f4",
+  "l0": "3c8d47077d22a417c94c9e6be788b1fab7dfeab8c7c46a742b222f1cc967bb54",
+  "m0": "b85d6e9f7ddf76dc5b48cbb24390a4548563dc74cb4b95fbc1de9efc099b5136",
+  "m1": "fad46c5650a2641d1c21ee25c943f575bc75a3c89382fb687f56b1cc72a57445",
+  "m2": "9bd709d301c73160a7e92a0dd6331763f9328e9a4c8855f8f55d844f6bb9e400",
+  "m3": "d111ff9ad09027de8d8ea97f60c0d99fbf3adb4d0ff7f3c751d41301d32bf221",
+  "mv0": "87aac88744a9129463874c607c4b35052d6fec048d36acc00523461a8bbecc71",
+  "mv1": "72032432e9d26b277758972dee668724a55d0c574a593e10eb68dd9fb6bdbe10",
+  "pol0": "f5ffacadd8440893a1d4aba48d61da4af98c122506261e7ddb0bcd92ea985d5a",
+  "pol1": "b4f65d7ed15b0e4aa4b836c47df649fb50053d3a38c147468af87774985aa44a"
+ }
+}

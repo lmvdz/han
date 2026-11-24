@@ -1,14 +1,17 @@
 //! `han-presence`: a human-presence check the node runs before it signs an approval.
 //!
 //! Terminal input is shared and injectable (other processes, terminal plugins, built-in agents, attached
-//! clients), so a key press in a face proves nothing about who is at the device. The node therefore asks the
-//! operating system to confirm a person out of band, with a prompt that names the action and the short plan
-//! digest: Windows Hello on Windows, Touch ID on macOS, polkit on Linux. The prompt runs on the node, never in
-//! a face.
+//! clients), so a key press in a face proves nothing about who is at the device. Two kinds of check exist:
 //!
-//! The check is local to the device and changes nothing on the wire. A build without a backend for its
-//! platform denies; nothing here allows by default. Doubles that allow exist only under the `test-doubles`
-//! feature (and `cfg(test)`).
+//! * **Passkey presence** ([`passkey`], DECISIONS-g2, P-18), for a node nobody sits at, such as a cloud node:
+//!   the person's WebAuthn passkey signs an assertion over the exact entry, which goes into the signed log,
+//!   where every member re-checks it. The node cannot make one.
+//! * **Local operating-system prompts**, optional, for a node on the person's own machine: Windows Hello,
+//!   Touch ID, polkit, with a prompt that names the action and the short plan digest. They gate the node's
+//!   own signing and change nothing on the wire.
+//!
+//! A device without a backend for its platform denies; nothing here allows by default. Doubles that allow
+//! exist only under the `test-doubles` feature (and `cfg(test)`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -16,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod deny;
+pub mod passkey;
 pub mod polkit;
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod testing;
@@ -164,6 +168,9 @@ pub enum BackendChoice {
     Polkit,
     /// No check: approvals that require presence fail.
     None,
+    /// Passkey presence (P-18): no prompt on this device; a face returns the person's WebAuthn assertion,
+    /// which the entry carries. The OS check of this backend refuses everything.
+    Passkey,
     /// Confirms every prompt at once. Exists only in builds with `test-doubles` (the `conformance` builds of
     /// the test rigs); a release build neither parses nor builds it.
     #[cfg(feature = "test-doubles")]
@@ -179,6 +186,7 @@ impl BackendChoice {
             BackendChoice::TouchId => "touch-id",
             BackendChoice::Polkit => "polkit",
             BackendChoice::None => "none",
+            BackendChoice::Passkey => "passkey",
             #[cfg(feature = "test-doubles")]
             BackendChoice::TestAllow => "test-allow",
         }
@@ -227,6 +235,10 @@ impl BackendChoice {
                 }
             }
             BackendChoice::None => <dyn Presence>::deny_all(),
+            BackendChoice::Passkey => Arc::new(DenyAll::new(
+                "this node takes passkey presence: confirm with your passkey in a face (WebAuthn); there is \
+                 no prompt on this device",
+            )),
             #[cfg(feature = "test-doubles")]
             BackendChoice::TestAllow => Arc::new(testing::AllowAll),
         }
@@ -256,11 +268,12 @@ impl FromStr for BackendChoice {
             "touch-id" => BackendChoice::TouchId,
             "polkit" => BackendChoice::Polkit,
             "none" => BackendChoice::None,
+            "passkey" => BackendChoice::Passkey,
             #[cfg(feature = "test-doubles")]
             "test-allow" => BackendChoice::TestAllow,
             other => {
                 return Err(format!(
-                    "presence.backend: {other:?} is not auto, windows-hello, touch-id, polkit or none"
+                    "presence.backend: {other:?} is not auto, windows-hello, touch-id, polkit, passkey or none"
                 ));
             }
         })

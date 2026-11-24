@@ -373,6 +373,10 @@ async fn a_forged_profile_chain_is_refused() {
     swapped[1].entry.body = Body::KeyAdd(KeyAdd {
         key_id: "d2".into(),
         public_key: key(99).public_key().to_base64url(),
+        alg: None,
+        credential_id: None,
+        rp_id: None,
+        presence: None,
     });
     assert!(verify_profile_chain(BOB, &keys, &swapped).is_err());
 

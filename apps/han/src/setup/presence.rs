@@ -1,9 +1,9 @@
 //! Prepare the operating-system action used by the normal Linux presence backend.
 
 use super::Res;
-#[cfg(any(target_os = "linux", test))]
 #[cfg(target_os = "linux")]
 use han_proc::NoWindow as _;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 #[cfg(target_os = "linux")]

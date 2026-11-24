@@ -23,9 +23,9 @@ export interface Entry<K extends KindName = KindName> {
   contentHash: Hex | ""; // sha256(JCS(content)); "" iff no content is sent (allowed when the kind's content fields are all optional). Log-owned (R-25)
   refs: EntryId[];       // same-space only (R-05)
   seen: Seq;             // ≤ head at append (R-17)
-  nonce: string;         // 26 chars [a-z2-7]; reused only when resending the same entry (R-06). Log-owned: Policy never reads it (R-25)
-  time: Time;            // author's clock; informational, never a Policy input (R-11, R-25)
-  sig: Sig;              // Ed25519(key, "han-sig-v1\n" ‖ id); checked by the Log, never by Policy (R-25)
+  nonce: string;         // 26 chars [a-z2-7]; reused only when resending the same entry (R-06). Log-owned: Policy reads it only as part of a presence challenge (P-18, R-25)
+  time: Time;            // author's clock; informational, never a Policy input (R-11, R-25) beyond a presence challenge (P-18)
+  sig: Sig;              // Ed25519(key, "han-sig-v1\n" ‖ id); checked by the Log, never by Policy (R-25). Always a device's Ed25519 key, never a passkey (P-18)
 }
 
 export type Durability = "local" | "replicated";
@@ -70,16 +70,16 @@ export interface Bodies {
     forkOf?: { space: SpaceId; through: Seq };
     profile?: { actorKind: ActorKind; operator?: ActorId; key: { keyId: KeyId; publicKey: string } };   // an agent or service MUST name its operator here (invalid otherwise, §4.3); a human names none. Fixed for the life of the profile; it only confirms and withdraws
   };
-  "member.set": { actor: ActorId; role: Role | "none" };
-  "policy.set": { policy: PolicyDoc };
-  "key.add": { keyId: KeyId; publicKey: string };
-  "key.revoke": { keyId: KeyId };
+  "member.set": { actor: ActorId; role: Role | "none"; presence?: Presence };   // presence: P-18, required of a passkey-bound author except when leaving ({actor: author, role: "none"})
+  "policy.set": { policy: PolicyDoc; presence?: Presence };
+  "key.add": { keyId: KeyId; publicKey: string; alg?: "webauthn-es256"; credentialId?: string; rpId?: ServerName; presence?: Presence };   // alg, credentialId and rpId together: a passkey (P-18), publicKey its uncompressed P-256 point (65 bytes); absent: an Ed25519 key (32 bytes)
+  "key.revoke": { keyId: KeyId; presence?: Presence };
   "message": { to?: ActorId[] };
   "task": { to: ActorId[]; budget?: Budget; parent?: EntryId; deadline?: Time; external?: string };   // external: a reference outside HAN, such as an issue's address; printable ASCII without spaces, 1–1024 chars; opaque to Policy (§5)
   "task.update": { task: EntryId; state: TaskState };
   "task.cancel": { task: EntryId };
   "effect.propose": { executor: ActorId; action: string; planDigest: Hex; cost?: Budget; repeatable: boolean; task?: EntryId; expiresAt?: Time; change?: Change };   // change (round 33, P-17): a vcs.land's summary, the plan's args.change copied; only for action "vcs.land"
-  "effect.approve": { proposal: EntryId; planDigest: Hex; expiresAt?: Time; evidence?: ApprovalEvidence };   // evidence (round 33, P-17): the record the approval rests on; the record's BlobRef is in the content
+  "effect.approve": { proposal: EntryId; planDigest: Hex; expiresAt?: Time; evidence?: ApprovalEvidence; presence?: Presence };   // evidence (round 33, P-17): the record the approval rests on; the record's BlobRef is in the content. presence: P-18
   "effect.claim": { proposal: EntryId; attempt: number; instance: KeyId; window: number };   // window must equal policy.launchWindow (E5, X-03)
   "effect.cancel": { proposal: EntryId };
   "effect.outcome": { claim: EntryId; result: EffectResult; started: Started; cost?: Budget };
@@ -89,9 +89,18 @@ export interface Bodies {
   "session.open": { steerMode: SteerMode; task?: EntryId };   // a live session by its author (P-15); the stream itself travels on the transport (T-07)
   "session.close": { session: EntryId };
   "session.input": { session: EntryId };      // steering, accountable and sequenced (P-15)
-  "agent.unguard": { agent: ActorId };   // by the agent's guard (the operator in its pinned profile), holding a role: ends the agent's own guarded choice; frees no recorded work (P-15)
-  "space.move": { to: ServerName; accept: { keyId: KeyId; sig: Sig } };   // sig = Ed25519(to's key, "han-accept-move-v1\n" ‖ space ‖ "\n" ‖ receiptHash(head))
+  "agent.unguard": { agent: ActorId; presence?: Presence };   // by the agent's guard (the operator in its pinned profile), holding a role: ends the agent's own guarded choice; frees no recorded work (P-15)
+  "space.move": { to: ServerName; accept: { keyId: KeyId; sig: Sig }; presence?: Presence };   // sig = Ed25519(to's key, "han-accept-move-v1\n" ‖ space ‖ "\n" ‖ receiptHash(head))
 }
+
+/** P-18 (DECISIONS-g2): a WebAuthn assertion by the passkey `keyId` of the author's own profile, over
+ *  challenge = sha256("han-presence-v1\n" ‖ JCS(entry minus sig, with body.presence replaced by { keyId })).
+ *  Each byte string is canonical base64url: authenticatorData 37–1024 bytes (rpIdHash = sha256(rpId), flags UP and UV set),
+ *  clientDataJSON 1–1024 bytes beginning `{"type":"webauthn.get","challenge":"<base64url(challenge)>"`, signature strict DER,
+ *  low-S ECDSA P-256/SHA-256 over authenticatorData ‖ sha256(clientDataJSON), at most 72 bytes. */
+export interface Presence { keyId: KeyId; authenticatorData: string; clientDataJSON: string; signature: string }
+/** A profile key as a view or a profile state holds it: an Ed25519 key, or a passkey (alg, credentialId, rpId; P-18). */
+export interface ProfileKey { publicKey: string; status: "valid" | "revoked"; alg?: "webauthn-es256"; credentialId?: string; rpId?: ServerName }
 
 export interface Contents {
   "space.create": { name: string };
@@ -194,12 +203,12 @@ export interface ProfileView {                          // fold of a profile spa
   actorKind: ActorKind;
   operator?: ActorId | null;                         // an agent's or service's: always an ActorId, named by the profile's space.create, never changed (§4.3); absent or null only for a human
   operatorConfirmed: boolean;
-  keys: { [keyId: KeyId]: { publicKey: string; status: "valid" | "revoked" } };
+  keys: { [keyId: KeyId]: ProfileKey };              // a passkey key never signs an entry and is never a node id (P-18, N-01)
 }
 export interface PolicyCtx {
   time: Time;                                       // receipt time
   profiles: { [actor: ActorId]: ProfileView };      // at the seqs pinned in the receipt (P-01). Missing a required actor: decide answers invalid (P-16)
-}   // Policy reads from a view only actorKind, operator, operatorConfirmed and keys[keyId].status. fold reads from the receipt only seq and time, and the entry id from receipt.id (R-25).
+}   // Policy reads from a view only actorKind, operator, operatorConfirmed and keys[keyId].status (a passkey's alg, publicKey and rpId too, P-18). fold reads from the receipt only seq and time, and the entry id from receipt.id (R-25).
 // `invalid` and `denied` are defined by P-16; `reason` is free text, not part of the contract.
 export type Decision = { allow: true } | { allow: false; code: "denied" | "invalid"; reason: string };
 
@@ -226,7 +235,7 @@ export interface SpaceState {
       gate?: { tier: 0 | 1 | 2 | 3; repo?: string; deltaDigest?: Hex; changeDigest?: Hex; owners?: ActorId[]; revertOf?: EntryId; revertedDigest?: Hex };   // P-17: derived from the proposal's change and the policy in force, fixed at the proposal; for a vcs.land in a policy with gates; repo, deltaDigest, changeDigest (sha256(JCS(change))) absent without a change; owners at most MAX_PATH_OWNERS
       guardedFor: ActorId[];                        // P-15: the named task's guardedFor, then guards(proposer), then guards(executor) at the proposal (Z1); fixed then, never shrinks; with the proposer and executor at most MAX_GUARDED_FOR agents
       expiresAt?: Time;                             // E5: no claim at or after this time
-      approvals: { id: EntryId; author: ActorId; keyId: KeyId; actorKind: ActorKind /* the author's, from the profile pinned for the approval; it never changes (P-08) */; expiresAt?: Time; consumedBy?: EntryId; evidence?: ApprovalEvidence }[];   // superseded and expired approvals are removed whenever an entry touches the effect; unconsumed ones are dropped when their author loses its role or becomes guarded, and by an approval's fold when they don't count (P-08); a consumed one is removed once its claim settles; at most MAX_APPROVALS
+      approvals: { id: EntryId; author: ActorId; keyId: KeyId; actorKind: ActorKind /* the author's, from the profile pinned for the approval; it never changes (P-08) */; expiresAt?: Time; consumedBy?: EntryId; evidence?: ApprovalEvidence; presence?: KeyId /* P-18: the passkey its assertion was made with, re-checked at the claim (E3) */ }[];   // superseded and expired approvals are removed whenever an entry touches the effect; unconsumed ones are dropped when their author loses its role or becomes guarded, and by an approval's fold when they don't count (P-08); a consumed one is removed once its claim settles; at most MAX_APPROVALS
       claims: {
         id: EntryId; attempt: number; instance: KeyId; time: Time;
         window: number;                             // the launchWindow in force when the claim was ordered (pinned for X-04, P-09)
@@ -245,7 +254,7 @@ export interface SpaceState {
   guarded: { [agent: ActorId]: true };                          // agents that chose guarding (a `guarded` session); sticky, ended only by their guard's agent.unguard (owners' forceGuarded is not stored)
   profile?: {                                                          // profile spaces only (§4.3)
     actorKind: ActorKind; operator?: ActorId | null; operatorConfirmed: boolean;   // operator as in ProfileView (an ActorId for an agent or service, absent or null only for a human)
-    keys: { [keyId: KeyId]: { publicKey: string; status: "valid" | "revoked" } };
+    keys: { [keyId: KeyId]: ProfileKey };
   };
 }
 

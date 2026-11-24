@@ -15,6 +15,16 @@ pub struct PinKey {
     pub public_key: String,
     /// Valid or revoked.
     pub status: KeyStatus,
+    /// `webauthn-es256` for a passkey (P-18): it signs presence assertions, never an entry, and is
+    /// never a node id (N-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    /// A passkey's WebAuthn credential id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// A passkey's relying party id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
 }
 
 /// A profile as pinned for one entry (`ProfileView` of `han.ts`). A receipt records only its `seq`; the
@@ -52,6 +62,9 @@ impl PinView {
                         PinKey {
                             public_key: k.public_key.clone(),
                             status: k.status,
+                            alg: k.alg.clone(),
+                            credential_id: k.credential_id.clone(),
+                            rp_id: k.rp_id.clone(),
                         },
                     )
                 })
@@ -68,23 +81,36 @@ impl PinView {
             keys: self
                 .keys
                 .iter()
-                .map(|(id, k)| (id.clone(), KeyView { status: k.status }))
+                .map(|(id, k)| {
+                    (
+                        id.clone(),
+                        KeyView {
+                            status: k.status,
+                            public_key: k.public_key.clone(),
+                            alg: k.alg.clone(),
+                            rp_id: k.rp_id.clone(),
+                        },
+                    )
+                })
                 .collect(),
         }
     }
 
-    /// The public keys that vouch for the actor's devices: its valid keys, which are also its node ids (N-01).
+    /// The public keys that vouch for the actor's devices: its valid Ed25519 keys, which are also its node ids
+    /// (N-01). A passkey is never a node id (P-18).
     pub fn valid_nodes(&self) -> Vec<String> {
         self.keys
             .values()
-            .filter(|k| k.status == KeyStatus::Valid)
+            .filter(|k| k.status == KeyStatus::Valid && k.alg.is_none())
             .map(|k| k.public_key.clone())
             .collect()
     }
 
-    /// The public key of `key_id`, whatever its status (Policy judges status, R-12).
+    /// The Ed25519 public key of `key_id`, whatever its status (Policy judges status, R-12); none for a passkey,
+    /// which signs no entry (P-18).
     pub fn public_key(&self, key_id: &str) -> Option<PublicKey> {
-        PublicKey::from_base64url(&self.keys.get(key_id)?.public_key).ok()
+        let k = self.keys.get(key_id).filter(|k| k.alg.is_none())?;
+        PublicKey::from_base64url(&k.public_key).ok()
     }
 }
 

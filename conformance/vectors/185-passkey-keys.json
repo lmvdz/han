@@ -1,0 +1,493 @@
+{
+ "name": "passkey-keys",
+ "rules": [
+  "P-18",
+  "§4.3",
+  "R-12"
+ ],
+ "description": "G2: a passkey is added with its own assertion while the profile has no valid one, and after that only with a valid one's; a bound human's key changes need it; the server's recovery needs none; only a human holds a passkey",
+ "profiles": {
+  "@:a.example": {
+   "actorKind": "service",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@:b.example": {
+   "actorKind": "service",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@o:a.example": {
+   "actorKind": "human",
+   "operatorConfirmed": false,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  },
+  "@bot:b.example": {
+   "actorKind": "agent",
+   "operator": "@op:b.example",
+   "operatorConfirmed": true,
+   "keys": {
+    "k1": {
+     "publicKey": "pk",
+     "status": "valid"
+    }
+   }
+  }
+ },
+ "steps": [
+  {
+   "entry": {
+    "id": "88d748ba552aabc0192426c2486c056179b52f127d9bdf1e90bf162a65b655e6",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "space.create",
+    "author": "@:a.example",
+    "keyId": "k1",
+    "body": {
+     "policy": {
+      "visibility": "public",
+      "join": "invite",
+      "membersMayInvite": false,
+      "allowAgents": "any",
+      "approvals": [],
+      "separateApprover": false,
+      "budget": null,
+      "maxDelegationDepth": 4,
+      "minDurability": "local",
+      "launchWindow": 30,
+      "extensionsMinRole": "member",
+      "sessions": {
+       "watch": "member",
+       "read": "member",
+       "steer": "owner",
+       "modes": [
+        "auto",
+        "guarded"
+       ]
+      },
+      "servers": {
+       "deny": []
+      }
+     },
+     "profile": {
+      "actorKind": "human",
+      "key": {
+       "keyId": "k1",
+       "publicKey": "pk"
+      }
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-P0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:01Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "bc9f8f3103b2239ac1ed393403ea4de573f1e7805fddc8101a1c1a3722435400",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkN",
+     "publicKey": "BAgMM9GXfTNkfu201cVHe7nIDBsyzz7apfTwgdQcQF1hMFE8TpLW3BcNMVjZh0a2G_ql7dnTPaDmkoKtO0qTqUc",
+     "alg": "webauthn-es256",
+     "credentialId": "Y5Y4H99G_B3Z1HZERYvFBQ",
+     "rpId": "han.example"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-n0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:02Z",
+   "expect": "denied",
+   "note": "the node cannot slip in a passkey of its own making without its assertion"
+  },
+  {
+   "entry": {
+    "id": "3a393b0ed73d1f9f43ba35874e0b5f5111d3dcf55695b746c7bfe9defcbb1a6a",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkO",
+     "publicKey": "BLlzuJBlM4QsBGWNEFZVyeA2N3YLqEwAcGOaM1asXgdQR-ak01vA6paQp0yT83XsCxlcQ0j7rT-VSwFbh-UiyI4",
+     "alg": "webauthn-es256",
+     "credentialId": "YyjCRf8vaMB1ezs7t-uD3Q",
+     "rpId": "han.example",
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiTTV6eDhxb0diNFQ0SWxpLXFOVDFfWkw4c3NiWDBlVG1HMG8xZFVmS0FDTSIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEQCIFrYuA5g1aWEm8kZJ8owvg02tdjHUldgUc_QB6SeH_R7AiAdKLriI_7KA8HBJ_et6mEfKMtD_XzIGOmOisAuw9-WUQ"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-k0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:03Z",
+   "expect": "allow",
+   "check": {
+    "profile.keys.pkO": {
+     "publicKey": "BLlzuJBlM4QsBGWNEFZVyeA2N3YLqEwAcGOaM1asXgdQR-ak01vA6paQp0yT83XsCxlcQ0j7rT-VSwFbh-UiyI4",
+     "status": "valid",
+     "alg": "webauthn-es256",
+     "credentialId": "YyjCRf8vaMB1ezs7t-uD3Q",
+     "rpId": "han.example"
+    }
+   }
+  },
+  {
+   "entry": {
+    "id": "a3569179f7c682da43b0754be140af4725a58b498c2596e995ef1ea93cb4b9f9",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkN",
+     "publicKey": "BAgMM9GXfTNkfu201cVHe7nIDBsyzz7apfTwgdQcQF1hMFE8TpLW3BcNMVjZh0a2G_ql7dnTPaDmkoKtO0qTqUc",
+     "alg": "webauthn-es256",
+     "credentialId": "Y5Y4H99G_B3Z1HZERYvFBQ",
+     "rpId": "han.example",
+     "presence": {
+      "keyId": "pkN",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiak5LZ1ZWUG5peVhGYXlLbER5WmRTUHUzWm5iSlZrVHpPeWVoUjdEa25ydyIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIQCfzHbkpoVVFlXjz0iq7PnaOQdJTbui56SKHXRg6f1FigIgANELJ3pzOjplHU6Qqvpp01RQ8j-gRi39DS3imSju0rg"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-n1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:04Z",
+   "expect": "denied",
+   "profiles": {
+    "@o:a.example": {
+     "actorKind": "human",
+     "operatorConfirmed": false,
+     "keys": {
+      "k1": {
+       "publicKey": "pk",
+       "status": "valid"
+      },
+      "pkO": {
+       "publicKey": "BLlzuJBlM4QsBGWNEFZVyeA2N3YLqEwAcGOaM1asXgdQR-ak01vA6paQp0yT83XsCxlcQ0j7rT-VSwFbh-UiyI4",
+       "status": "valid",
+       "alg": "webauthn-es256",
+       "credentialId": "YyjCRf8vaMB1ezs7t-uD3Q",
+       "rpId": "han.example"
+      }
+     }
+    }
+   },
+   "note": "once bound, a new passkey needs a valid one's assertion"
+  },
+  {
+   "entry": {
+    "id": "b5d574cdb5b39fba8544e1d765a50615b9a9a5978140730d1106ec5d0faea3b8",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkO2",
+     "publicKey": "BJAK4ltc43mletjEaXZuz-3dxL0pBb3frOCAnk0pAe1-s33cykFwPlz7OrpxCvagA6QRj3VVZmX6rY0xSk1Up_w",
+     "alg": "webauthn-es256",
+     "credentialId": "AQssFJC2M9sDhTWiWgl0Vg",
+     "rpId": "han.example",
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUTcwU3pfVmJ0Rk9OaXBGU2RkRi1kenp5OWhkcWR5Vk5VU2VmTUpYNXNDOCIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIQC-knGIxcy_MOYNeGUPXkrKl1UxgF8lAL0lCH_8S6dvkAIgTMvvPTfloJFJoMFaebM1JTvuFUZl0F-HCCiO7Y7WynE"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-k1b",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:05Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "7c58e85a8af68a806de00cce88cf31498eab445e54c08fc07364bdfba8fda1da",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "k2",
+     "publicKey": "pk2"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-d0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:06Z",
+   "expect": "denied",
+   "note": "a bound human's device keys change only with the passkey"
+  },
+  {
+   "entry": {
+    "id": "6b48ce7a1f630c7b5095f91d39c119fcdc3a4722702ab594801e60c6ced7c226",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "k2",
+     "publicKey": "pk2",
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiaUFLTE02V2ZrZC1DaWkxYUktTjBuY0xWaVh1UEVoYVp5bmNqQWljWi1DNCIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEQCICRZ4lfrm2mbodx562NVx5gsO-uskhuWMG8cfbXVGtNjAiBmYYRUjJeNe2Yu4lPTCXieJg9j2k6Z93p7hDu8UJTs6Q"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-d1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:07Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "cc05e6dcadb12728c242423a3ce9ca6e6ce2b30c3d178f6dca53b5a8c1985fab",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.revoke",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkO"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-r0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:08Z",
+   "expect": "denied"
+  },
+  {
+   "entry": {
+    "id": "98a7b13f6218fe6e3f84ce6eda37943da85bcc3aeb39c803706f825498926ea5",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.revoke",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkO",
+     "presence": {
+      "keyId": "pkO",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiZ0NYNFg3d0dab3FSZVpwbTRpdEZtbFp4MTgwQ1g1SHZYY0I1VmwzQmNlWSIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIQCflocliS5H5hZxSAqK6ZsymeUprpZTLxtFcK6Zt5oyaAIgGPv8x7NNgu2XdOecEe8avXleur0DOeBX0q8zuPYb0sY"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-r1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:09Z",
+   "expect": "allow",
+   "check": {
+    "profile.keys.pkO.status": "revoked"
+   }
+  },
+  {
+   "entry": {
+    "id": "b0a2a747a977006e5bc1ee0252a4f040c5ada544e9a4637f7868847cc61fe760",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@o:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkH",
+     "publicKey": "BN-zjpwlKkdpXB60ZIlst9kLvGUM1oSGTKwChKxUBNkdHwcdmGruKNrGdchBBzJef8m57VFURXMar8RAaOfQH0A",
+     "alg": "webauthn-es256"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-h0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:10Z",
+   "expect": "invalid",
+   "note": "alg, credentialId and rpId come together"
+  },
+  {
+   "entry": {
+    "id": "aeb1d785f58c857c4a5407bfe5044aad38452aa8b664acd54291530b4cd02756",
+    "v": 1,
+    "space": "profile:@o:a.example",
+    "kind": "key.add",
+    "author": "@:a.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkS",
+     "publicKey": "BGLG-sPww9RyF8Rma7Z3l7IjKVP3DqnXqtKyUL7gbBA_AJfGjdk-6x5ZAFH7k3qF795oPkjNJL8bcN5pqedx-uU",
+     "alg": "webauthn-es256",
+     "credentialId": "RDgsZsu8JBjsYa7_QZo3-g",
+     "rpId": "han.example"
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-s0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:11Z",
+   "expect": "allow",
+   "note": "the server's account recovery needs no presence (§7.5)"
+  },
+  {
+   "entry": {
+    "id": "b3970d62ce4cf35ccdc8234eb4814170dce4c46e0faa46bb080d6e43a15d03c8",
+    "v": 1,
+    "space": "profile:@bot:b.example",
+    "kind": "space.create",
+    "author": "@:b.example",
+    "keyId": "k1",
+    "body": {
+     "policy": {
+      "visibility": "public",
+      "join": "invite",
+      "membersMayInvite": false,
+      "allowAgents": "any",
+      "approvals": [],
+      "separateApprover": false,
+      "budget": null,
+      "maxDelegationDepth": 4,
+      "minDurability": "local",
+      "launchWindow": 30,
+      "extensionsMinRole": "member",
+      "sessions": {
+       "watch": "member",
+       "read": "member",
+       "steer": "owner",
+       "modes": [
+        "auto",
+        "guarded"
+       ]
+      },
+      "servers": {
+       "deny": []
+      }
+     },
+     "profile": {
+      "actorKind": "agent",
+      "operator": "@op:b.example",
+      "key": {
+       "keyId": "k1",
+       "publicKey": "pk"
+      }
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-P1",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:12Z",
+   "expect": "allow"
+  },
+  {
+   "entry": {
+    "id": "909d87b3560a576d0e047cf835d3f6fcce60bf1a24dc322bce91b8271630b11c",
+    "v": 1,
+    "space": "profile:@bot:b.example",
+    "kind": "key.add",
+    "author": "@bot:b.example",
+    "keyId": "k1",
+    "body": {
+     "keyId": "pkB",
+     "publicKey": "BHIMpyiKiWm0z_7XZFd0f-rNfDCm7THQEd24aTh7HBRql2HildrU2SSh0p1gvxoZA3YKd0SMrutGJCBLvaQ4Cag",
+     "alg": "webauthn-es256",
+     "credentialId": "m0jj3ml0tlO-9dNCvS4gpA",
+     "rpId": "han.example",
+     "presence": {
+      "keyId": "pkB",
+      "authenticatorData": "89Xm3lSeQR06wpm-JcZfzOLxS777RbF1Y3gKcw1VmyAFAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWG9LWVJHZ3hqd1ZHMXR1bFRTbldrYzhNYmtwX29jNk00dnhsRGFpN0VGMCIsIm9yaWdpbiI6Imh0dHBzOi8vaGFuLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEQCIEXYfYci8-wb8D1pq-y8PNxzyM2iqAoWt0l7MOQQONw-AiBTPSNTkoglebsWhuWRYBMb-Houm8v-lhEw25myfxACkw"
+     }
+    },
+    "contentHash": "",
+    "refs": [],
+    "seen": 0,
+    "nonce": "n-b0",
+    "time": "2026-10-10T12:00:00Z"
+   },
+   "time": "2026-10-10T12:00:13Z",
+   "expect": "invalid",
+   "note": "only a human holds a passkey"
+  }
+ ],
+ "ids": {
+  "P0": "88d748ba552aabc0192426c2486c056179b52f127d9bdf1e90bf162a65b655e6",
+  "P1": "b3970d62ce4cf35ccdc8234eb4814170dce4c46e0faa46bb080d6e43a15d03c8",
+  "b0": "909d87b3560a576d0e047cf835d3f6fcce60bf1a24dc322bce91b8271630b11c",
+  "d0": "7c58e85a8af68a806de00cce88cf31498eab445e54c08fc07364bdfba8fda1da",
+  "d1": "6b48ce7a1f630c7b5095f91d39c119fcdc3a4722702ab594801e60c6ced7c226",
+  "h0": "b0a2a747a977006e5bc1ee0252a4f040c5ada544e9a4637f7868847cc61fe760",
+  "k0": "3a393b0ed73d1f9f43ba35874e0b5f5111d3dcf55695b746c7bfe9defcbb1a6a",
+  "k1b": "b5d574cdb5b39fba8544e1d765a50615b9a9a5978140730d1106ec5d0faea3b8",
+  "n0": "bc9f8f3103b2239ac1ed393403ea4de573f1e7805fddc8101a1c1a3722435400",
+  "n1": "a3569179f7c682da43b0754be140af4725a58b498c2596e995ef1ea93cb4b9f9",
+  "r0": "cc05e6dcadb12728c242423a3ce9ca6e6ce2b30c3d178f6dca53b5a8c1985fab",
+  "r1": "98a7b13f6218fe6e3f84ce6eda37943da85bcc3aeb39c803706f825498926ea5",
+  "s0": "aeb1d785f58c857c4a5407bfe5044aad38452aa8b664acd54291530b4cd02756"
+ }
+}

@@ -99,6 +99,16 @@ fn canonical_key_bytes(key: &str) -> Result<(), Error> {
     PublicKey::from_base64url(key).map(|_| ())
 }
 
+/// P-18: a passkey's `publicKey` is canonical base64url of an uncompressed P-256 point on the curve.
+fn passkey_bytes(key: &str) -> Result<(), Error> {
+    let raw = crate::base64url::decode(key).map_err(|_| Error::invalid("publicKey"))?;
+    if raw.len() == 65 && raw[0] == 4 && p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).is_ok() {
+        Ok(())
+    } else {
+        Err(Error::invalid("passkey publicKey is not a P-256 point"))
+    }
+}
+
 impl Entry {
     /// Parses one entry from JSON bytes: strict I-JSON, the exact `Entry` fields, the body typed
     /// by kind ([`Body::parse`]), then [`Entry::validate`].
@@ -150,6 +160,7 @@ impl Entry {
         }
         self.body.check()?;
         match &self.body {
+            Body::KeyAdd(b) if b.alg.is_some() => passkey_bytes(&b.public_key)?,
             Body::KeyAdd(b) => canonical_key_bytes(&b.public_key)?,
             Body::SpaceCreate(b) => {
                 if let Some(ProfileDoc { key, .. }) = &b.profile {

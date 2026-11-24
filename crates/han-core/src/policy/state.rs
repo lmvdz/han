@@ -176,6 +176,9 @@ pub struct Approval {
     /// The evidence it cited (P-17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// The passkey its assertion was made with (P-18), re-checked at the claim (E3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<KeyId>,
 }
 
 /// A claim of an effect (P-07).
@@ -308,6 +311,15 @@ pub struct KeyState {
     pub public_key: String,
     /// Whether it is valid or revoked.
     pub status: super::KeyStatus,
+    /// `webauthn-es256` for a passkey (P-18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    /// A passkey's WebAuthn credential id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// A passkey's relying party id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
 }
 
 /// The folded state of a space after some record (`SpaceState` of `han.ts`).

@@ -94,6 +94,9 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
                     KeyState {
                         public_key: b.public_key.clone(),
                         status: super::KeyStatus::Valid,
+                        alg: b.alg.clone(), // P-18: a passkey's
+                        credential_id: b.credential_id.clone(),
+                        rp_id: b.rp_id.clone(),
                     },
                 );
             }
@@ -320,6 +323,9 @@ fn fold_create(e: &PolicyEntry, record: &Record) -> Result<SpaceState, Error> {
                 KeyState {
                     public_key: p.key.public_key.clone(),
                     status: super::KeyStatus::Valid,
+                    alg: None,
+                    credential_id: None,
+                    rp_id: None,
                 },
             )]),
         });
@@ -420,6 +426,7 @@ fn fold_approve(
         expires_at: b.expires_at.clone(),
         consumed_by: None,
         evidence: b.evidence.clone(),
+        presence: b.presence.as_ref().map(|p| p.key_id.clone()), // P-18: re-checked at the claim
     });
     if let Some(eff) = s.effects.get_mut(&b.proposal) {
         eff.approvals = approvals;

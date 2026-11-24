@@ -2806,6 +2806,149 @@ for label, bad in [
     v.step(E(label, "policy.set", O, {"policy": trusted_policy(bad)}), "invalid")
 add(v.done())
 
+# ── P-18 passkey presence (DECISIONS-g2): real WebAuthn assertions over P-256, deterministic (RFC 6979) so a rerun writes the same files ──
+import base64, sys
+sys.path.insert(0, HERE)
+import p256                                                    # the curve only; the challenge and assertion bytes are built here from the spec
+
+RP = "han.example"
+def b64e(raw): return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+def pk_secret(name): return int.from_bytes(hashlib.sha256(("passkey:" + name).encode()).digest(), "big") % p256.N
+def pk_public(name): return b64e(p256.public_key(pk_secret(name)))
+def pk_view(name, status="valid"):
+    return {"publicKey": pk_public(name), "status": status, "alg": "webauthn-es256",
+            "credentialId": b64e(hashlib.sha256(("cred:" + name).encode()).digest()[:16]), "rpId": RP}
+def bound(*passkeys, status="valid", revoked=()):
+    """A human with the device key k1 and the passkeys named (P-18: passkey-bound)."""
+    keys = {"k1": {"publicKey": "pk", "status": "valid"}}
+    for n in passkeys: keys[n] = pk_view(n, "revoked" if n in revoked else status)
+    return human(keys)
+def pres(key, **opts):
+    """A placeholder the finishing pass replaces with an assertion by `key` over the entry's own challenge. opts: rp, flags (UP 0x01,
+    UV 0x04), high (high-S), challenge (sign another text's hash instead), replay (copy the assertion of that earlier entry), noncanon."""
+    return {"$sign": dict(opts, key=key)}
+def appr_p(id, pr, author=O, key="pkO", **opts):
+    e = appr(id, pr, author=author); e["body"]["presence"] = pres(key, **opts); return e
+def kadd(id, author, name, space, presence=None):
+    v_ = pk_view(name)
+    b = {"keyId": name, "publicKey": v_["publicKey"], "alg": "webauthn-es256", "credentialId": v_["credentialId"], "rpId": RP}
+    if presence: b["presence"] = presence
+    return E(id, "key.add", author, b, space=space)
+
+def challenge_of(entry):
+    """P-18: sha256("han-presence-v1\\n" ‖ JCS(entry minus sig, body.presence = {keyId})); a vector's `id` is not part of the entry."""
+    e = {k: x for k, x in entry.items() if k not in ("id", "sig")}
+    jcs_ = json.dumps(e, sort_keys=True, separators=(",", ":"), ensure_ascii=False)     # every key here is ASCII: code-point order is JCS order
+    return hashlib.sha256(b"han-presence-v1\n" + jcs_.encode("utf-8")).digest()
+
+def assertion(key, chal, rp=RP, flags=0x05, high=False, noncanon=False):
+    ad = hashlib.sha256(rp.encode()).digest() + bytes([flags]) + (0).to_bytes(4, "big")    # rpIdHash, flags, signCount 0 (synced passkeys)
+    cd = b'{"type":"webauthn.get","challenge":"' + b64e(chal).encode() + b'","origin":"https://' + rp.encode() + b'","crossOrigin":false}'
+    sig = p256.sign(pk_secret(key), ad + hashlib.sha256(cd).digest())
+    out = {"keyId": key, "authenticatorData": b64e(ad), "clientDataJSON": b64e(cd), "signature": b64e(p256.high_s(sig) if high else sig)}
+    if noncanon:                                                # 37 bytes leave 4 unused bits in the last character: set one
+        s = out["authenticatorData"]
+        out["authenticatorData"] = s[:-1] + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".index(s[-1]) | 1]
+    return out
+
+def signed(vec):
+    """Replaces every presence placeholder, in step order, once the ids are final (the challenge covers them)."""
+    made = {}
+    for st in vec["steps"]:
+        e = st.get("entry")
+        p = e["body"].get("presence") if e else None
+        if not (isinstance(p, dict) and "$sign" in p): continue
+        o = dict(p["$sign"]); key = o.pop("key")
+        if "replay" in o:
+            e["body"]["presence"] = copy.deepcopy(made[vec["ids"][o["replay"]]])
+        else:
+            e["body"]["presence"] = {"keyId": key}
+            chal = hashlib.sha256(o.pop("challenge").encode()).digest() if "challenge" in o else challenge_of(e)
+            e["body"]["presence"] = assertion(key, chal, **o)
+        made[e["id"]] = e["body"]["presence"]
+    return vec
+
+v = V("passkey-approvals", ["P-18", "P-08", "R-12", "R-01"], "G2: a passkey-bound human's approval carries a WebAuthn assertion over its own entry; the node's device key alone, a replay onto another plan or another entry, a wrong challenge or rpId, UP or UV unset, a high-S or non-canonical signature, an unknown passkey, or a passkey signing the entry are all refused")
+team(v, policy(approvals=[{"action": "*", "approvers": ["owner"]}]))
+v.step(prop("pr"), "allow", profiles={O: bound("pkO")}, note="from here O's profile holds the passkey pkO")
+v.step(appr("a0", "pr"), "denied", note="a node holding only O's device key cannot approve")
+v.step(E("m0", "message", O, {}), "allow", note="a message needs no presence")
+v.step(appr_p("a1", "pr"), "allow", check={"effects.pr.approvals.0.presence": "pkO"})
+v.step(prop("pr2"), "allow")
+v.step(appr_p("r1", "pr2", replay="a1"), "denied", note="a1's assertion replayed onto another plan")
+v.step(appr_p("r2", "pr", replay="a1"), "denied", note="and onto another entry for the same plan: the challenge covers the nonce")
+v.step(appr_p("w1", "pr2", challenge="something else"), "denied", note="wrong challenge")
+v.step(appr_p("w2", "pr2", rp="evil.example"), "denied", note="wrong rpId")
+v.step(appr_p("w3", "pr2", flags=0x04), "denied", note="UP unset")
+v.step(appr_p("w4", "pr2", flags=0x01), "denied", note="UV unset")
+v.step(appr_p("w5", "pr2", high=True), "denied", note="high-S")
+v.step(appr_p("w6", "pr2", key="pkZ"), "denied", note="a passkey that is not in O's profile")
+v.step(E("w7", "effect.approve", O, {"proposal": "pr2", "planDigest": digest_of("pr2")}, key="pkO"), "denied", note="a passkey signs no entry")
+v.step(E("w9", "message", O, {}, key="pkO"), "denied", note="not even one that needs no presence")
+v.step(appr_p("w8", "pr2", noncanon=True), "invalid", note="non-canonical base64url")
+v.step(appr_p("a2", "pr2"), "allow")
+v.step(claim("c1", "pr"), "allow", check={"effects.pr.claims.0.approval": "a1"})
+add(signed(v.done()))
+
+v = V("passkey-revocation", ["P-18", "P-07 E3", "P-01"], "G2: revoking a passkey withdraws the approvals it made (E3), a revoked passkey makes none, and revoking the last brings no device approvals back; a device approval made before its author bound a passkey no longer counts")
+team(v, policy(approvals=[{"action": "*", "approvers": ["owner", "member"]}]))
+v.step(prop("pr"), "allow", profiles={O: bound("pkO")})
+v.step(appr_p("a1", "pr"), "allow")
+v.step(claim("c1", "pr"), "denied", profiles={O: bound("pkO", status="revoked")}, note="E3: the passkey a1 was made with is revoked")
+v.step(appr_p("a2", "pr"), "denied", note="a revoked passkey makes no approval")
+v.step(appr("a3", "pr"), "denied", note="the ratchet: O stays passkey-bound with no valid passkey")
+v.step(prop("pq"), "allow")
+v.step(appr("am", "pq", author=M), "allow", note="M holds no passkey: a device approval, as before G2")
+v.actors(claim("cq", "pq"), [X, P, M])
+v.step(claim("cq", "pq"), "denied", profiles={M: bound("pkM")}, note="M has bound a passkey since: its device approval no longer counts")
+v.actors(claim("cq", "pq"), [X, P, M])
+v.step(appr_p("am2", "pq", author=M, key="pkM"), "allow")
+v.step(claim("cq", "pq"), "allow", check={"effects.pq.claims.0.approval": "am2"})
+add(signed(v.done()))
+
+v = V("passkey-governance", ["P-18", "P-03", "P-04"], "G2: a passkey-bound owner's grants, policy and moves need its passkey; leaving does not; presence on another kind is invalid")
+team(v)
+v.step(E("m0", "message", O, {}), "allow", profiles={O: bound("pkO"), M: bound("pkM")})
+v.step(ms("g0", O, G, "guest"), "denied", note="granting a role is governance")
+g1 = ms("g1", O, G, "guest"); g1["body"]["presence"] = pres("pkO")
+v.step(g1, "allow", check={"roles.@g:a.example": "guest"})
+v.step(E("pol0", "policy.set", O, {"policy": policy(join="open")}), "denied")
+v.step(E("pol1", "policy.set", O, {"policy": policy(join="open"), "presence": pres("pkO")}), "allow")
+v.step(ms("l0", M, M, "none"), "allow", note="leaving only gives up authority")
+v.step(E("mv0", "space.move", O, {"to": "b.example", "accept": ACCEPT}), "denied")
+v.step(E("bad", "message", O, {"presence": pres("pkO")}), "invalid", note="presence only on the kinds that take it")
+v.step(E("mv1", "space.move", O, {"to": "b.example", "accept": ACCEPT, "presence": pres("pkO")}), "allow")
+add(signed(v.done()))
+
+v = V("passkey-guard", ["P-18", "P-15", "P-07 E3"], "G2: a guard is a person: its approval needs its passkey, and a revoked passkey withdraws it at the claim")
+agents(v, policy(sessions=MEMBERS3))
+v.step(E("s", "session.open", BOT, {"steerMode": "guarded"}), "allow")
+v.step(prop("p", author=BOT), "allow", profiles={OP: bound("pkOP")})
+v.step(appr("g0", "p", author=OP), "denied", note="the guard's device key alone")
+v.step(appr_p("g1", "p", author=OP, key="pkOP"), "allow")
+v.step(claim("c0", "p"), "denied", profiles={OP: bound("pkOP", "pkOP2", revoked=("pkOP",))}, note="E3: the guard's passkey is revoked")
+v.step(appr_p("g2", "p", author=OP, key="pkOP2"), "allow")
+v.step(claim("c1", "p"), "allow", check={"effects.p.claims.0.guardApprovals": ["g2"]})
+add(signed(v.done()))
+
+PO, SA, SB = "profile:@o:a.example", "@:a.example", "@:b.example"
+v = V("passkey-keys", ["P-18", "§4.3", "R-12"], "G2: a passkey is added with its own assertion while the profile has no valid one, and after that only with a valid one's; a bound human's key changes need it; the server's recovery needs none; only a human holds a passkey")
+v.prof(SA, dict(human(), actorKind="service")).prof(SB, dict(human(), actorKind="service")).prof(O, human()).prof(BOT, AG)
+v.step(E("P0", "space.create", SA, {"policy": policy(visibility="public"), "profile": {"actorKind": "human", "key": {"keyId": "k1", "publicKey": "pk"}}}, space=PO), "allow")
+v.step(kadd("n0", O, "pkN", PO), "denied", note="the node cannot slip in a passkey of its own making without its assertion")
+v.step(kadd("k0", O, "pkO", PO, pres("pkO")), "allow", check={"profile.keys.pkO": pk_view("pkO")})
+v.step(kadd("n1", O, "pkN", PO, pres("pkN")), "denied", profiles={O: bound("pkO")}, note="once bound, a new passkey needs a valid one's assertion")
+v.step(kadd("k1b", O, "pkO2", PO, pres("pkO")), "allow")
+v.step(E("d0", "key.add", O, {"keyId": "k2", "publicKey": "pk2"}, space=PO), "denied", note="a bound human's device keys change only with the passkey")
+v.step(E("d1", "key.add", O, {"keyId": "k2", "publicKey": "pk2", "presence": pres("pkO")}, space=PO), "allow")
+v.step(E("r0", "key.revoke", O, {"keyId": "pkO"}, space=PO), "denied")
+v.step(E("r1", "key.revoke", O, {"keyId": "pkO", "presence": pres("pkO")}, space=PO), "allow", check={"profile.keys.pkO.status": "revoked"})
+v.step(E("h0", "key.add", O, {"keyId": "pkH", "publicKey": pk_public("pkH"), "alg": "webauthn-es256"}, space=PO), "invalid", note="alg, credentialId and rpId come together")
+v.step(kadd("s0", SA, "pkS", PO), "allow", note="the server's account recovery needs no presence (§7.5)")
+v.step(E("P1", "space.create", SB, {"policy": policy(visibility="public"), "profile": {"actorKind": "agent", "operator": OP, "key": {"keyId": "k1", "publicKey": "pk"}}}, space=PS), "allow")
+v.step(kadd("b0", BOT, "pkB", PS, pres("pkB")), "invalid", note="only a human holds a passkey")
+add(signed(v.done()))
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for f in os.listdir(OUT):

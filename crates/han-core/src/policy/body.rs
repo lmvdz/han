@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use super::doc::{NewRole, PolicyDoc, ProfileDoc, SteerMode};
 use super::gate::{Change, Evidence};
+use super::presence::{PASSKEY_ALG, Presence};
 use crate::error::Error;
 use crate::grammar as g;
 use crate::json::{self, MAX_SAFE_INT, Value};
@@ -45,6 +46,9 @@ pub struct MemberSet {
     pub actor: ActorId,
     /// Its new role.
     pub role: NewRole,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// Body of `policy.set`.
@@ -53,16 +57,31 @@ pub struct MemberSet {
 pub struct PolicySet {
     /// The whole new policy.
     pub policy: PolicyDoc,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
-/// Body of `key.add`.
+/// Body of `key.add`. `alg`, `credential_id` and `rp_id` come together: a passkey (P-18).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KeyAdd {
     /// The new key's id.
     pub key_id: KeyId,
-    /// Its public key.
+    /// Its public key: Ed25519 (32 bytes), or a passkey's uncompressed P-256 point (65 bytes).
     pub public_key: String,
+    /// `webauthn-es256` for a passkey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    /// A passkey's WebAuthn credential id, base64url.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// A passkey's relying party id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// Body of `key.revoke`.
@@ -71,6 +90,9 @@ pub struct KeyAdd {
 pub struct KeyRevoke {
     /// The key to revoke.
     pub key_id: KeyId,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// Body of `message`.
@@ -201,6 +223,9 @@ pub struct Approve {
     /// The record the approval rests on (P-17).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// The approver's passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// Body of `effect.claim`.
@@ -330,6 +355,9 @@ pub struct SessionRef {
 pub struct AgentUnguard {
     /// The agent to unguard.
     pub agent: ActorId,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// The target's acceptance of a `space.move`.
@@ -350,6 +378,9 @@ pub struct SpaceMove {
     pub to: String,
     /// The new home's acceptance.
     pub accept: MoveAccept,
+    /// A passkey assertion (P-18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<Presence>,
 }
 
 /// An entry's body, typed by kind. Extension kinds keep their opaque body.
@@ -436,6 +467,13 @@ fn actors(to: &[ActorId]) -> bool {
     to.len() <= MAX_LIST && to.iter().all(|a| g::is_actor_id(a))
 }
 
+/// A WebAuthn credential id: base64url characters, 1 to 1,366 of them (1,023 bytes at most).
+fn is_credential_id(s: &str) -> bool {
+    (1..=1366).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 impl Body {
     /// Decodes `body` strictly into the type of `kind` and checks it ([`Body::check`]): an
     /// unknown field, a wrong type, a missing field, a `null` where a field is optional, an
@@ -507,6 +545,9 @@ impl Body {
     /// Checks what the types cannot say: every grammar, range and list size of the kind's schema.
     /// [`Body::parse`] makes this check; a body built in code gets it from [`Entry::validate`].
     pub fn check(&self) -> Result<(), Error> {
+        if let Some(p) = super::presence::presence_of(self) {
+            p.check()?;
+        }
         match self {
             Body::SpaceCreate(b) => {
                 field(b.policy.is_valid(), "policy")?;
@@ -525,7 +566,19 @@ impl Body {
             Body::PolicySet(b) => field(b.policy.is_valid(), "policy"),
             Body::KeyAdd(b) => {
                 field(g::is_key_id(&b.key_id), "keyId")?;
-                field(g::is_public_key_text(&b.public_key), "publicKey")
+                field(g::is_public_key_text(&b.public_key), "publicKey")?;
+                let passkey = [
+                    b.alg.is_some(),
+                    b.credential_id.is_some(),
+                    b.rp_id.is_some(),
+                ];
+                field(
+                    passkey == [false; 3]
+                        || (b.alg.as_deref() == Some(PASSKEY_ALG)
+                            && b.credential_id.as_deref().is_some_and(is_credential_id)
+                            && b.rp_id.as_deref().is_some_and(g::is_server_name)),
+                    "alg, credentialId and rpId",
+                )
             }
             Body::KeyRevoke(b) => field(g::is_key_id(&b.key_id), "keyId"),
             Body::Message(b) => field(b.to.as_deref().is_none_or(actors), "to"),
@@ -659,6 +712,9 @@ pub struct PolicyEntry {
     pub refs: Vec<EntryId>,
     /// The head the author had seen.
     pub seen: Seq,
+    /// The challenge of the passkey assertion its body carries (P-18): the hash of the whole entry
+    /// as sent, which Policy reads only through this. `None` without one.
+    pub presence_challenge: Option<[u8; 32]>,
 }
 
 const HEADER_FIELDS: [&str; 13] = [
@@ -722,6 +778,7 @@ impl PolicyEntry {
             .ok_or_else(|| Error::invalid("unknown kind"))?
             .to_owned();
         let body = Body::parse(&kind, m.get("body").unwrap_or(&Value::Null))?;
+        let presence_challenge = super::presence::challenge_of(entry)?;
         Ok(PolicyEntry {
             space,
             kind,
@@ -730,6 +787,7 @@ impl PolicyEntry {
             body,
             refs,
             seen,
+            presence_challenge,
         })
     }
 

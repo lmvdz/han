@@ -1,16 +1,20 @@
-"""HAN v1 reference Policy — executable form of architecture.md §6 (P-01…P-15) and the R-09 body schemas.
+"""HAN v1 reference Policy — executable form of architecture.md §6 (P-01…P-18) and the R-09 body schemas.
 
 Six pure functions (R-11): decide(state, entry, ctx), fold(state, record, ctx), can_read(state, reader, seq),
 relevant_actors(state, entry, ctx), session_access(state, actor, session), guard_status(state, ctx, actor). Entries and states are plain dicts shaped exactly like han.ts.
 Signatures, content and the exact wire header are checked by Log/Identity (ref/wire.py), not here; Policy reads
-only `kind`, `author`, `keyId`, `body`, `refs`, `seen`. Test vectors may carry an explicit "id" (see ref/README.md).
+only `kind`, `author`, `keyId`, `body`, `refs`, `seen`, and hashes the whole header for a passkey assertion's challenge (P-18).
+Test vectors may carry an explicit "id" (see ref/README.md).
 """
 from __future__ import annotations
+import base64
 import hashlib
 import json
 import pickle
 import re
 from datetime import datetime, timezone
+
+import p256
 
 STALL_BOUND = 10            # seconds between the executor's deadline check and its launch (X-04)
 
@@ -109,6 +113,30 @@ def _time(v):
 def _actors(v): return isinstance(v, list) and len(v) <= 64 and all(_actor(x) for x in v)
 B64URL = _rx(r"^[A-Za-z0-9_-]{1,128}$")
 def _pubkey(v): return isinstance(v, str) and bool(B64URL.fullmatch(v))
+
+# ── P-18 passkey presence (DECISIONS-g2) ──
+PASSKEY_ALG = "webauthn-es256"
+PRESENCE_DOMAIN = b"han-presence-v1\n"
+CREDENTIAL = _rx(r"^[A-Za-z0-9_-]{1,1366}$")
+B64_ANY = _rx(r"^[A-Za-z0-9_-]*$")
+PRESENCE_FIELDS = {"keyId", "authenticatorData", "clientDataJSON", "signature"}
+
+def b64d(v) -> bytes | None:
+    """Canonical base64url (§2): the alphabet, no padding, a length that is not 1 mod 4, and re-encoding gives the same string."""
+    if not (isinstance(v, str) and B64_ANY.fullmatch(v)) or len(v) % 4 == 1: return None
+    raw = base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+    return raw if b64e(raw) == v else None
+
+def b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+def _presence(v) -> bool:
+    """P-18: a WebAuthn assertion `{keyId, authenticatorData, clientDataJSON, signature}`, canonical base64url of at most 1,024,
+    1,024 and 72 bytes (authenticator data at least 37)."""
+    if not (isinstance(v, dict) and set(v) == PRESENCE_FIELDS and _keyid(v["keyId"])): return False
+    ad, cd, sig = b64d(v["authenticatorData"]), b64d(v["clientDataJSON"]), b64d(v["signature"])
+    return (ad is not None and 37 <= len(ad) <= 1024 and cd is not None and 1 <= len(cd) <= 1024
+            and sig is not None and 1 <= len(sig) <= 72)
 def _space(v): return isinstance(v, str) and bool(SPACE.fullmatch(v))
 EXTERNAL = _rx(r"^[!-~]{1,1024}$")              # a task's external reference (an issue URL): printable ASCII, no space, opaque to Policy
 def _external(v): return isinstance(v, str) and bool(EXTERNAL.fullmatch(v))
@@ -285,10 +313,12 @@ SCHEMA = {
     "space.create": {"policy": (_policy, True),
                      "forkOf": (lambda v: isinstance(v, dict) and set(v) == {"space", "through"} and _space(v["space"]) and _int(v["through"]), False),
                      "profile": (_profile, False)},
-    "member.set": {"actor": (_actor, True), "role": (lambda v: v in ("owner", "member", "guest", "banned", "none"), True)},
-    "policy.set": {"policy": (_policy, True)},
-    "key.add": {"keyId": (_keyid, True), "publicKey": (_pubkey, True)},
-    "key.revoke": {"keyId": (_keyid, True)},
+    "member.set": {"actor": (_actor, True), "role": (lambda v: v in ("owner", "member", "guest", "banned", "none"), True), "presence": (_presence, False)},
+    "policy.set": {"policy": (_policy, True), "presence": (_presence, False)},
+    "key.add": {"keyId": (_keyid, True), "publicKey": (_pubkey, True), "alg": (lambda v: v == PASSKEY_ALG, False),
+                "credentialId": (lambda v: isinstance(v, str) and bool(CREDENTIAL.fullmatch(v)), False),
+                "rpId": (lambda v: isinstance(v, str) and bool(SERVER.fullmatch(v)), False), "presence": (_presence, False)},
+    "key.revoke": {"keyId": (_keyid, True), "presence": (_presence, False)},
     "message": {"to": (_actors, False)},
     "task": {"to": (lambda v: _actors(v) and len(v) > 0, True), "budget": (_budget, False), "parent": (_id, False), "deadline": (_time, False),
              "external": (_external, False)},
@@ -297,7 +327,8 @@ SCHEMA = {
     "effect.propose": {"executor": (_actor, True), "action": (lambda v: isinstance(v, str) and bool(ACTION.fullmatch(v)), True),
                        "planDigest": (_hex, True), "cost": (_budget, False), "repeatable": (lambda v: isinstance(v, bool), True), "task": (_id, False),
                        "expiresAt": (_time, False), "change": (_change, False)},
-    "effect.approve": {"proposal": (_id, True), "planDigest": (_hex, True), "expiresAt": (_time, False), "evidence": (_evidence, False)},
+    "effect.approve": {"proposal": (_id, True), "planDigest": (_hex, True), "expiresAt": (_time, False), "evidence": (_evidence, False),
+                       "presence": (_presence, False)},
     "effect.claim": {"proposal": (_id, True), "attempt": (lambda v: _int(v) and v >= 1, True), "instance": (_keyid, True),
                      "window": (lambda v: _int(v) and 15 <= v <= 3600, True)},
     "effect.cancel": {"proposal": (_id, True)},
@@ -309,9 +340,10 @@ SCHEMA = {
     "session.open": {"task": (_id, False), "steerMode": (lambda v: v in STEER_MODES, True)},
     "session.close": {"session": (_id, True)},
     "session.input": {"session": (_id, True)},
-    "agent.unguard": {"agent": (_actor, True)},
+    "agent.unguard": {"agent": (_actor, True), "presence": (_presence, False)},
     "space.move": {"to": (lambda v: isinstance(v, str) and bool(SERVER.fullmatch(v)), True),
-                   "accept": (lambda v: isinstance(v, dict) and set(v) == {"keyId", "sig"} and _keyid(v["keyId"]) and isinstance(v["sig"], str), True)},
+                   "accept": (lambda v: isinstance(v, dict) and set(v) == {"keyId", "sig"} and _keyid(v["keyId"]) and isinstance(v["sig"], str), True),
+                   "presence": (_presence, False)},
 }
 CORE_PREFIXES = {"space", "member", "policy", "key", "message", "task", "effect", "checkpoint", "redact", "session", "agent"}
 EXT = _rx(r"^[a-z][a-z0-9-]{0,31}\.[a-z0-9][a-z0-9._-]{0,63}$")
@@ -343,6 +375,8 @@ def validate(entry) -> str | None:
         if f in body:
             if not ok(body[f]): return f"bad {f}"
         elif req: return f"missing {f}"
+    if kind == "key.add" and len({"alg", "credentialId", "rpId"} & set(body)) not in (0, 3):
+        return "a passkey's alg, credentialId and rpId come together"                     # P-18
     return None
 
 # ───────────────────────── small helpers ─────────────────────────
@@ -483,9 +517,71 @@ def approval_candidates(state, eff, time):
     return out
 
 def usable(state, ctx, a) -> bool:
-    """E3: a candidate is consumed if its key is valid. (A guarded author's approval never counts, P-15: the fold drops it when its author
-    chooses guarding, when forcing goes on for it, and when a not-started outcome returns it, so no candidate's author is guarded.)"""
-    return key_status(ctx, a["author"], a["keyId"]) == "valid"
+    """E3: a candidate is consumed if its key is valid and its presence still holds (P-18). (A guarded author's approval never counts,
+    P-15: the fold drops it when its author chooses guarding, when forcing goes on for it, and when a not-started outcome returns it,
+    so no candidate's author is guarded.)"""
+    return key_status(ctx, a["author"], a["keyId"]) == "valid" and presence_holds(ctx, a)
+
+def is_passkey(key) -> bool:
+    return key.get("alg") == PASSKEY_ALG
+
+def passkey_bound(p) -> bool:
+    """P-18: a human whose profile holds a passkey key, valid or revoked (a ratchet)."""
+    return bool(p) and p["actorKind"] == "human" and any(is_passkey(k) for k in p["keys"].values())
+
+def presence_holds(ctx, a) -> bool:
+    """P-18, E3: an approval counts at a claim only if the passkey it was made with is still valid in the author's profile pinned for
+    the claim, or, made without one, its author is not passkey-bound."""
+    p = ctx["profiles"].get(a["author"])
+    if "presence" in a:
+        k = p["keys"].get(a["presence"]) if p else None
+        return bool(k) and is_passkey(k) and k["status"] == "valid"
+    return not passkey_bound(p)
+
+PRESENCE_KINDS = ("effect.approve", "policy.set", "space.move", "agent.unguard", "member.set", "key.add", "key.revoke")
+
+def needs_presence(entry, p) -> bool:
+    """P-18: whether a passkey-bound author's entry needs a passkey assertion: approvals and governance, but not leaving."""
+    b = entry["body"]
+    if entry["kind"] == "member.set" and b["actor"] == entry["author"] and b["role"] == "none": return False
+    return entry["kind"] in PRESENCE_KINDS and passkey_bound(p)
+
+def presence_challenge(entry) -> bytes:
+    """P-18: sha256("han-presence-v1\\n" ‖ JCS(entry minus sig, its body's presence replaced by {keyId})). A vector's `id` is left out."""
+    e = {k: v for k, v in entry.items() if k not in ("sig", "id")}
+    e["body"] = dict(e["body"], presence={"keyId": e["body"]["presence"]["keyId"]})
+    return hashlib.sha256(PRESENCE_DOMAIN + jcs(e)).digest()
+
+def presence_verify(key, challenge: bytes, pres) -> str | None:
+    """P-18: None if `pres` is a WebAuthn assertion by the passkey `key` ({publicKey, rpId}) over `challenge`; else why not."""
+    pk, ad, cd, sig = b64d(key["publicKey"]), b64d(pres["authenticatorData"]), b64d(pres["clientDataJSON"]), b64d(pres["signature"])
+    if pk is None: return "the passkey's public key is not base64url"
+    if ad[:32] != hashlib.sha256(key["rpId"].encode("ascii")).digest(): return "authenticatorData is for another rpId"
+    if not ad[32] & 0x01: return "the user was not present (UP)"
+    if not ad[32] & 0x04: return "the user was not verified (UV)"
+    if not cd.startswith(b'{"type":"webauthn.get","challenge":"' + b64e(challenge).encode("ascii") + b'"'):
+        return "clientDataJSON is not a webauthn.get over this entry"
+    return p256.verify(pk, ad + hashlib.sha256(cd).digest(), sig)
+
+def check_presence(entry, ctx):
+    """P-18, common step 3a: a passkey signs no entry; a passkey-bound author's approval or governance carries a valid assertion; a
+    passkey is added with the assertion of a valid one, or of itself when the profile has none. None when it passes."""
+    author, kind, b = entry["author"], entry["kind"], entry["body"]
+    p = ctx["profiles"][author]
+    if is_passkey(p["keys"][entry["keyId"]]): return deny("a passkey signs no entry (R-12)")
+    pres = b.get("presence")
+    adds_passkey = kind == "key.add" and "alg" in b and not author.startswith("@:")
+    if pres is None:
+        return deny("a passkey assertion is required (P-18)") if needs_presence(entry, p) or adds_passkey else None
+    valid = {kid: k for kid, k in p["keys"].items() if is_passkey(k) and k["status"] == "valid"}
+    if adds_passkey and pres["keyId"] == b["keyId"]:
+        if valid: return deny("a new passkey needs the assertion of a valid one (P-18)")
+        key = {"publicKey": b["publicKey"], "rpId": b["rpId"]}
+    else:
+        key = valid.get(pres["keyId"])
+        if key is None: return deny("presence names no valid passkey of the author (P-18)")
+    why = presence_verify(key, presence_challenge(entry), pres)
+    return deny(f"presence: {why} (P-18)") if why else None
 
 def named_actors(state, entry) -> list[str]:
     """P-01, the actors an entry names, which `decide` needs pinned: the author; the target of member.set; the targets of an instruction
@@ -576,6 +672,8 @@ def decide(state, entry, ctx) -> dict:
     for actor in named_actors(state, entry):
         if actor not in ctx["profiles"]: return invalid(f"no pinned profile for {actor}")
     if key_status(ctx, author, entry["keyId"]) != "valid": return deny("author key not valid")
+    pres = check_presence(entry, ctx)
+    if pres: return pres
 
     if state is None:
         return _decide_create(entry, ctx)
@@ -626,6 +724,7 @@ def _decide_profile(state, entry, ctx):
     if kind in ("key.add", "key.revoke"):
         if author not in (actor, server): return deny("only the actor or its server manages keys")
         if kind == "key.add" and b["keyId"] in keys: return invalid("keyIds are single-use")
+        if kind == "key.add" and "alg" in b and state["profile"]["actorKind"] != "human": return invalid("only a human holds a passkey")
         if kind == "key.revoke" and keys.get(b["keyId"], {}).get("status") != "valid": return invalid("no such valid key")
         return ALLOW
     if kind == "member.set":
@@ -987,7 +1086,7 @@ def guard_approval(state, eff, g, ctx):
         if a.get("expiresAt") and ts(a["expiresAt"]) <= ts(ctx["time"]): continue
         st = key_status(ctx, a["author"], a["keyId"])
         if st is None: return "unpinned", a
-        if st == "valid": return "ok", a
+        if st == "valid" and presence_holds(ctx, a): return "ok", a
     return "none", None
 
 def live(state, sess):
@@ -1083,6 +1182,8 @@ def fold(state, record, ctx) -> dict:
         s["profile"]["operatorConfirmed"] = b["role"] == "owner"
     elif kind == "key.add":
         s["profile"]["keys"][b["keyId"]] = {"publicKey": b["publicKey"], "status": "valid"}
+        for f in ("alg", "credentialId", "rpId"):                               # P-18: a passkey's
+            if f in b: s["profile"]["keys"][b["keyId"]][f] = b[f]
     elif kind == "key.revoke":
         s["profile"]["keys"][b["keyId"]]["status"] = "revoked"
     elif kind == "policy.set":
@@ -1136,6 +1237,7 @@ def fold(state, record, ctx) -> dict:
         a = {"id": eid, "author": author, "keyId": e["keyId"], "actorKind": ctx["profiles"][author]["actorKind"]}
         if "expiresAt" in b: a["expiresAt"] = b["expiresAt"]
         if "evidence" in b: a["evidence"] = dict(b["evidence"])
+        if "presence" in b: a["presence"] = b["presence"]["keyId"]              # P-18: the passkey, re-checked at the claim (E3)
         eff["approvals"].append(a)
     elif kind == "effect.claim":
         eff = s["effects"][b["proposal"]]

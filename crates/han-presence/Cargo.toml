@@ -1,6 +1,6 @@
 [package]
 name = "han-presence"
-description = "Human-presence check for HAN approvals: the node asks the operating system (Windows Hello, Touch ID, polkit) to confirm that a person is at the device, bound to the plan being approved."
+description = "Human presence for HAN approvals: passkey (WebAuthn) assertions bound to the exact entry for a node nobody sits at, and optional local operating-system prompts (Windows Hello, Touch ID, polkit)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,13 @@ default = []
 test-doubles = []
 
 [dependencies]
+han-core.workspace = true
 han-proc.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI"] }

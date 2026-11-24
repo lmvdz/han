@@ -130,6 +130,9 @@ def validate_header(entry: dict) -> str | None:
             raw = unb64(k)
         except ValueError:
             return "publicKey not canonical base64url"
+        if entry["kind"] == "key.add" and "alg" in b:          # P-18: a passkey's key is an uncompressed P-256 point on the curve
+            if P.p256.decode_point(raw) is None: return "passkey publicKey is not a P-256 point"
+            continue
         if len(raw) != 32: return "publicKey length"
         err = strict_key(raw)                                  # §2 (round 31, X18): a curve point, not of small order
         if err: return err
@@ -408,7 +411,8 @@ class Home:
             if not verify_accept(self.server_keys, entry["body"]["to"], entry["body"]["accept"], sp, head, now):
                 return "invalid", "no valid acceptance from the target server"
         if entry["author"] not in profiles: return "unavailable", "profile"                        # 4 the author's profile
-        if entry["keyId"] not in profiles[entry["author"]]["keys"]: return "denied", "no valid key"       # R-12: nothing to verify against
+        if entry["keyId"] not in profiles[entry["author"]]["keys"] or P.is_passkey(profiles[entry["author"]]["keys"][entry["keyId"]]):
+            return "denied", "no valid key"                                                       # R-12, P-18: nothing to verify against; a passkey signs no entry
         if not verify_entry(entry, profiles[entry["author"]]): return "invalid", "signature"
         pinned = self.pin(state, dict(entry, id=eid), profiles, now)        # the other actors Policy needs (P-01: candidates up to the first valid key)
         if pinned is None: return "unavailable", "profile"

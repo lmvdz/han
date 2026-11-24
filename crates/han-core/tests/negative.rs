@@ -767,6 +767,10 @@ fn a_public_key_in_a_key_add_must_be_32_canonical_bytes() {
         e.body = Body::KeyAdd(KeyAdd {
             key_id: "k2".into(),
             public_key: bad.clone(),
+            alg: None,
+            credential_id: None,
+            rp_id: None,
+            presence: None,
         });
         assert!(e.validate().is_err(), "{bad}");
     }
