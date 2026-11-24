@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use han_core::json::{self, Value};
@@ -286,9 +286,30 @@ fn random_id(len: usize) -> String {
         .collect()
 }
 
+/// Locks the views engine. It is held for as long as a publish takes (every open view whose inputs moved is
+/// recomputed, on every record, item and status the links fold in), and nearly every task that takes it runs on
+/// a worker of the async runtime. A task that has to wait for it waits off the workers: on the multi-threaded
+/// runtime its worker first hands its other tasks (the pipe's accept loop, the links, the timers) to another
+/// thread. A busy engine then slows views; it never leaves the node with no thread to accept a connection.
+fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
+    match engine.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let wait = || engine.lock().unwrap_or_else(PoisonError::into_inner);
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(wait)
+                }
+                _ => wait(),
+            }
+        }
+    }
+}
+
 impl<T: Transport> Inner<T> {
     pub(crate) fn engine(&self) -> MutexGuard<'_, Engine> {
-        self.engine.lock().unwrap_or_else(|p| p.into_inner())
+        lock_engine(&self.engine)
     }
 
     pub(crate) fn spaces_on(&self, server: &str) -> Vec<String> {
@@ -2266,10 +2287,7 @@ struct Unsubscribe {
 
 impl Drop for Unsubscribe {
     fn drop(&mut self) {
-        self.engine
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .unsubscribe(self.id);
+        lock_engine(&self.engine).unsubscribe(self.id);
     }
 }
 
