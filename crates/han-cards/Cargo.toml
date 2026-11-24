@@ -1,0 +1,22 @@
+[package]
+name = "han-cards"
+description = "Agent cards and a public directory: signed descriptions of a person's agents, who may see each one, and a self-hostable directory (in memory or SQLite) served over a HAN transport."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+han-core.workspace = true
+han-net.workspace = true
+han-trust = { path = "../han-trust", version = "0.1.0" }
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

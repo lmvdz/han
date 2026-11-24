@@ -1,0 +1,23 @@
+[package]
+name = "han-pay"
+description = "The payment rail of priced outcomes: holds that reserve funds, captures that pay, releases and expiry that return them; with an issuer's credits ledger (double-entry, hash-chained journal in SQLite) served to other nodes over any han-net transport."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+han-net.workspace = true
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
