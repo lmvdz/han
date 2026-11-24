@@ -43,9 +43,15 @@ pub struct ExecArgs {
     #[arg(long, default_value = "han-data")]
     keys: PathBuf,
     /// The executor's configuration (JSON `ExecConfig`): repositories, HTTP hosts, branch prefixes, GitHub
-    /// App.
+    /// App. Without a GitHub App, GitHub actions use the token in `HAN_GITHUB_TOKEN` (read at start, never
+    /// written anywhere).
     #[arg(long)]
     config: PathBuf,
+    /// The merge queues (JSON `{"queues": [{"repo": …, "base": "main", "batchMax": 4, "required": ["full"]}]}`):
+    /// HAN's own merge queue for each named repository of the configuration, fed by `queue.land` effects. Needs
+    /// `HAN_GITHUB_TOKEN`.
+    #[arg(long)]
+    queue: Option<PathBuf>,
     /// Relays: `n0`, `none`, or URLs.
     #[arg(long, env = "HAN_RELAY", default_value = "n0")]
     relay: String,
@@ -60,6 +66,15 @@ pub(crate) async fn run_with_ready(
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config: ExecConfig = serde_json::from_slice(&std::fs::read(&args.config)?)?;
+    let queue_file: Option<han_exec::queues::QueueFile> = match &args.queue {
+        Some(p) => Some(serde_json::from_slice(&std::fs::read(p)?)?),
+        None => None,
+    };
+    // The fixed GitHub token: only from the environment, held in memory.
+    let token = std::env::var(han_exec::github::TOKEN_ENV)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| han_exec::Secret::new(t.trim()));
     let key_name = args
         .key_name
         .clone()
@@ -81,9 +96,13 @@ pub(crate) async fn run_with_ready(
         _ = crate::shutdown::requested() => return Ok(()),
         result = starting => result?,
     };
-    let github = match &config.github {
-        Some(app) => Some(Arc::new(han_exec::github::GithubMinter::from_app(app)?)),
-        None => None,
+    let github = match (&config.github, &token) {
+        (Some(app), _) => Some(Arc::new(han_exec::github::GithubMinter::from_app(app)?)),
+        (None, Some(t)) => Some(Arc::new(han_exec::github::GithubMinter::from_token(
+            t.clone(),
+            None,
+        )?)),
+        (None, None) => None,
     };
     // The landing lane runs only for a configuration that names landing refs (default: none). A repository's
     // `checks.backend` picks where its checks run: GitHub Actions (read through the App) or the warm runner.
@@ -118,10 +137,31 @@ pub(crate) async fn run_with_ready(
     } else {
         None
     };
+    let queues = match &queue_file {
+        Some(file) => {
+            let token = token
+                .as_ref()
+                .ok_or("a merge queue (--queue) needs the GitHub token in HAN_GITHUB_TOKEN")?;
+            Some(Arc::new(han_exec::Queues::open_github(
+                file,
+                &config,
+                token,
+                None,
+                vcs.clone(),
+                Arc::new(han_exec::queues::SystemClock),
+                &args.data.join("state"),
+            )?))
+        }
+        None => None,
+    };
+    let mut actions = han_exec::actions::builtin();
+    if let Some(q) = &queues {
+        actions.push(Arc::new(han_exec::actions::QueueLand::new(q.clone())));
+    }
     let exec = Arc::new(Executor::open(
         ExecutorConfig {
             actor: args.actor.clone(),
-            actions: han_exec::actions::builtin(),
+            actions,
             gate: Arc::new(NeedsApproval),
             config: Arc::new(config),
             vcs,
@@ -141,17 +181,25 @@ pub(crate) async fn run_with_ready(
     let (stop, rx) = tokio::sync::watch::channel(false);
     let runner = async { exec.run(rx.clone()).await };
     let landing = async {
-        match &lane {
-            Some(l) => l.run(rx.clone()).await,
-            None => {
-                let mut stopped = rx.clone();
-                while !*stopped.borrow_and_update() {
-                    if stopped.changed().await.is_err() {
-                        break;
+        let lane_part = async {
+            match &lane {
+                Some(l) => l.run(rx.clone()).await,
+                None => {
+                    let mut stopped = rx.clone();
+                    while !*stopped.borrow_and_update() {
+                        if stopped.changed().await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
-        }
+        };
+        let queue_part = async {
+            if let Some(q) = &queues {
+                q.run(rx.clone()).await;
+            }
+        };
+        tokio::join!(lane_part, queue_part);
     };
     tokio::pin!(runner, landing);
     let mut runner_done = false;

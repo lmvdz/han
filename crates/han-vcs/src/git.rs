@@ -30,8 +30,8 @@ use crate::merge::{self, parse_changes, parse_merge_tree};
 use crate::{
     BUNDLE_REF, Candidate, CandidateSource, ChangeKind, ChangeSet, Commit, Conflict, ConflictHunk,
     ConflictKind, ConflictRecord, ConflictSide, Delta, DeltaEntry, DeltaKind, FileChange,
-    LandOutcome, LandSpec, LineRange, MergeSim, PathDisjoint, RebaseOutcome, Rebased, RemoteAuth,
-    Result, Vcs, VcsError, Workspace, WorkspaceSpec, changeset_digest, parse_cherry,
+    LandOutcome, LandSpec, LineRange, MergeOutcome, MergeSim, PathDisjoint, RebaseOutcome, Rebased,
+    RemoteAuth, Result, Vcs, VcsError, Workspace, WorkspaceSpec, changeset_digest, parse_cherry,
 };
 
 /// What the backend remembers about a file it hashed: size, modification time and mode, and the blob id.
@@ -1169,16 +1169,33 @@ impl GitVcs {
         author: &str,
         time: i64,
     ) -> Result<String> {
+        self.commit_with_parents(s, tree, &[parent], message, author, time)
+    }
+
+    fn commit_with_parents(
+        &self,
+        s: &Scratch,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        author: &str,
+        time: i64,
+    ) -> Result<String> {
         let (name, email) = identity(author);
         let date = format!("{time} +0000");
-        self.scratch_git(s)?
+        let mut g = self
+            .scratch_git(s)?
             .env("GIT_AUTHOR_NAME", &name)
             .env("GIT_AUTHOR_EMAIL", &email)
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_NAME", &name)
             .env("GIT_COMMITTER_EMAIL", &email)
             .env("GIT_COMMITTER_DATE", &date)
-            .args(["commit-tree", tree, "-p", parent, "-F", "-"])
+            .args(["commit-tree", tree]);
+        for p in parents {
+            g = g.args(["-p", p]);
+        }
+        g.args(["-F", "-"])
             .stdin(message.as_bytes().to_vec())
             .text()
     }
@@ -2164,6 +2181,36 @@ impl Vcs for GitVcs {
             .ok_or_else(|| VcsError::NotFound(format!("no tree of {tree_of}")))?;
         let s = self.scratch(dir)?;
         self.commit_with(&s, &tree, &parent, message, author, committer_time)
+    }
+
+    fn merge_commit(
+        &self,
+        dir: &Path,
+        ours: &str,
+        theirs: &str,
+        message: &str,
+        author: &str,
+        committer_time: i64,
+    ) -> Result<MergeOutcome> {
+        if committer_time < 0 {
+            return Err(VcsError::Invalid("committer time before the epoch".into()));
+        }
+        let ours = self.commit_of(dir, ours)?;
+        let theirs = self.commit_of(dir, theirs)?;
+        let s = self.scratch(dir)?;
+        let (tree, record) = self.three_way(dir, &s, None, &ours, &theirs)?;
+        if !record.conflicts.is_empty() {
+            return Ok(MergeOutcome::Conflict(record));
+        }
+        let commit = self.commit_with_parents(
+            &s,
+            &tree,
+            &[&ours, &theirs],
+            message,
+            author,
+            committer_time,
+        )?;
+        Ok(MergeOutcome::Merged { commit })
     }
 
     fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {

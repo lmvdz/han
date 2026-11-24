@@ -55,29 +55,43 @@ impl GitPush {
         a: &Args,
         ctx: &ActionCtx,
     ) -> Result<std::path::PathBuf, PlanError> {
-        if let Some(s) = &a.source {
-            return Ok(std::path::PathBuf::from(s));
-        }
-        let bytes = ctx
-            .args_blob
-            .as_ref()
-            .ok_or_else(|| PlanError::Preflight("the changeset's bundle is not at hand".into()))?;
-        let repo = ctx
-            .config
-            .repo(crate::plan_target(plan))
-            .ok_or_else(|| PlanError::OutOfScope("unknown repository".into()))?;
-        let auth = self
-            .auth(plan, ctx)
-            .await
-            .map_err(|e| PlanError::Preflight(format!("credential: {e}")))?;
-        ctx.vcs
-            .import_bundle(&repo.remote, auth.as_ref(), bytes, &a.base, &a.to)
-            .map_err(|e| match e {
-                han_vcs::VcsError::Invalid(m) => PlanError::Changeset(m),
-                other => PlanError::Preflight(other.to_string()),
-            })
+        changes_repository(plan, a.source.as_deref(), &a.base, &a.to, ctx).await
     }
+}
 
+/// The repository that holds `base..to` of a plan: its bundle (`argsBlob`) imported into the executor's own
+/// repository for the target's remote (fetching `base` from it if needed), or its `source` (a repository the
+/// executor can read, the same OS user only). Never the agent's workspace otherwise (R15).
+pub(crate) async fn changes_repository(
+    plan: &Value,
+    source: Option<&str>,
+    base: &str,
+    to: &str,
+    ctx: &ActionCtx,
+) -> Result<std::path::PathBuf, PlanError> {
+    if let Some(s) = source {
+        return Ok(std::path::PathBuf::from(s));
+    }
+    let bytes = ctx
+        .args_blob
+        .as_ref()
+        .ok_or_else(|| PlanError::Preflight("the changeset's bundle is not at hand".into()))?;
+    let repo = ctx
+        .config
+        .repo(crate::plan_target(plan))
+        .ok_or_else(|| PlanError::OutOfScope("unknown repository".into()))?;
+    let auth = super::write_auth(plan, ctx)
+        .await
+        .map_err(|e| PlanError::Preflight(format!("credential: {e}")))?;
+    ctx.vcs
+        .import_bundle(&repo.remote, auth.as_ref(), bytes, base, to)
+        .map_err(|e| match e {
+            han_vcs::VcsError::Invalid(m) => PlanError::Changeset(m),
+            other => PlanError::Preflight(other.to_string()),
+        })
+}
+
+impl GitPush {
     async fn auth(
         &self,
         plan: &Value,

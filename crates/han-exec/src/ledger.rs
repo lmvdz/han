@@ -9,7 +9,8 @@
 //! | `claiming` | journalled before the claim's first send, with the elapsed-clock reading and its name (X-02) |
 //! | `launching` | the claim's receipt is in hand and the plan checked again; the last step before launch (X-04) |
 //! | `expired` | the deadline check failed after `launching`: never launched (X-04) |
-//! | `result` | the attempt ended; the `(result, started)` to report is stored |
+//! | `accepted` | a deferred action launched and the outside system holds the work; its result comes later ([`crate::Action::deferred`]) |
+//! | `result` | the attempt ended; the `(result, started)` to report is stored, with its evidence when it has one |
 //! | `reported` | `effect.outcome` was appended (or the home refused it as already settled) |
 //! | `refused` | the claim was refused, or never landed: there is nothing to report |
 //!
@@ -122,6 +123,8 @@ pub struct Attempt {
     pub detail: String,
     /// The landing lane's instruction, when a lane claimed it: journalled with `claiming`.
     pub lane: Option<LaneInstruction>,
+    /// The evidence its outcome carries, a blob already uploaded (a deferred action's record).
+    pub evidence: Option<han_node::api::EvidenceRef>,
 }
 
 impl Attempt {
@@ -168,6 +171,7 @@ fn migrations() -> Migrations<'static> {
                  PRIMARY KEY (space, proposal)
              );",
         ),
+        M::up("ALTER TABLE attempts ADD COLUMN evidence TEXT;"),
     ])
 }
 
@@ -330,6 +334,11 @@ impl Ledger {
         self.transition(key, &["launching"], "expired", detail)
     }
 
+    /// A deferred action launched and the outside system holds the work: the result comes later.
+    pub fn accepted(&self, key: &IdempotencyKey, detail: &str) -> Result<(), LedgerError> {
+        self.transition(key, &["launching"], "accepted", detail)
+    }
+
     /// The attempt ended with this report.
     pub fn result(
         &self,
@@ -337,17 +346,32 @@ impl Ledger {
         report: &Report,
         detail: &str,
     ) -> Result<(), LedgerError> {
+        self.result_with(key, report, detail, None)
+    }
+
+    /// [`Ledger::result`] with the evidence the outcome carries.
+    pub fn result_with(
+        &self,
+        key: &IdempotencyKey,
+        report: &Report,
+        detail: &str,
+        evidence: Option<&han_node::api::EvidenceRef>,
+    ) -> Result<(), LedgerError> {
         // `refused` too: a claim given up on (never answered) that landed after all is reported not started.
         self.transition(
             key,
-            &["claiming", "launching", "expired", "refused"],
+            &["claiming", "launching", "expired", "refused", "accepted"],
             "result",
             detail,
         )?;
         let r = serde_json::to_string(report).map_err(|e| LedgerError::Db(e.to_string()))?;
+        let ev = evidence
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| LedgerError::Db(e.to_string()))?;
         self.conn.execute(
-            "UPDATE attempts SET report = ?2 WHERE key = ?1",
-            params![key.as_string(), r],
+            "UPDATE attempts SET report = ?2, evidence = ?3 WHERE key = ?1",
+            params![key.as_string(), r, ev],
         )?;
         Ok(())
     }
@@ -368,7 +392,7 @@ impl Ledger {
             .conn
             .query_row(
                 "SELECT space, proposal, attempt, action, plan, state, claim_id, clock, sent_ms, window,
-                        report, detail, lane
+                        report, detail, lane, evidence
                  FROM attempts WHERE key = ?1",
                 params![key.as_string()],
                 row_to_attempt,
@@ -395,7 +419,7 @@ impl Ledger {
     fn select(&self, tail: &str, p: impl rusqlite::Params) -> Result<Vec<Attempt>, LedgerError> {
         let mut st = self.conn.prepare(&format!(
             "SELECT space, proposal, attempt, action, plan, state, claim_id, clock, sent_ms, window,
-                    report, detail, lane
+                    report, detail, lane, evidence
              FROM attempts {tail}"
         ))?;
         let rows = st.query_map(p, row_to_attempt)?;
@@ -469,6 +493,9 @@ fn row_to_attempt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attempt> {
         detail: r.get(11)?,
         lane: r
             .get::<_, Option<String>>(12)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        evidence: r
+            .get::<_, Option<String>>(13)?
             .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }

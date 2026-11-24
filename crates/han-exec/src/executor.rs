@@ -15,14 +15,21 @@
 //! Actions that are [`Action::lane_only`] (`vcs.land`) are never claimed by this loop: the landing lane
 //! ([`crate::Lane`]) claims them at push time through [`Executor::claim_for_lane`], which is steps 3 to 5 with
 //! the lane's instruction journalled in step 3 and handed to the action in step 5.
+//!
+//! Actions that are [`Action::deferred`] (`queue.land`) hand their work to an outside system that keeps it
+//! (the merge queue): a `run` that succeeds journals `accepted`, and every pass asks the action to
+//! [`Action::settle`] it; when the outside system says how it ended, the result is journalled with the record
+//! it gave (uploaded as the outcome's evidence) and reported. A restart launches nothing: an attempt left in
+//! `launching` is settled the same way (`accepted` if the outside system holds it), and only when the
+//! outside system does not know it is it looked up and otherwise reported `unknown` (X-06).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use han_node::api::{
-    CallResult, Command, EffectRow, NodeApi, NodeError, Query, Row, TaskRow, ViewEvent, ViewMirror,
-    Window,
+    CallResult, Command, EffectRow, EvidenceRef, NodeApi, NodeError, Query, Row, TaskRow,
+    ViewEvent, ViewMirror, Window,
 };
 use serde_json::Value;
 
@@ -45,7 +52,7 @@ pub struct ExecutorConfig {
     pub config: Arc<ExecConfig>,
     /// The version-control backend.
     pub vcs: Arc<dyn han_vcs::Vcs>,
-    /// The GitHub token minter, when a GitHub App is configured.
+    /// The GitHub token minter, when a GitHub App or a fixed token (`HAN_GITHUB_TOKEN`) is configured.
     pub github: Option<Arc<crate::github::GithubMinter>>,
     /// The state directory (ledger, lock, scratch).
     pub state_dir: std::path::PathBuf,
@@ -118,6 +125,7 @@ enum Flow {
     ClaimRefused(String),
     NotLaunched(String),
     Ran(Outcome, Report),
+    Accepted,
 }
 
 #[derive(Default)]
@@ -359,11 +367,30 @@ impl Executor {
                     }
                 }
                 "launching" => {
-                    let found = match (
-                        self.action(&a.action),
-                        serde_json::from_str::<Value>(&a.plan),
-                    ) {
-                        (Some(action), Ok(plan)) => {
+                    let action = self.action(&a.action);
+                    let plan = serde_json::from_str::<Value>(&a.plan).ok();
+                    if let (Some(action), Some(plan)) = (&action, &plan)
+                        && action.deferred()
+                    {
+                        match action.settle(plan, &a.key, &self.ctx_for(&a)).await {
+                            Some(crate::Settled::Pending) => {
+                                lock(&self.ledger)
+                                    .accepted(&a.key, "restart: the outside system holds it")?;
+                                continue;
+                            }
+                            Some(crate::Settled::Done { outcome, record }) => {
+                                if !self.settled(&a, &outcome, record.as_ref()).await? {
+                                    // The record could not be uploaded yet: a later pass settles it.
+                                    lock(&self.ledger)
+                                        .accepted(&a.key, "restart: ended; reporting")?;
+                                }
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                    let found = match (action, plan) {
+                        (Some(action), Some(plan)) => {
                             action.lookup(&plan, &a.key, &self.ctx_for(&a)).await
                         }
                         _ => None,
@@ -401,11 +428,97 @@ impl Executor {
     async fn step_rows(&self, rows: &[EffectRow]) -> Result<StepReport, ExecError> {
         let mut report = StepReport::default();
         self.settle_stuck(rows)?;
+        self.settle_accepted().await?;
         self.report_pending(rows, &mut report).await?;
         for row in rows.iter().filter(|r| r.phase == "open") {
             self.consider(row, &mut report).await?;
         }
         Ok(report)
+    }
+
+    /// Asks each deferred attempt's action where it stands, and journals the result of those that ended.
+    async fn settle_accepted(&self) -> Result<(), ExecError> {
+        let pending = lock(&self.ledger).pending()?;
+        for a in pending.into_iter().filter(|a| a.state == "accepted") {
+            let (Some(action), Ok(plan)) = (
+                self.action(&a.action),
+                serde_json::from_str::<Value>(&a.plan),
+            ) else {
+                lock(&self.ledger).result(
+                    &a.key,
+                    &Report::unknown(),
+                    "the action or its plan is gone; the result cannot be read",
+                )?;
+                continue;
+            };
+            match action.settle(&plan, &a.key, &self.ctx_for(&a)).await {
+                Some(crate::Settled::Pending) => {}
+                Some(crate::Settled::Done { outcome, record }) => {
+                    self.settled(&a, &outcome, record.as_ref()).await?;
+                }
+                None => {
+                    lock(&self.ledger).result(
+                        &a.key,
+                        &Report::unknown(),
+                        "the outside system no longer knows the attempt",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Journals how a deferred attempt ended, with its record uploaded as the outcome's evidence. `false`
+    /// (nothing journalled) when the record could not be uploaded yet: the next pass tries again.
+    async fn settled(
+        &self,
+        a: &Attempt,
+        outcome: &Outcome,
+        record: Option<&Value>,
+    ) -> Result<bool, ExecError> {
+        let evidence = match record {
+            None => None,
+            Some(r) => match self.upload_record(&a.key.space, r).await {
+                Ok(e) => Some(e),
+                Err(NodeError::Unavailable { .. }) => return Ok(false),
+                Err(e) => {
+                    tracing::warn!(proposal = %a.key.proposal, "evidence not uploaded: {}", e.code());
+                    None
+                }
+            },
+        };
+        let report = match outcome {
+            // A deferred action only ends after it started.
+            Outcome::Failed { .. } => Report::new("failed", "yes"),
+            other => other.report(),
+        };
+        lock(&self.ledger).result_with(&a.key, &report, outcome.detail(), evidence.as_ref())?;
+        Ok(true)
+    }
+
+    /// Uploads a JSON record to the space, for an outcome's `evidence`.
+    async fn upload_record(&self, space: &str, record: &Value) -> Result<EvidenceRef, NodeError> {
+        let bytes = serde_json::to_vec(record).unwrap_or_default();
+        match self
+            .api
+            .call(Command::BlobPut {
+                space: space.to_owned(),
+                media_type: "application/json".into(),
+                data: han_core::base64url::encode(&bytes),
+            })
+            .await?
+        {
+            CallResult::BlobRef {
+                hash,
+                size,
+                media_type,
+            } => Ok(EvidenceRef {
+                hash,
+                size,
+                media_type,
+            }),
+            _ => Err(NodeError::unavailable("unexpected answer to a blob upload")),
+        }
     }
 
     /// Attempts whose claim landed late (after a lost reply or a queued send) are never launched: once the
@@ -481,7 +594,10 @@ impl Executor {
                     result: rep.result.clone(),
                     started: rep.started.clone(),
                     cost: None,
-                    evidence: a.lane.as_ref().and_then(|l| l.evidence.clone()),
+                    evidence: a
+                        .evidence
+                        .clone()
+                        .or_else(|| a.lane.as_ref().and_then(|l| l.evidence.clone())),
                 })
                 .await;
             match sent {
@@ -696,6 +812,11 @@ impl Executor {
         }
         out.launched.push(row.proposal.clone());
         let outcome = action.run(plan, key, ctx).await;
+        if action.deferred() && matches!(outcome, Outcome::Succeeded { .. }) {
+            // The outside system holds the work; its result is settled by later passes.
+            lock(&self.ledger).accepted(key, outcome.detail())?;
+            return Ok(Flow::Accepted);
+        }
         // A landing lane's lost compare-and-swap moved nothing: the ref is where it was, so it is reported
         // not started, the effect opens again with its approvals (P-09), and the lane tries on the new tip.
         let report = match &outcome {
@@ -727,6 +848,12 @@ impl Executor {
                 why: format!("unsupported action {}", row.action),
             });
         };
+        if action.deferred() {
+            return Ok(LaneClaim::Refused {
+                permanent: true,
+                why: format!("{} is not a lane's action", row.action),
+            });
+        }
         let attempts = lock(&self.ledger).attempts_of(&row.space, &row.proposal)?;
         if attempts.iter().any(|a| !a.is_final()) {
             return Ok(LaneClaim::Busy);
@@ -794,7 +921,7 @@ impl Executor {
                 )
                 .await?
             {
-                Flow::Unacknowledged => LaneClaim::Unacknowledged,
+                Flow::Unacknowledged | Flow::Accepted => LaneClaim::Unacknowledged,
                 Flow::ClaimRefused(why) => LaneClaim::ClaimRefused(why),
                 Flow::NotLaunched(why) => LaneClaim::NotLaunched(why),
                 Flow::Ran(outcome, report) => LaneClaim::Ran { outcome, report },

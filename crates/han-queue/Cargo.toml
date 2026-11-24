@@ -1,0 +1,29 @@
+[package]
+name = "han-queue"
+description = "HAN's own merge queue for repositories without GitHub's: approved pull requests are batched onto the base branch as merge commits, tested on a `queue/<n>` branch, landed by a compare-and-swap fast-forward of the exact tested commit, and bisected on red; a SQLite journal makes every landing at most once and resumable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+han-vcs = { path = "../han-vcs", version = "0.1.0" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+han-proc.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true

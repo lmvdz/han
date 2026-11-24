@@ -15,6 +15,7 @@ members = [
     "crates/han-node",
     "crates/han-registry",
     "crates/han-vcs",
+    "crates/han-queue",
     "crates/han-mcp",
     "crates/han-exec",
     "crates/han-host",

@@ -10,8 +10,11 @@
 //! * [`Executor`]: the loop over the node API's `Effects` view: gate, plan check, claim, launch, report.
 //! * [`Lane`]: the landing lane (R33), a service of the executor that claims `vcs.land` effects at push time,
 //!   after the commit it squash-rebased onto the target ref has passed the repository's [`Checks`].
+//! * [`Queues`]: the merge queues ([`han_queue`]) the deferred action `queue.land` ([`actions::QueueLand`]) feeds,
+//!   for a GitHub repository that has no merge queue of its own (`docs/merge-queue.md`).
 //! * [`github::GithubMinter`]: the single minter of GitHub App installation tokens (SR-49), each scoped to one
-//!   repository and the permissions of one action (SR-67).
+//!   repository and the permissions of one action (SR-67), or the holder of one fixed token read from
+//!   `HAN_GITHUB_TOKEN` when no App is configured.
 
 pub mod actions;
 pub mod checks;
@@ -21,6 +24,7 @@ pub mod gate;
 pub mod github;
 pub mod lane;
 pub mod ledger;
+pub mod queues;
 pub mod secret;
 
 use std::sync::Arc;
@@ -34,6 +38,7 @@ pub use executor::{ExecError, Executor, ExecutorConfig, LaneClaim, StepReport};
 pub use gate::{Gate, GateDecision, GateInput, NeedsApproval};
 pub use lane::Lane;
 pub use ledger::{Ledger, LedgerError, Report};
+pub use queues::Queues;
 pub use secret::Secret;
 
 /// The key an attempt is journalled and deduplicated by: the space, the proposal and the attempt number of the
@@ -130,7 +135,7 @@ pub struct ActionCtx {
     pub vcs: Arc<dyn han_vcs::Vcs>,
     /// Where the action may keep scratch state (a per-attempt directory under the executor's state).
     pub scratch: std::path::PathBuf,
-    /// The GitHub token minter, when a GitHub App is configured.
+    /// The GitHub token minter, when a GitHub App or a fixed token (`HAN_GITHUB_TOKEN`) is configured.
     pub github: Option<Arc<github::GithubMinter>>,
     /// The bytes of the plan's `argsBlob`, fetched from the space and checked against its hash and size
     /// before the action sees them (`None` when the plan has none, or after a restart, where only `lookup`
@@ -448,12 +453,42 @@ pub trait Action: Send + Sync + 'static {
         false
     }
 
-    /// Runs it.
+    /// Runs it. For a [`Action::deferred`] action, `Succeeded` means the outside system took the work (the
+    /// attempt is journalled `accepted`); `Failed` and `Unknown` end the attempt as for any action.
     async fn run(&self, plan: &Value, key: &IdempotencyKey, ctx: &ActionCtx) -> Outcome;
 
     /// Whether the desired state already holds (`Some(Succeeded)`), or cannot be told (`None`). Only
     /// `Succeeded` is trusted after a launch; anything else is reported `unknown`.
     async fn lookup(&self, plan: &Value, key: &IdempotencyKey, ctx: &ActionCtx) -> Option<Outcome>;
+
+    /// Whether the result of a launched attempt comes after `run` returns: `run` hands the work to an outside
+    /// system that keeps it across restarts (a merge queue), and [`Action::settle`] tells when it ended.
+    /// Default `false`.
+    fn deferred(&self) -> bool {
+        false
+    }
+
+    /// For a [`Action::deferred`] action: where a launched attempt stands. `Some(Pending)` while the outside
+    /// system holds it; `None` when the outside system does not know it (after a restart the attempt is then
+    /// reported as X-06 says: looked up, otherwise `unknown`). Read-only: it never launches anything.
+    async fn settle(&self, plan: &Value, key: &IdempotencyKey, ctx: &ActionCtx) -> Option<Settled> {
+        let _ = (plan, key, ctx);
+        None
+    }
+}
+
+/// Where a deferred attempt stands ([`Action::settle`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Settled {
+    /// The outside system still holds the work.
+    Pending,
+    /// It ended: the outcome, and a JSON record the outcome carries as evidence (uploaded by the executor).
+    Done {
+        /// How it ended.
+        outcome: Outcome,
+        /// What the outside system recorded about it.
+        record: Option<Value>,
+    },
 }
 
 /// The plan's `args` object, or a schema error.

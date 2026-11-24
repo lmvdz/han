@@ -444,6 +444,19 @@ pub enum RebaseOutcome {
     Conflict(ConflictRecord),
 }
 
+/// The result of [`Vcs::merge_commit`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MergeOutcome {
+    /// The merge commit: first parent `ours`, second parent `theirs`.
+    Merged {
+        /// Its id.
+        commit: String,
+    },
+    /// It does not merge; nothing was written but the objects the record names.
+    Conflict(ConflictRecord),
+}
+
 /// Why a path conflicts (R33 §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -765,6 +778,27 @@ pub trait Vcs: Send + Sync + 'static {
         let _ = (dir, parent, tree_of, message, author, committer_time);
         Err(VcsError::Invalid(format!(
             "{} makes no tree commits",
+            self.name()
+        )))
+    }
+
+    /// A merge commit of `theirs` into `ours` (both commits of the repository at `dir`), written without
+    /// touching any checkout: first parent `ours`, second parent `theirs`, the tree of a clean three-way merge
+    /// at their best common ancestor. A merge queue builds its batch with it, so that once the target ref
+    /// holds the batch, each change's own head commit is in its history (GitHub then marks its pull request
+    /// merged). The commit is a function of the arguments, as [`Vcs::squash_rebase`]'s is.
+    fn merge_commit(
+        &self,
+        dir: &Path,
+        ours: &str,
+        theirs: &str,
+        message: &str,
+        author: &str,
+        committer_time: i64,
+    ) -> Result<MergeOutcome> {
+        let _ = (dir, ours, theirs, message, author, committer_time);
+        Err(VcsError::Invalid(format!(
+            "{} makes no merge commits",
             self.name()
         )))
     }

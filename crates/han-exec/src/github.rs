@@ -64,13 +64,29 @@ impl JwtSource for RsaJwt {
     }
 }
 
-/// The minter.
+/// The minter. Either it mints installation tokens with a GitHub App's key, or it holds one fixed token (a
+/// fine-grained personal access token read from [`TOKEN_ENV`] at start: [`GithubMinter::from_token`]). A
+/// fixed token is scoped to its repositories and permissions when it is created on GitHub, so SR-67's
+/// per-action narrowing is GitHub's scoping of that token; the executor still never writes it anywhere.
 pub struct GithubMinter {
     app_id: u64,
     installation_id: u64,
     api_base: String,
     jwt: Box<dyn JwtSource>,
     http: reqwest::Client,
+    fixed: Option<Secret>,
+}
+
+/// The environment variable a fixed GitHub token is read from when no GitHub App is configured.
+pub const TOKEN_ENV: &str = "HAN_GITHUB_TOKEN";
+
+/// The JWT source of a fixed-token minter: there is no App.
+struct NoApp;
+
+impl JwtSource for NoApp {
+    fn jwt(&self, _app_id: u64, _now_secs: u64) -> Result<Secret, String> {
+        Err("a fixed GitHub token has no App".into())
+    }
 }
 
 /// The default API base.
@@ -97,7 +113,42 @@ impl GithubMinter {
                 .to_owned(),
             jwt,
             http,
+            fixed: None,
         })
+    }
+
+    /// A minter that hands out one fixed token (see [`GithubMinter`]) for the API at `api_base` (default
+    /// [`GITHUB_API`]).
+    pub fn from_token(token: Secret, api_base: Option<&str>) -> Result<GithubMinter, String> {
+        if token.expose().trim().is_empty() {
+            return Err("the GitHub token is empty".into());
+        }
+        let mut m = GithubMinter::new(
+            &GithubApp {
+                app_id: 0,
+                installation_id: 0,
+                api_base: api_base.map(str::to_owned),
+                private_key: String::new(),
+            },
+            Box::new(NoApp),
+        )?;
+        m.fixed = Some(token);
+        Ok(m)
+    }
+
+    /// [`GithubMinter::from_token`] with the token of [`TOKEN_ENV`], or `None` when it is unset or empty.
+    pub fn from_env(api_base: Option<&str>) -> Result<Option<GithubMinter>, String> {
+        match std::env::var(TOKEN_ENV) {
+            Ok(t) if !t.trim().is_empty() => {
+                GithubMinter::from_token(Secret::new(t.trim()), api_base).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether it holds a fixed token rather than an App's key.
+    pub fn is_fixed(&self) -> bool {
+        self.fixed.is_some()
     }
 
     /// A minter that reads the App's private key from `app.private_key` (a PEM file).
@@ -133,6 +184,9 @@ impl GithubMinter {
     pub async fn installation_permissions(
         &self,
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        if self.fixed.is_some() {
+            return Err("a fixed GitHub token has no App installation".into());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -169,13 +223,16 @@ impl GithubMinter {
     }
 
     /// An installation token for `repo` (`owner/name`) with exactly `permissions` (for example
-    /// `[("contents", "write")]`).
+    /// `[("contents", "write")]`); with a fixed token, that token.
     pub async fn token(&self, repo: &str, permissions: &[(&str, &str)]) -> Result<Secret, String> {
         let name = repo
             .split_once('/')
             .map(|(_, n)| n)
             .filter(|n| !n.is_empty())
             .ok_or_else(|| format!("not owner/repo: {repo}"))?;
+        if let Some(t) = &self.fixed {
+            return Ok(t.clone());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())

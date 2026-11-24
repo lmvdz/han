@@ -1,9 +1,11 @@
-//! The actions: [`GitPush`], [`VcsLand`], [`VcsTry`], [`OpenPr`], [`HttpRequest`].
+//! The actions: [`GitPush`], [`VcsLand`], [`VcsTry`], [`OpenPr`], [`HttpRequest`], and [`QueueLand`] (not in
+//! [`builtin`]: it needs the executor's merge queues).
 
 mod git_push;
 mod http_request;
 mod land;
 mod open_pr;
+mod queue_land;
 mod vcs_try;
 
 use std::sync::Arc;
