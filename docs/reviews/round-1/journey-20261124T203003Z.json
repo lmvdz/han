@@ -1,0 +1,169 @@
+{
+  "journey": "HAN end-to-end on Agent37",
+  "round": 1,
+  "started_at": "2026-11-24T20:30:03+00:00",
+  "revision": {
+    "head": "c2784751c680ac3c0c357de827a19a3e2f2a0852",
+    "dirty": [
+      "M crates/han-node/src/passkey_flow.rs",
+      " M deploy/journey/journey.py",
+      " M docs/reviews/round-1/journey-log.md",
+      "?? docs/reviews/round-1/journey-20261124T200613Z.json",
+      "?? docs/reviews/round-1/journey-20261124T201853Z.json"
+    ]
+  },
+  "relay": "https://relay.3-16-206-80.sslip.io/",
+  "repo": "lmvdz/han-journey",
+  "steps": {
+    "1": {
+      "name": "provision Lars, Sam and the credits issuer; enroll passkeys; sign in",
+      "ok": true,
+      "t0": 1795552204.3048427,
+      "issuer": {
+        "instance": "8bxwxp45k9",
+        "node": "VF1vhDb3tBZh2cBPqLFE2GMHxw9eh7pT76BK5PNpNLo",
+        "grant": "granted 10000000 micros to 0Hh7JfCf-E1_MpYhTX8eGeFpEUogjnTkTJNuQePC26Q: journal seq 1"
+      },
+      "lars": {
+        "instance": "opalx2okvg",
+        "actor": "@lars:lars-bfd4e9.han.home.arpa",
+        "node": "0Hh7JfCf-E1_MpYhTX8eGeFpEUogjnTkTJNuQePC26Q",
+        "face": {
+          "face": "https://web-opalx2okvg.agent37.app",
+          "me": "@lars:lars-bfd4e9.han.home.arpa",
+          "credential_ids": [
+            "bxl3aFp0HZjMDJKQKtYseu0Nyl7emocAYBM5YQlRivg="
+          ]
+        }
+      },
+      "sam": {
+        "instance": "7dnypd1598",
+        "actor": "@sam:lars-bfd4e9.han.home.arpa",
+        "node": "SIWmK4cSrRrSbvEFlK4N-NqnpXJPY1XGoDjqfDMn_tc",
+        "face": {
+          "face": "https://web-7dnypd1598.agent37.app",
+          "me": "@sam:lars-bfd4e9.han.home.arpa \u00b7 0.00 XHC",
+          "credential_ids": [
+            "0SZCT4wYaHBv/YDJTRuLlLVGZeBXxu554uOCD/D6z1c="
+          ]
+        }
+      },
+      "balances": {
+        "lars": "0Hh7JfCf-E1_MpYhTX8eGeFpEUogjnTkTJNuQePC26Q XHC: balance 10000000 held 0 available 10000000",
+        "sam": "SIWmK4cSrRrSbvEFlK4N-NqnpXJPY1XGoDjqfDMn_tc XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795552258.1784134,
+      "secs": 53.9
+    },
+    "2": {
+      "name": "one invite link; contacts; Lars raises Sam; agents confirmed and members",
+      "ok": true,
+      "t0": 1795552258.1934583,
+      "space": "q5uvcgfyga:lars-bfd4e9.han.home.arpa",
+      "invite_link_chars": 527,
+      "joined": "Joined q5uvcgfyga:lars-bfd4e9.han.home.arpa",
+      "admitted": "@sam:lars-bfd4e9.han.home.arpa is a member of q5uvcgfyga:lars-bfd4e9.han.home.arpa",
+      "contacts": {
+        "lars": [
+          "@sam:lars-bfd4e9.han.home.arpa"
+        ],
+        "sam": [
+          "@lars:lars-bfd4e9.han.home.arpa"
+        ]
+      },
+      "level": "@sam:lars-bfd4e9.han.home.arpa is trusted now",
+      "sam_confirms": [
+        "You confirmed @sam-gatekeeper:lars-bfd4e9.han.home.arpa",
+        "You confirmed @sam-coder:lars-bfd4e9.han.home.arpa"
+      ],
+      "front_door_space": "basidzj4ka:lars-bfd4e9.han.home.arpa",
+      "front_door_member": "@sam-gatekeeper:lars-bfd4e9.han.home.arpa is a member of basidzj4ka:lars-bfd4e9.han.home.arpa",
+      "front_door_started": "@sam-gatekeeper:lars-bfd4e9.han.home.arpa started",
+      "coder_member": "@sam-coder:lars-bfd4e9.han.home.arpa is a member of q5uvcgfyga:lars-bfd4e9.han.home.arpa",
+      "executor": {
+        "instance": "2c92lqcjj7",
+        "actor": "@exec:lars-bfd4e9.han.home.arpa"
+      },
+      "executor_confirmed": "You confirmed @exec:lars-bfd4e9.han.home.arpa",
+      "executor_member": "@exec:lars-bfd4e9.han.home.arpa is a member of q5uvcgfyga:lars-bfd4e9.han.home.arpa",
+      "broker": "han cloud sessions serve --person <sam>",
+      "t1": 1795552446.8431115,
+      "secs": 188.6
+    },
+    "3": {
+      "name": "Lars asks Sam's gatekeeper; quote; Lars accepts (hold)",
+      "ok": false,
+      "t0": 1795552446.851041,
+      "main_before": "8f824e8b7b9e744841751cf1630f1c12f1f71b3c",
+      "asked": "@sam please add a `sub(a, b)` function (a minus b) with a test to github:lmvdz/han-journey (calc.py and test_calc.py). Work in space q5uvcgfyga:lars-bfd4e9.han.home.arpa. Land it through HAN's merge queue: propose kind queue_land.",
+      "sam_accepted": "Accepted"
+    },
+    "8": {
+      "name": "tear everything down",
+      "ok": true,
+      "t0": 1795552716.847031,
+      "deleted": [
+        "2c92lqcjj7",
+        "7dnypd1598",
+        "opalx2okvg",
+        "8bxwxp45k9"
+      ],
+      "leftover_instances": [],
+      "wallet_after": {
+        "balance_usd": 4.960404,
+        "tier": 0,
+        "memory_limit_gb": 32,
+        "instance_limit": 8,
+        "auto_top_up": null,
+        "past_due": false
+      },
+      "t1": 1795552728.0566745,
+      "secs": 11.2
+    }
+  },
+  "instances": [
+    {
+      "kind": "issuer",
+      "id": "8bxwxp45k9"
+    },
+    {
+      "kind": "person",
+      "id": "opalx2okvg"
+    },
+    {
+      "kind": "person",
+      "id": "7dnypd1598"
+    },
+    {
+      "kind": "executor",
+      "id": "2c92lqcjj7"
+    }
+  ],
+  "wallet_before": {
+    "balance_usd": 4.965476,
+    "tier": 0,
+    "memory_limit_gb": 32,
+    "instance_limit": 8,
+    "auto_top_up": null,
+    "past_due": false
+  },
+  "resumes": [
+    {
+      "at": "2026-11-24T20:38:36+00:00",
+      "revision": {
+        "head": "c2784751c680ac3c0c357de827a19a3e2f2a0852",
+        "dirty": [
+          "M crates/han-node/src/passkey_flow.rs",
+          " M deploy/journey/journey.py",
+          " M docs/reviews/round-1/journey-log.md",
+          "?? docs/reviews/round-1/journey-20261124T200613Z.json",
+          "?? docs/reviews/round-1/journey-20261124T201853Z.json",
+          "?? docs/reviews/round-1/journey-20261124T203003Z.json"
+        ]
+      }
+    }
+  ],
+  "all_green": false,
+  "cost_usd": 0.0051,
+  "finished_at": "2026-11-24T20:38:48+00:00"
+}

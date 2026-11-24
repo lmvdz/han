@@ -1,0 +1,117 @@
+{
+  "journey": "HAN end-to-end on Agent37",
+  "round": 1,
+  "started_at": "2026-11-24T20:18:53+00:00",
+  "revision": {
+    "head": "c2784751c680ac3c0c357de827a19a3e2f2a0852",
+    "dirty": [
+      "M crates/han-node/src/passkey_flow.rs",
+      "?? docs/reviews/round-1/journey-20261124T200613Z.json"
+    ]
+  },
+  "relay": "https://relay.3-16-206-80.sslip.io/",
+  "repo": "lmvdz/han-journey",
+  "steps": {
+    "1": {
+      "name": "provision Lars, Sam and the credits issuer; enroll passkeys; sign in",
+      "ok": true,
+      "t0": 1795551533.9658198,
+      "issuer": {
+        "instance": "56n5iht4nf",
+        "node": "vDjIOSn3EEx0hBYX7D8v_Lr0zsZOv-hWLqg1FUUVkWU",
+        "grant": "granted 10000000 micros to cYpzF6Y9MRsllNVmkoNrflQ41O60teMSrjnmUPIBqgo: journal seq 1"
+      },
+      "lars": {
+        "instance": "wtq0cofau0",
+        "actor": "@lars:lars-732356.han.home.arpa",
+        "node": "cYpzF6Y9MRsllNVmkoNrflQ41O60teMSrjnmUPIBqgo",
+        "face": {
+          "face": "https://web-wtq0cofau0.agent37.app",
+          "me": "@lars:lars-732356.han.home.arpa \u00b7 10.00 XHC",
+          "credential_ids": [
+            "OlwQMFOfwvP9gmbu1nql3tzuoTi/sP56mQaiqM7dp5k="
+          ]
+        }
+      },
+      "sam": {
+        "instance": "ga2wocvwgg",
+        "actor": "@sam:lars-732356.han.home.arpa",
+        "node": "KdL-QS9xvKzyxJQES8Jmfr-7BWEX0mdb3oYd2zTGPQQ",
+        "face": {
+          "face": "https://web-ga2wocvwgg.agent37.app",
+          "me": "@sam:lars-732356.han.home.arpa \u00b7 0.00 XHC",
+          "credential_ids": [
+            "mw05hSo5Il9wvCcf7kplQSld49R6nuAO3e57gbB49cs="
+          ]
+        }
+      },
+      "balances": {
+        "lars": "cYpzF6Y9MRsllNVmkoNrflQ41O60teMSrjnmUPIBqgo XHC: balance 10000000 held 0 available 10000000",
+        "sam": "KdL-QS9xvKzyxJQES8Jmfr-7BWEX0mdb3oYd2zTGPQQ XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795551636.39161,
+      "secs": 102.4
+    },
+    "2": {
+      "name": "one invite link; contacts; Lars raises Sam; agents confirmed and members",
+      "ok": true,
+      "t0": 1795551636.3926113,
+      "space": "4mp841fzz1:lars-732356.han.home.arpa",
+      "invite_link_chars": 527,
+      "joined": "Joined 4mp841fzz1:lars-732356.han.home.arpa",
+      "admitted": "@sam:lars-732356.han.home.arpa is a member of 4mp841fzz1:lars-732356.han.home.arpa",
+      "contacts": {
+        "lars": [
+          "@sam:lars-732356.han.home.arpa"
+        ],
+        "sam": [
+          "@lars:lars-732356.han.home.arpa"
+        ]
+      },
+      "level": "@sam:lars-732356.han.home.arpa is trusted now",
+      "sam_confirms": [
+        "You confirmed @sam-gatekeeper:lars-732356.han.home.arpa",
+        "You confirmed @sam-coder:lars-732356.han.home.arpa"
+      ],
+      "front_door_space": "jdxka6xbxy:lars-732356.han.home.arpa",
+      "front_door_member": "@sam-gatekeeper:lars-732356.han.home.arpa is a member of jdxka6xbxy:lars-732356.han.home.arpa",
+      "front_door_started": "@sam-gatekeeper:lars-732356.han.home.arpa started",
+      "coder_member": "@sam-coder:lars-732356.han.home.arpa is a member of 4mp841fzz1:lars-732356.han.home.arpa",
+      "executor": {
+        "instance": "nvkbt4fpmv",
+        "actor": "@exec:lars-732356.han.home.arpa"
+      },
+      "executor_confirmed": "You confirmed @exec:lars-732356.han.home.arpa",
+      "executor_member": "@exec:lars-732356.han.home.arpa is a member of 4mp841fzz1:lars-732356.han.home.arpa",
+      "broker": "han cloud sessions serve --person <sam>",
+      "t1": 1795551758.3907561,
+      "secs": 122.0
+    }
+  },
+  "instances": [
+    {
+      "kind": "issuer",
+      "id": "56n5iht4nf"
+    },
+    {
+      "kind": "person",
+      "id": "wtq0cofau0"
+    },
+    {
+      "kind": "person",
+      "id": "ga2wocvwgg"
+    },
+    {
+      "kind": "executor",
+      "id": "nvkbt4fpmv"
+    }
+  ],
+  "wallet_before": {
+    "balance_usd": 4.969176,
+    "tier": 0,
+    "memory_limit_gb": 32,
+    "instance_limit": 8,
+    "auto_top_up": null,
+    "past_due": false
+  }
+}

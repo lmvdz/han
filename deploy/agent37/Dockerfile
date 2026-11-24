@@ -17,9 +17,10 @@ RUN chmod 755 /usr/local/bin/han /usr/local/bin/han-instance
 # checksum-verified Node 22 that `han agent setup-harness` downloads, and the pi CLI it drives. Node and pi are put
 # on /usr/local/bin, the PATH an agent gets.
 # pi-acp 0.0.34 asks pi for `get_available_thinking_levels`; @mariozechner/pi-coding-agent 0.73.1 answers that
-# without the request id, so session/new never returned. The pi CLI that pairs with the adapter is the renamed
-# package's release just before it (round-1 journey log, attempt 2).
-ARG PI_VERSION=0.87.1
+# without the request id, so session/new never returned. HAN's tools reach a pi agent through pi's own `mcp.json`
+# (the driver's `pi_mcp_json` mode), which pi reads from 0.99.0 on: 0.87.1 started, but its agents had no HAN tools
+# (round-1 journey log, attempts 2 and 5). 1.2.0 is the release the M4 spike ran with pi-acp 0.0.34.
+ARG PI_VERSION=1.2.0
 RUN han agent setup-harness pi --data /tmp/han-setup --dir /opt/han/pi \
  && NODE_DIR=$(ls -d /opt/han/pi/runtime/node-v22*) \
  && ln -s "$NODE_DIR/bin/node" /usr/local/bin/node \

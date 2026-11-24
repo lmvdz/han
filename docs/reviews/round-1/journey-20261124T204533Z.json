@@ -1,0 +1,330 @@
+{
+  "journey": "HAN end-to-end on Agent37",
+  "round": 1,
+  "started_at": "2026-11-24T20:45:33+00:00",
+  "revision": {
+    "head": "c2784751c680ac3c0c357de827a19a3e2f2a0852",
+    "dirty": [
+      "M crates/han-cloud/src/roles.rs",
+      " M crates/han-node/src/passkey_flow.rs",
+      " M deploy/agent37/Dockerfile",
+      " M deploy/journey/journey.py",
+      " M docs/reviews/round-1/journey-log.md",
+      "?? docs/reviews/round-1/journey-20261124T200613Z.json",
+      "?? docs/reviews/round-1/journey-20261124T201853Z.json",
+      "?? docs/reviews/round-1/journey-20261124T203003Z.json"
+    ]
+  },
+  "relay": "https://relay.3-16-206-80.sslip.io/",
+  "repo": "lmvdz/han-journey",
+  "steps": {
+    "1": {
+      "name": "provision Lars, Sam and the credits issuer; enroll passkeys; sign in",
+      "ok": true,
+      "t0": 1795553134.1732237,
+      "issuer": {
+        "instance": "k914bl00y0",
+        "node": "SUR1HR9FO8_Z2ThQJMaCeb36fma8YekMqNALiZUU2mE",
+        "grant": "granted 10000000 micros to lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs: journal seq 1"
+      },
+      "lars": {
+        "instance": "xdaekcb853",
+        "actor": "@lars:lars-528d9d.han.home.arpa",
+        "node": "lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs",
+        "face": {
+          "face": "https://web-xdaekcb853.agent37.app",
+          "me": "@lars:lars-528d9d.han.home.arpa",
+          "credential_ids": [
+            "7dA92T68qjzSInhVIxWUiohcke2wBl6zFiSiHnkhaRo="
+          ]
+        }
+      },
+      "sam": {
+        "instance": "xormzksze6",
+        "actor": "@sam:lars-528d9d.han.home.arpa",
+        "node": "QDwCZNO_s9zB1JWn3J2YKk61oK5remWZ_3vCwrkO1_I",
+        "face": {
+          "face": "https://web-xormzksze6.agent37.app",
+          "me": "@sam:lars-528d9d.han.home.arpa \u00b7 0.00 XHC",
+          "credential_ids": [
+            "EAC5givUGZdwIPXmtFGBVfVRkbU5wwXL5hbSgNqxlnY="
+          ]
+        }
+      },
+      "balances": {
+        "lars": "lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs XHC: balance 10000000 held 0 available 10000000",
+        "sam": "QDwCZNO_s9zB1JWn3J2YKk61oK5remWZ_3vCwrkO1_I XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795553211.3475816,
+      "secs": 77.2
+    },
+    "2": {
+      "name": "one invite link; contacts; Lars raises Sam; agents confirmed and members",
+      "ok": true,
+      "t0": 1795553211.3625846,
+      "space": "mwu3wsp5x5:lars-528d9d.han.home.arpa",
+      "invite_link_chars": 528,
+      "joined": "Joined mwu3wsp5x5:lars-528d9d.han.home.arpa",
+      "admitted": "@sam:lars-528d9d.han.home.arpa is a member of mwu3wsp5x5:lars-528d9d.han.home.arpa",
+      "contacts": {
+        "lars": [
+          "@sam:lars-528d9d.han.home.arpa"
+        ],
+        "sam": [
+          "@lars:lars-528d9d.han.home.arpa"
+        ]
+      },
+      "level": "@sam:lars-528d9d.han.home.arpa is trusted now",
+      "sam_confirms": [
+        "You confirmed @sam-gatekeeper:lars-528d9d.han.home.arpa",
+        "You confirmed @sam-coder:lars-528d9d.han.home.arpa"
+      ],
+      "front_door_space": "pbjy0e7yje:lars-528d9d.han.home.arpa",
+      "front_door_member": "@sam-gatekeeper:lars-528d9d.han.home.arpa is a member of pbjy0e7yje:lars-528d9d.han.home.arpa",
+      "front_door_started": "@sam-gatekeeper:lars-528d9d.han.home.arpa started",
+      "coder_member": "@sam-coder:lars-528d9d.han.home.arpa is a member of mwu3wsp5x5:lars-528d9d.han.home.arpa",
+      "executor": {
+        "instance": "k4skijjtww",
+        "actor": "@exec:lars-528d9d.han.home.arpa"
+      },
+      "executor_confirmed": "You confirmed @exec:lars-528d9d.han.home.arpa",
+      "executor_member": "@exec:lars-528d9d.han.home.arpa is a member of mwu3wsp5x5:lars-528d9d.han.home.arpa",
+      "broker": "han cloud sessions serve --person <sam>",
+      "t1": 1795553288.9452279,
+      "secs": 77.6
+    },
+    "3": {
+      "name": "Lars asks Sam's gatekeeper; quote; Lars accepts (hold)",
+      "ok": true,
+      "t0": 1795553288.9502933,
+      "main_before": "8f824e8b7b9e744841751cf1630f1c12f1f71b3c",
+      "asked": "@sam please add a `sub(a, b)` function (a minus b) with a test to github:lmvdz/han-journey (calc.py and test_calc.py). Work in space mwu3wsp5x5:lars-528d9d.han.home.arpa. Land it through HAN's merge queue: propose kind queue_land.",
+      "sam_accepted": "Accepted",
+      "quote": "@sam:lars-528d9d.han.home.arpaquote11/24/26, 2:48 PMre: please add a `sub(a, b)` function (a minus b) with a test to github:lmvdz/han-joThe coding agent can handle this for 2 XHC. The work will add and test sub(a, b), then propose the change through the requested HAN merge queue.2.00 XHCAdd sub(a, b) returning a minus b in calc.py, add a test for it in test_calc.py, and propose the change using HA",
+      "accepted": "Quote accepted: the price is held from your credits",
+      "balances_after_hold": {
+        "lars": "lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs XHC: balance 10000000 held 2000000 available 8000000",
+        "sam": "QDwCZNO_s9zB1JWn3J2YKk61oK5remWZ_3vCwrkO1_I XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795553307.1585467,
+      "secs": 18.2
+    },
+    "4": {
+      "name": "the session runs on a fresh gVisor instance; a direct push fails; queue.land proposed",
+      "ok": true,
+      "t0": 1795553307.161624,
+      "session_instance": "m98h4emf7v",
+      "session_network": {
+        "allow": [
+          "relay.3-16-206-80.sslip.io",
+          "api.agent37.com",
+          "github.com"
+        ]
+      },
+      "session_env_keys": [],
+      "direct_push": {
+        "workspace": "/home/node/.han/session/state/sessions/adhoc/wt",
+        "exit_code": 128,
+        "output": "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n"
+      },
+      "approval_card": "@sam-coder:lars-528d9d.han.home.arpaapprovalwants to queue.land on github:lmvdz/han-journeybase: 8f824e8b7b9e744841751cf1630f1c12f1f71b3cbody: Adds sub(a, b) returning a - b in calc.py and covers it with a test in test_calc.py. Validation: direct Python assertions passed; pytest could not run because it is not installed in the environment.branch: han/79435744-sam-coderchangeset: 6de791b1f44abf7665dd1789ddef680ca88f3b1374b7eb00d37e307236bef937into: maintitle: Add subtraction to calculatorto: 6796c5c0d065495080d5e455ca4e4a07f2e41797@sam-coder:lars-528d9d.han.home.arpa: 8f824e8b7b9e744841751cf1630f1c12f1f71b3c@sam-coder:lars-528d9d.han.home.arpa: Adds sub(a, b) returning a - b in calc.py and covers it with a test in test_calc.py. Validation: direct Python assertions passed; pytest could not r",
+      "t1": 1795553571.7713046,
+      "secs": 264.6
+    },
+    "5": {
+      "name": "Lars approves with the passkey; the executor lands it through the merge queue; CI green",
+      "ok": true,
+      "t0": 1795553571.773977,
+      "sheet": "approve queue.land on github:lmvdz/han-journey (plan 066c6e3558aa) in mwu3wsp5x5:lars-528d9d.han.home.arpa, proposed by @sam-coder:lars-528d9d.han.home.arpa",
+      "approved": "Approved",
+      "pull_requests_this_run": [
+        2
+      ],
+      "pr": {
+        "number": 2,
+        "url": "https://github.com/lmvdz/han-journey/pull/2",
+        "head": "han/79435744-sam-coder",
+        "merged_at": "2026-11-24T20:53:21Z",
+        "state": "closed"
+      },
+      "main_after": "ab9ce3cd535ca8926a6e0f4a470fb00379e36003",
+      "checks_on_main": [
+        {
+          "name": "Socket Security: Project Report",
+          "conclusion": "success"
+        },
+        {
+          "name": "quick",
+          "conclusion": "skipped"
+        },
+        {
+          "name": "full",
+          "conclusion": "success"
+        }
+      ],
+      "changed_files": [
+        "__pycache__/calc.cpython-311.pyc",
+        "calc.py",
+        "test_calc.py"
+      ],
+      "exec_log": "",
+      "t1": 1795553618.2848105,
+      "secs": 46.5
+    },
+    "6": {
+      "name": "Lars sees the result, confirms and pays; Sam's balance rises",
+      "ok": true,
+      "t0": 1795553618.287337,
+      "balances_before": {
+        "lars": "lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs XHC: balance 10000000 held 2000000 available 8000000",
+        "sam": "QDwCZNO_s9zB1JWn3J2YKk61oK5remWZ_3vCwrkO1_I XHC: balance 0 held 0 available 0"
+      },
+      "delivered": "@sam:lars-528d9d.han.home.arpareply11/24/26, 2:53 PMre: I accept your quote: Add sub(a, b) returning a minus b in calc.py, add a test foCompleted: added sub(a, b) returning a minus b in calc.py, added its test in test_calc.py, and the merge-queue landing succeeded. The outcome is ready for your confirmation.\n\nHold haec542317dbabff63cb542fc7f6e493e keeps 2000000 XHC for this; capture it once the result meets the criteria.",
+      "paid": "Paid 2.00 XHC",
+      "balances_after": {
+        "lars": "lHAMYa2jn4fVpAmiiYPaG8gk1SGstrGvE-EUXGxkJZs XHC: balance 8000000 held 0 available 8000000",
+        "sam": "QDwCZNO_s9zB1JWn3J2YKk61oK5remWZ_3vCwrkO1_I XHC: balance 2000000 held 0 available 2000000"
+      },
+      "t1": 1795553622.1713035,
+      "secs": 3.9
+    },
+    "7": {
+      "name": "replay the space log on a member's node: every Policy decision",
+      "ok": true,
+      "t0": 1795553622.1753044,
+      "replay": {
+        "space": "mwu3wsp5x5:lars-528d9d.han.home.arpa",
+        "ok": true,
+        "records": 11,
+        "kinds": {
+          "effect.approve": 1,
+          "effect.claim": 1,
+          "effect.outcome": 1,
+          "effect.propose": 1,
+          "member.set": 3,
+          "session.open": 1,
+          "space.create": 1,
+          "task": 1,
+          "task.update": 1
+        },
+        "profiles": {
+          "@exec:lars-528d9d.han.home.arpa": [
+            2
+          ],
+          "@lars:lars-528d9d.han.home.arpa": [
+            2
+          ],
+          "@sam-coder:lars-528d9d.han.home.arpa": [
+            2
+          ],
+          "@sam:lars-528d9d.han.home.arpa": [
+            2
+          ]
+        },
+        "followed": [
+          "profile:@exec:lars-528d9d.han.home.arpa",
+          "profile:@lars:lars-528d9d.han.home.arpa"
+        ],
+        "every_decision": "allow",
+        "state": {
+          "head": 11,
+          "roles": {
+            "@exec:lars-528d9d.han.home.arpa": "member",
+            "@lars:lars-528d9d.han.home.arpa": "owner",
+            "@sam-coder:lars-528d9d.han.home.arpa": "member",
+            "@sam:lars-528d9d.han.home.arpa": "member"
+          },
+          "effects": {
+            "01f8cefc09e84b869a7fab047d3801446d28d0a8383ae09d7e896a5fdc0fdc14": {
+              "proposer": "@sam-coder:lars-528d9d.han.home.arpa",
+              "proposerKey": "k1",
+              "executor": "@exec:lars-528d9d.han.home.arpa",
+              "action": "queue.land",
+              "planDigest": "066c6e3558aae859dbb19a13b7635197c06809c1640030ed34748524adeaa03a",
+              "seq": 8,
+              "repeatable": false,
+              "task": "7483f1058bf4d73090371207163357acbb122c572db4e73bc03357c8683ad3f4",
+              "phase": "succeeded",
+              "cancelRequested": false,
+              "guardedFor": [],
+              "approvals": [],
+              "claims": [
+                {
+                  "id": "c16a5363fef8d4bdb076a0f47fcd04cfe82bf33bf10dad0e0ffefb545277ad5a",
+                  "attempt": 1,
+                  "instance": "k1",
+                  "time": "2026-11-24T20:52:53Z",
+                  "window": 30,
+                  "approval": "51e02c7459a2888e2204f11b9af3e8a4f7b920578969586520106a0f28eaba18",
+                  "settled": true,
+                  "outcome": "succeeded",
+                  "started": "yes"
+                }
+              ]
+            }
+          },
+          "tasks": 1
+        }
+      },
+      "t1": 1795553623.7024903,
+      "secs": 1.5
+    },
+    "8": {
+      "name": "tear everything down",
+      "ok": true,
+      "t0": 1795553623.704999,
+      "broker_log_tail": "host-@sam-coder:lars-528d9d.han.home.arpa#7483f1058bf4d73090371207163357acbb122c572db4e73bc03357c8683ad3f4: Running on m98h4emf7v\n",
+      "deleted": [
+        "m98h4emf7v",
+        "k4skijjtww",
+        "xormzksze6",
+        "xdaekcb853",
+        "k914bl00y0"
+      ],
+      "leftover_instances": [],
+      "wallet_after": {
+        "balance_usd": 4.94346,
+        "tier": 0,
+        "memory_limit_gb": 32,
+        "instance_limit": 8,
+        "auto_top_up": null,
+        "past_due": false
+      },
+      "t1": 1795553636.4209795,
+      "secs": 12.7
+    }
+  },
+  "instances": [
+    {
+      "kind": "issuer",
+      "id": "k914bl00y0"
+    },
+    {
+      "kind": "person",
+      "id": "xdaekcb853"
+    },
+    {
+      "kind": "person",
+      "id": "xormzksze6"
+    },
+    {
+      "kind": "executor",
+      "id": "k4skijjtww"
+    },
+    {
+      "kind": "session",
+      "id": "m98h4emf7v"
+    }
+  ],
+  "wallet_before": {
+    "balance_usd": 4.960404,
+    "tier": 0,
+    "memory_limit_gb": 32,
+    "instance_limit": 8,
+    "auto_top_up": null,
+    "past_due": false
+  },
+  "all_green": true,
+  "cost_usd": 0.0169,
+  "finished_at": "2026-11-24T20:53:56+00:00"
+}

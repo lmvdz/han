@@ -1,0 +1,88 @@
+{
+  "journey": "HAN end-to-end on Agent37",
+  "round": 1,
+  "started_at": "2026-11-24T20:06:13+00:00",
+  "revision": {
+    "head": "c2784751c680ac3c0c357de827a19a3e2f2a0852",
+    "dirty": []
+  },
+  "relay": "https://relay.3-16-206-80.sslip.io/",
+  "repo": "lmvdz/han-journey",
+  "steps": {
+    "1": {
+      "name": "provision Lars, Sam and the credits issuer; enroll passkeys; sign in",
+      "ok": true,
+      "t0": 1795550774.2231236,
+      "issuer": {
+        "instance": "2it4k58ddv",
+        "node": "NgRbqIBTAGa-3nEoykNyPC8o-poesnhirIo0V9qKkRo",
+        "grant": "granted 10000000 micros to 5v1u-ugp5GyLeQwsaZ-W8IUI95bkwrrOXIUx5ONjjyk: journal seq 1"
+      },
+      "lars": {
+        "instance": "lw239ar7xq",
+        "actor": "@lars:lars-282ac6.han.home.arpa",
+        "node": "5v1u-ugp5GyLeQwsaZ-W8IUI95bkwrrOXIUx5ONjjyk",
+        "face": {
+          "face": "https://web-lw239ar7xq.agent37.app",
+          "me": "@lars:lars-282ac6.han.home.arpa",
+          "credential_ids": [
+            "UDMkTi/vAnykhFWrRFRfoPVpX1I6IqVdn4P3+60r+s8="
+          ]
+        }
+      },
+      "sam": {
+        "instance": "wzjuf4u2zd",
+        "actor": "@sam:lars-282ac6.han.home.arpa",
+        "node": "C5JnIxL1F5rNJzjFX-ISBfBkyJiUSCwuE0haqAE6bW4",
+        "face": {
+          "face": "https://web-wzjuf4u2zd.agent37.app",
+          "me": "@sam:lars-282ac6.han.home.arpa",
+          "credential_ids": [
+            "ofHtFvq9oHsXKfxmTbRt+8vHCQRt5U+2taYaSORuNdA="
+          ]
+        }
+      },
+      "balances": {
+        "lars": "5v1u-ugp5GyLeQwsaZ-W8IUI95bkwrrOXIUx5ONjjyk XHC: balance 10000000 held 0 available 10000000",
+        "sam": "C5JnIxL1F5rNJzjFX-ISBfBkyJiUSCwuE0haqAE6bW4 XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795550885.1536984,
+      "secs": 110.9
+    },
+    "2": {
+      "name": "one invite link; contacts; Lars raises Sam; agents confirmed and members",
+      "ok": false,
+      "t0": 1795550885.1562562,
+      "space": "9t55alf72b:lars-282ac6.han.home.arpa",
+      "invite_link_chars": 527,
+      "joined": "Joined 9t55alf72b:lars-282ac6.han.home.arpa",
+      "t1": 1795550947.8863275,
+      "secs": 62.7,
+      "error": "Fail: lars's face says: your profile cannot be read now: closed: no reply"
+    }
+  },
+  "instances": [
+    {
+      "kind": "issuer",
+      "id": "2it4k58ddv"
+    },
+    {
+      "kind": "person",
+      "id": "lw239ar7xq"
+    },
+    {
+      "kind": "person",
+      "id": "wzjuf4u2zd"
+    }
+  ],
+  "wallet_before": {
+    "balance_usd": 4.970697,
+    "tier": 0,
+    "memory_limit_gb": 32,
+    "instance_limit": 8,
+    "auto_top_up": null,
+    "past_due": false
+  },
+  "all_green": false,
+  "finished_at": "2026-11-24T20:09:07+00:00"
+}

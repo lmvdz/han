@@ -13,6 +13,11 @@ outcomes, the replay's verdict) goes to docs/reviews/round-<N>/journey-<timestam
 makes is deleted at the end, on success or failure, and the provider's list is recorded to show none is left.
 
 Only the Python standard library is used: the Chrome DevTools Protocol runs over a small WebSocket client below.
+
+A long run can go on after a red step: `--keep-on-failure` leaves everything up and keeps the run's state (ids,
+each face's Chrome profile and passkeys) in %TEMP%/han-journey/<ts>/state.json; `--keep-on-failure --resume
+<state.json>` signs both people in again and goes on from the first step that is not green; `--resume <state.json>
+--down` only tears it down.
 """
 
 from __future__ import annotations
@@ -230,11 +235,15 @@ def find_chrome() -> str:
 
 
 class Browser:
-    """One headless Chrome of a person's own, with one page and one virtual passkey authenticator."""
+    """One headless Chrome of a person's own, with one page and one virtual passkey authenticator.
 
-    def __init__(self, who: str, port: int):
+    `profile` is the Chrome user-data directory (kept across a resumed run, so the page's own storage survives);
+    `creds` are passkeys saved from an earlier run's authenticator, put back into the new one."""
+
+    def __init__(self, who: str, port: int, profile: str | None = None, creds: list[dict] | None = None):
         self.who = who
-        self.dir = tempfile.mkdtemp(prefix=f"han-journey-{who}-")
+        self.dir = profile or tempfile.mkdtemp(prefix=f"han-journey-{who}-")
+        Path(self.dir).mkdir(parents=True, exist_ok=True)
         self.proc = subprocess.Popen(
             [
                 find_chrome(),
@@ -266,6 +275,7 @@ class Browser:
         self.ws = WebSocket(target["webSocketDebuggerUrl"])
         self.next_id = 0
         self.events: list[dict] = []
+        self.console: list[str] = []
         self.call("Page.enable")
         self.call("Runtime.enable")
         self.call("WebAuthn.enable", {"enableUI": False})
@@ -282,7 +292,8 @@ class Browser:
                 }
             },
         )["authenticatorId"]
-        self.console: list[str] = []
+        for c in creds or []:
+            self.call("WebAuthn.addCredential", {"authenticatorId": self.authenticator, "credential": c})
 
     def call(self, method: str, params=None, timeout=60.0):
         self.next_id += 1
@@ -357,7 +368,7 @@ class Browser:
         data = self.call("Page.captureScreenshot", {"format": "png"})["data"]
         path.write_bytes(base64.b64decode(data))
 
-    def close(self) -> None:
+    def close(self, keep=False) -> None:
         try:
             self.call("Browser.close", timeout=5)
         except Exception:
@@ -366,7 +377,8 @@ class Browser:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------------------------- the face
@@ -375,10 +387,28 @@ class Browser:
 class Face:
     """A person's web face, used only by clicking and typing, as a person does on a phone."""
 
-    def __init__(self, who: str, port: int):
+    def __init__(self, who: str, port: int, profile: str | None = None, creds: list[dict] | None = None):
         self.who = who
-        self.b = Browser(who, port)
+        self.port = port
+        self.b = Browser(who, port, profile, creds)
         self.url = ""
+
+    def saved(self) -> dict:
+        """What a resumed run needs to be this person again: the face, the Chrome profile, the passkeys."""
+        return {"url": self.url, "port": self.port, "profile": self.b.dir, "creds": self.b.credentials()}
+
+    def sign_in_again(self, url: str) -> str:
+        """Opens the face in a resumed run and signs in with the passkey put back into the authenticator."""
+        self.url = url
+        self.b.goto(url)
+        state = self.b.wait(
+            "!document.getElementById('talk').hidden ? 'talk' : (!document.getElementById('sign-in').disabled ? 'gate' : null)",
+            60, "the gate or the conversation",
+        )
+        if state == "gate":
+            self.b.click("#sign-in")
+            self.b.wait("!document.getElementById('talk').hidden", 60, "the conversation")
+        return self.b.wait("document.getElementById('me').textContent || null", 60, "the person's name")
 
     def toast(self, secs=60.0, want: str | None = None) -> str:
         """The next toast; a bad one (or another than `want`) fails the step."""
@@ -555,33 +585,88 @@ class Face:
 # --------------------------------------------------------------------------------------------- the run
 
 
+# What a resumed run takes back from the state file, besides the instances and the faces.
+STATE = ("issuer", "issuer_id", "lars", "sam", "server", "space", "front", "gate", "coder", "exec_instance", "main_before")
+
+
 class Run:
     def __init__(self, args):
         self.args = args
         self.a37 = Agent37()
         self.han = str(Path(args.han).resolve())
-        self.ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         self.out_dir = ROOT / "docs" / "reviews" / f"round-{args.round}"
-        self.work = Path(tempfile.mkdtemp(prefix="han-journey-"))
         self.instances: list[tuple[str, str]] = []  # (kind, id)
         self.broker = None
         self.faces: dict[str, Face] = {}
-        self.ev = {
-            "journey": "HAN end-to-end on Agent37",
-            "round": args.round,
-            "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-            "revision": self.revision(),
-            "relay": RELAY,
-            "repo": REPO,
-            "steps": {},
-            "instances": [],
-        }
+        self.saved_faces: dict[str, dict] = {}
+        if args.resume:
+            # the state of a run kept with --keep-on-failure: same evidence file, same instances, same passkeys
+            st = json.loads(Path(args.resume).read_text(encoding="utf-8"))
+            self.ts, self.ev = st["ts"], st["ev"]
+            self.instances = [tuple(i) for i in st["instances"]]
+            for k, v in st["attrs"].items():
+                setattr(self, k, v)
+            self.saved_faces = st["faces"]
+            self.ev.setdefault("resumes", []).append(
+                {"at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "revision": self.revision()}
+            )
+        else:
+            self.ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            self.ev = {
+                "journey": "HAN end-to-end on Agent37",
+                "round": args.round,
+                "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                "revision": self.revision(),
+                "relay": RELAY,
+                "repo": REPO,
+                "steps": {},
+                "instances": [],
+            }
+        # the state directory holds what a resumed run needs (passkeys included): outside the repository
+        self.work = Path(tempfile.gettempdir()) / "han-journey" / self.ts
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.work / "state.json"
 
     def revision(self) -> dict:
         def git(*a):
             return subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
         return {"head": git("rev-parse", "HEAD"), "dirty": git("status", "--short").splitlines()}
+
+    def persist(self) -> None:
+        """Writes the state a resumed run starts from (instances, ids, the faces' passkeys)."""
+        for who, f in self.faces.items():
+            try:
+                self.saved_faces[who] = f.saved()
+            except Exception:
+                pass  # a browser that is gone keeps what was saved last
+        st = {
+            "ts": self.ts,
+            "ev": self.ev,
+            "instances": self.instances,
+            "attrs": {k: getattr(self, k) for k in STATE if hasattr(self, k)},
+            "faces": self.saved_faces,
+        }
+        self.state_path.write_text(json.dumps(st, indent=2, default=str), encoding="utf-8")
+
+    def restore(self) -> None:
+        """In a resumed run: each person's face again (same profile, same passkey), and the session broker."""
+        for who, sf in self.saved_faces.items():
+            f = Face(who, sf["port"], sf["profile"], sf["creds"])
+            self.faces[who] = f
+            log(f"{who} signs in again:", f.sign_in_again(sf["url"]))
+        if self.ev["steps"].get("2", {}).get("ok"):
+            self.start_broker()
+
+    def start_broker(self) -> None:
+        blog = open(self.work / "broker.log", "a", encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("HAN_GITHUB_TOKEN", None)
+        self.broker = subprocess.Popen(
+            [self.han, "cloud", "sessions", "serve", "--person", self.sam["instance"],
+             "--budget-cents", str(self.args.session_cents)],
+            stdout=blog, stderr=subprocess.STDOUT, env=env,
+        )
 
     # ---- helpers
 
@@ -604,13 +689,23 @@ class Run:
     def track(self, kind: str, iid: str) -> None:
         self.instances.append((kind, iid))
         self.ev["instances"].append({"kind": kind, "id": iid})
+        self.persist()
 
     def step(self, n: int, name: str):
         run = self
 
         class Step:
             def __enter__(self_):
-                self_.rec = {"name": name, "ok": False, "t0": now()}
+                old = run.ev["steps"].get(str(n))
+                if old and not old.get("ok"):
+                    # resumed: what the earlier attempt did stays (the step skips it); its time is kept apart
+                    self_.rec = old
+                    old.setdefault("earlier_attempts", []).append(
+                        {k: old.pop(k, None) for k in ("t0", "t1", "secs", "error")}
+                    )
+                    old["t0"] = now()
+                else:
+                    self_.rec = {"name": name, "ok": False, "t0": now()}
                 run.ev["steps"][str(n)] = self_.rec
                 log(f"== step {n}: {name}")
                 return self_.rec
@@ -618,11 +713,15 @@ class Run:
             def __exit__(self_, et, e, tb):
                 self_.rec["t1"] = now()
                 self_.rec["secs"] = round(self_.rec["t1"] - self_.rec["t0"], 1)
+                earlier = sum(a.get("secs") or 0 for a in self_.rec.get("earlier_attempts", []))
+                if earlier:
+                    self_.rec["secs_all_attempts"] = round(self_.rec["secs"] + earlier, 1)
                 if et is None:
                     self_.rec["ok"] = True
                 else:
                     self_.rec["error"] = f"{et.__name__}: {e}"
                 run.save()
+                run.persist()
                 return False
 
         return Step()
@@ -719,37 +818,41 @@ class Run:
             s["executor"] = {"instance": ex["instance"], "actor": f"@exec:{self.server}"}
             s["executor_confirmed"] = L.confirm_agent(f"@exec:{self.server}")
             s["executor_member"] = L.add_member(f"@exec:{self.server}", self.space)
-            blog = open(self.work / "broker.log", "w", encoding="utf-8")
-            env = dict(os.environ)
-            env.pop("HAN_GITHUB_TOKEN", None)
-            self.broker = subprocess.Popen(
-                [self.han, "cloud", "sessions", "serve", "--person", self.sam["instance"],
-                 "--budget-cents", str(self.args.session_cents)],
-                stdout=blog, stderr=subprocess.STDOUT, env=env,
-            )
+            self.start_broker()
             s["broker"] = "han cloud sessions serve --person <sam>"
 
     def step3(self):
         L, S = self.faces["lars"], self.faces["sam"]
         with self.step(3, "Lars asks Sam's gatekeeper; quote; Lars accepts (hold)") as s:
-            self.main_before = self.gh("/commits/main")["sha"]
-            s["main_before"] = self.main_before
+            # a resumed step skips what its earlier attempt did (the keys it recorded)
+            if "main_before" not in s:
+                s["main_before"] = self.gh("/commits/main")["sha"]
+            self.main_before = s["main_before"]
             ask = (
                 f"@sam please add a `sub(a, b)` function (a minus b) with a test to github:{REPO} "
                 f"(calc.py and test_calc.py). Work in space {self.space}. Land it through HAN's merge queue: "
                 "propose kind queue_land."
             )
-            L.send(ask)
-            s["asked"] = ask
+            if "asked" not in s:
+                L.send(ask)
+                s["asked"] = ask
+                self.persist()
             # Sam's gatekeeper puts it to Sam (or the request waits for him): he lets it in
-            label, xy = S.wait_button("sub(a, b)", ["Yes", "Accept"], 900, "the request to reach Sam")
-            S.tap(xy)
-            s["sam_accepted"] = S.toast(120, "Accepted")
+            if "sam_accepted" not in s:
+                label, xy = S.wait_button("sub(a, b)", ["Yes", "Accept"], 900, "the request to reach Sam")
+                S.tap(xy)
+                s["sam_accepted"] = S.toast(120, "Accepted")
+                self.persist()
             label, xy = L.wait_button("", ["Accept quote"], 900, "the quote")
             s["quote"] = [m for m in L.timeline() if "Accept quote" in m["buttons"]][-1]["text"][:400]
             L.tap(xy)
             s["accepted"] = L.toast(120, "Quote accepted")
             s["balances_after_hold"] = self.balances()
+
+    def first_t0(self, n: int) -> float:
+        """When step `n` first began, over every attempt."""
+        rec = self.ev["steps"][str(n)]
+        return min([rec["t0"]] + [a["t0"] for a in rec.get("earlier_attempts", []) if a.get("t0")])
 
     def session_instance(self, secs=900) -> str:
         deadline = now() + secs
@@ -765,23 +868,25 @@ class Run:
     def step4(self):
         L = self.faces["lars"]
         with self.step(4, "the session runs on a fresh gVisor instance; a direct push fails; queue.land proposed") as s:
-            sid = self.session_instance()
+            sid = s.get("session_instance") or self.session_instance()
             s["session_instance"] = sid
             info = self.a37.get(sid)
             s["session_network"] = info.get("network")
             s["session_env_keys"] = sorted((info.get("env") or {}).keys())
-            deadline = now() + 900
-            ws = ""
-            while now() < deadline and not ws:
-                ws = self.sh(sid, "find /home/node/.han/session/state -maxdepth 6 -name .git -type d 2>/dev/null | head -1", ok=False).strip()
-                time.sleep(10)
-            if not ws:
-                raise Fail("the session never cloned its repository")
-            repo = ws[: -len("/.git")]
-            r = self.a37.exec(sid, f"cd {q(repo)} && GIT_TERMINAL_PROMPT=0 git push origin HEAD:refs/heads/han-journey-direct-push-probe 2>&1")
-            s["direct_push"] = {"workspace": repo, "exit_code": r.get("exit_code"), "output": (r.get("stdout", "") + r.get("stderr", ""))[-600:]}
-            if r.get("exit_code") == 0:
-                raise Fail("a direct push from the session instance succeeded: it holds a credential")
+            if "direct_push" not in s:
+                deadline = now() + 900
+                ws = ""
+                while now() < deadline and not ws:
+                    ws = self.sh(sid, "find /home/node/.han/session/state -maxdepth 6 -name .git -type d 2>/dev/null | head -1", ok=False).strip()
+                    time.sleep(10)
+                if not ws:
+                    raise Fail("the session never cloned its repository")
+                repo = ws[: -len("/.git")]
+                r = self.a37.exec(sid, f"cd {q(repo)} && GIT_TERMINAL_PROMPT=0 git push origin HEAD:refs/heads/han-journey-direct-push-probe 2>&1")
+                s["direct_push"] = {"workspace": repo, "exit_code": r.get("exit_code"), "output": (r.get("stdout", "") + r.get("stderr", ""))[-600:]}
+                if r.get("exit_code") == 0:
+                    raise Fail("a direct push from the session instance succeeded: it holds a credential")
+                self.persist()
             label, xy = L.wait_button("queue.land", ["Approve"], 1800, "the queue.land approval")
             card = [m for m in L.timeline() if "approval" in m["cls"] and "queue.land" in m["text"]][-1]
             s["approval_card"] = card["text"][:800]
@@ -790,12 +895,15 @@ class Run:
     def step5(self):
         L = self.faces["lars"]
         with self.step(5, "Lars approves with the passkey; the executor lands it through the merge queue; CI green") as s:
-            L.tap(self.approve_xy)
-            L.b.wait("!document.getElementById('sheet').hidden", 30, "the approval sheet")
-            s["sheet"] = L.b.js("document.getElementById('sheet-summary').textContent")
-            L.b.click("#sheet-ok")
-            s["approved"] = L.toast(120, "Approved")
-            t0 = self.ev["steps"]["3"]["t0"]
+            if "approved" not in s:
+                xy = getattr(self, "approve_xy", None) or L.wait_button("queue.land", ["Approve"], 300, "the queue.land approval")[1]
+                L.tap(xy)
+                L.b.wait("!document.getElementById('sheet').hidden", 30, "the approval sheet")
+                s["sheet"] = L.b.js("document.getElementById('sheet-summary').textContent")
+                L.b.click("#sheet-ok")
+                s["approved"] = L.toast(120, "Approved")
+                self.persist()
+            t0 = self.first_t0(3)
             deadline = now() + 2700
             pr = None
             while now() < deadline:
@@ -826,23 +934,27 @@ class Run:
     def step6(self):
         L = self.faces["lars"]
         with self.step(6, "Lars sees the result, confirms and pays; Sam's balance rises") as s:
-            before = self.balances()
-            label, xy = L.wait_button("", ["Confirm done and pay"], 60, "the paid request")
-            # the delivery arrives as a reply from Sam's gatekeeper
-            deadline = now() + 1200
-            while now() < deadline:
-                rows = [m for m in L.timeline() if "msg in" in m["cls"] and "capture" in m["text"]]
-                if rows:
-                    s["delivered"] = rows[-1]["text"][:800]
-                    break
-                time.sleep(5)
-            else:
-                raise Fail("Sam's gatekeeper never delivered")
-            label, xy = L.wait_button("", ["Confirm done and pay"], 60, "Confirm done and pay")
-            L.tap(xy)
-            s["paid"] = L.toast(180, "Paid")
+            if "balances_before" not in s:
+                s["balances_before"] = self.balances()
+            before = s["balances_before"]
+            if "paid" not in s:
+                label, xy = L.wait_button("", ["Confirm done and pay"], 60, "the paid request")
+                # the delivery arrives as a reply from Sam's gatekeeper
+                deadline = now() + 1200
+                while now() < deadline:
+                    rows = [m for m in L.timeline() if "msg in" in m["cls"] and "capture" in m["text"]]
+                    if rows:
+                        s["delivered"] = rows[-1]["text"][:800]
+                        break
+                    time.sleep(5)
+                else:
+                    raise Fail("Sam's gatekeeper never delivered")
+                label, xy = L.wait_button("", ["Confirm done and pay"], 60, "Confirm done and pay")
+                L.tap(xy)
+                s["paid"] = L.toast(180, "Paid")
+                self.persist()
             after = self.balances()
-            s["balances_before"], s["balances_after"] = before, after
+            s["balances_after"] = after
 
             def num(t, word):
                 m = re.search(word + r" (\d+)", t)
@@ -913,27 +1025,51 @@ def main() -> int:
     ap.add_argument("--session-cents", type=int, default=150)
     ap.add_argument(
         "--keep-on-failure", action="store_true",
-        help="leave the instances up when a step fails, to look into them (delete them afterwards!)",
+        help="leave the instances up when a step fails, to look into them or --resume (delete them afterwards!)",
     )
+    ap.add_argument(
+        "--resume", metavar="STATE",
+        help="go on from the first step that is not green, with the state.json a run kept with --keep-on-failure",
+    )
+    ap.add_argument("--down", action="store_true", help="with --resume: only tear the kept run down")
     args = ap.parse_args()
     run = Run(args)
-    run.ev["wallet_before"] = run.a37.billing()
-    if run.a37.list():
-        print("the workspace already has instances: delete them first", file=sys.stderr)
-        return 2
+    log("state", run.state_path)
+    steps_todo = (run.step1, run.step2, run.step3, run.step4, run.step5, run.step6, run.step7)
+    if args.resume and not args.down:
+        done = [n for n in range(1, 8) if run.ev["steps"].get(str(n), {}).get("ok")]
+        if done != list(range(1, len(done) + 1)) or len(done) < 2:
+            print(f"only a run whose steps 1 and 2 are green resumes (green: {done}); --down tears it down", file=sys.stderr)
+            return 2
+        steps_todo = steps_todo[len(done):]
+    elif not args.resume:
+        run.ev["wallet_before"] = run.a37.billing()
+        if run.a37.list():
+            print("the workspace already has instances: delete them first", file=sys.stderr)
+            return 2
     ok = False
     try:
-        for st in (run.step1, run.step2, run.step3, run.step4, run.step5, run.step6, run.step7):
+        if args.down:
+            raise Fail("tearing the kept run down (--down)")
+        if args.resume:
+            run.restore()
+        for st in steps_todo:
             st()
         ok = True
     except Exception:
         traceback.print_exc()
     finally:
         try:
-            if ok or not args.keep_on_failure:
+            if ok or not args.keep_on_failure or args.down:
                 run.teardown()
             else:
+                if run.broker:
+                    run.broker.terminate()
+                run.persist()
+                for f in run.faces.values():
+                    f.b.close(keep=True)
                 log("kept for diagnosis:", run.instances, "faces:", {k: f.url for k, f in run.faces.items()})
+                log(f"resume with: --keep-on-failure --resume {run.state_path}")
         except Exception:
             traceback.print_exc()
             ok = False

@@ -76,21 +76,50 @@ impl<T: Transport> Node<T> {
             .is_ok_and(|s| s.backend == BackendChoice::Passkey)
     }
 
-    /// The actor's own profile as its home holds it now (its keys, its passkeys).
+    /// The actor's own profile as its home holds it now (its keys, its passkeys). A link that closed under the
+    /// read (an idle connection the relay dropped) is tried again on the link's next connection, twice at most;
+    /// the home's own refusal is not.
     pub(super) async fn own_profile(&self) -> Result<Profile, NodeError> {
         let inner = &self.inner;
         let actor = &inner.cfg.actor;
         let server = grammar::server_of(actor).unwrap_or_default();
-        let client = inner.client_for(server, inner.cfg.connect_wait).await?;
-        let reply = client
-            .call("state", obj([("space", s(&format!("profile:{actor}")))]))
-            .await
-            .map_err(|e| unavailable(format!("your profile cannot be read now: {e}")))?;
+        let mut tries = 0;
+        let reply = loop {
+            tries += 1;
+            let client = inner.client_for(server, inner.cfg.connect_wait).await?;
+            match client
+                .call("state", obj([("space", s(&format!("profile:{actor}")))]))
+                .await
+            {
+                Ok(r) => break r,
+                Err(e) if tries < 3 && retry_read(&e) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
+                }
+                Err(e) => return Err(unavailable(format!("your profile cannot be read now: {e}"))),
+            }
+        };
         reply
             .get("state")
             .and_then(|st| st.get("profile"))
             .and_then(Profile::from_state)
             .ok_or_else(|| unavailable("your home answered no profile"))
+    }
+}
+
+/// Whether a failed read is worth another try: the connection failed, not the home's answer.
+fn retry_read(e: &han_net::NetError) -> bool {
+    !matches!(e, han_net::NetError::Remote(_))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_read;
+    use han_net::NetError;
+
+    #[test]
+    fn a_closed_link_is_read_again_and_the_homes_refusal_is_not() {
+        assert!(retry_read(&NetError::Closed("no reply".into())));
+        assert!(!retry_read(&NetError::Remote(han_seq::WireError::denied("no"))));
     }
 }
 

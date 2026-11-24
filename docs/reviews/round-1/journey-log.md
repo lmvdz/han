@@ -107,3 +107,71 @@ While diagnosing, a probe with `NODE_DEBUG=child_process` printed one session in
 
 Spend so far: wallet $4.989719 → $4.970697 (about $0.02). After attempt 2 every instance was deleted, including
 those kept for diagnosis, and the provider's list is empty.
+
+## Attempt 3 (20:06 UTC): step 2 red at Admit
+
+Lars's Admit failed with "your profile cannot be read now: closed: no reply". The node read its own profile over a
+link the relay had dropped while idle, and gave up at once. Fix: `own_profile` reads again on the link's next
+connection, twice at most, and never retries the home's own refusal (`crates/han-node/src/passkey_flow.rs`; test
+`a_closed_link_is_read_again_and_the_homes_refusal_is_not`). Template revision 4 carried the pi CLI pin
+(`@earendil-works/pi-coding-agent@0.87.1`); revision 5 adds this fix.
+
+## Attempt 4 (20:18 UTC): steps 1 and 2 green (102 s, 122 s); interrupted in step 3
+
+The run process was killed from outside while step 3 waited for the quote (exit 0xC000013A), so it neither finished
+nor tore down. The secrets tool then became unavailable to this agent, so its four instances (issuer `56n5iht4nf`,
+Lars `wtq0cofau0`, Sam `ga2wocvwgg`, executor `nvkbt4fpmv`, and any `han-session-*` the broker made) could not be
+deleted from here.
+
+The parent deleted them afterwards; the list was empty before attempt 5.
+
+## Resuming a run
+
+`journey.py` now keeps what a later run needs in `%TEMP%/han-journey/<ts>/state.json` (outside the repository: it
+holds the virtual authenticators' passkeys): the instance ids, the actors, the space ids, `main` before the run and
+each face's Chrome profile and passkeys. With `--keep-on-failure` a red step leaves everything up and prints the
+state path; `--keep-on-failure --resume <state.json>` signs both people in again from a new Chrome holding the same
+passkeys, restarts the session broker and goes on from the first step that is not green, skipping what that step's
+earlier attempt already did (a sent request is not sent again). `--resume <state.json> --down` only tears the kept
+run down. A step's earlier attempts are kept in the evidence (`earlier_attempts`, `secs_all_attempts`) and each
+resume is listed under `resumes`.
+
+## Attempt 5 (20:30 UTC, template revision 5): steps 1 and 2 green (54 s, 188 s), step 3 stopped by hand
+
+With pi 0.87.1, Sam's front door started (pi-acp's `session/new` returned, the model answered), so the hang is
+gone. But the gatekeeper had no HAN tools: its transcript shows the model looking for `talk_inbox` with `compgen`
+and `han --help`, then giving up ("I can't access the inbox"). The driver gives a pi agent HAN's MCP server through
+pi's own `mcp.json` (`"exposure": "direct"`, `crates/han-host/src/driver.rs` `McpMode::PiMcpJson`); pi reads
+`mcp.json` only from 0.99.0, when MCP became built in. 0.87.1 ignored it. The same would have left every cloud
+worker without `propose`.
+
+Fix: `deploy/agent37/Dockerfile` pins `@earendil-works/pi-coding-agent@1.2.0` (the release the M4 spike ran with
+pi-acp 0.0.34; Node in the template is 22.23.3, pi 1.2.0 needs 22.19). Test:
+`roles::tests::the_templates_pi_reads_the_mcp_json_the_driver_writes` (the pinned pi must be at least 0.99). The
+run was stopped by hand once the cause was clear and torn down with `--resume … --down`; the provider's list was
+empty afterwards. Template revision 6: same `han` binary as revision 5 (omp-vps `~/han-src`, checked file by file
+against this tree), new pi.
+
+## Attempt 6 (20:45 UTC, template revision 6): all 8 steps green
+
+Evidence: `journey-20261124T204533Z.json` (`all_green: true`). One run, no resume, 502 s in all.
+
+| Step | What | Time |
+|---|---|---|
+| 1 | issuer, Lars, Sam (on Lars's team home); 10 XHC granted to Lars; both passkeys enrolled, both signed in | 77.2 s |
+| 2 | one invite link, Lars admits Sam, contacts, Sam `trusted`, agents confirmed, front door started, executor up and a member, broker running | 77.6 s |
+| 3 | Lars asks from his face; Sam's gatekeeper puts it to Sam, Sam accepts; quote 2.00 XHC; Lars accepts it; 2 XHC held | 18.2 s |
+| 4 | session instance `m98h4emf7v` (egress: the relay, the model router, github.com; no env), a direct `git push` from its workspace fails (`could not read Username`), the `queue.land` card reaches Lars | 264.6 s |
+| 5 | Lars approves with the passkey; the executor lands PR #2 through the merge queue (`han/79435744-sam-coder`, merged 20:53:21Z); `main` 8f824e8 → ab9ce3c; checks on `main`: `full` success, `quick` skipped, Socket Security success | 46.5 s |
+| 6 | Sam's gatekeeper delivers ("the merge-queue landing succeeded"); Lars taps Confirm done and pay: "Paid 2.00 XHC"; Lars 10 → 8 XHC, Sam 0 → 2 XHC | 3.9 s |
+| 7 | `han replay` on Sam's copy (`--follow`): 11 records, every Policy decision `allow`, the effect `queue.land` `succeeded` | 1.5 s |
+| 8 | broker stopped, five instances deleted (session included), provider list empty | 12.7 s |
+
+Wallet $4.960404 → $4.94346 ($0.0169 for the run). Total spend in this round so far: $4.989719 → $4.94346
+($0.046).
+
+Caveat: the landed change carries `__pycache__/calc.cpython-311.pyc` besides `calc.py` and `test_calc.py`. The
+agent ran the tests in its workspace and the repository has no `.gitignore`, so the bytecode went into the session's
+commit with the change. Not looked into further.
+
+Not exercised live: `--resume` from a red step (attempt 6 needed none). `--resume … --down` ran in attempt 5.

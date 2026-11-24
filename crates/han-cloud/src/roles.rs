@@ -838,6 +838,21 @@ mod tests {
         }
     }
 
+    /// The template's pi must read HAN's tools from its `mcp.json` (built in from pi 0.99.0); the 0.87.1 pin
+    /// started sessions whose agents had no HAN tools (round-1 journey log, attempt 5).
+    #[test]
+    fn the_templates_pi_reads_the_mcp_json_the_driver_writes() {
+        let dockerfile = include_str!("../../../deploy/agent37/Dockerfile");
+        let version = dockerfile
+            .lines()
+            .find_map(|l| l.strip_prefix("ARG PI_VERSION="))
+            .expect("the Dockerfile pins the pi CLI");
+        let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap());
+        let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+        assert!((major, minor) >= (0, 99), "pi {version} has no built-in MCP");
+        assert!(dockerfile.contains("@earendil-works/pi-coding-agent@$PI_VERSION"));
+    }
+
     #[test]
     fn each_role_reaches_only_its_hosts() {
         let r = "relay.example";
