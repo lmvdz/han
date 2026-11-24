@@ -9,7 +9,7 @@
   "P-03"
  ],
  "function": "admit(conn, spaces)",
- "description": "the peer filter: any node may say hello; nothing else before it; a node that vouches for its hello actor is admitted as server (a server actor), or as member for a call on a space where the actor holds a role (round 32, Z7: judged per space), or for a call naming no space when the actor is an owner or member of a served space that isn't open-join, or for the append of a member.set (`conn.kind`) into an agent's or a service's profile space by the operator that profile names (`spaces[...].operator`, P-03); anyone else only for join, cancel, any call naming a space not held here (routing answers it), reads of public and profile spaces, and appends to open-join spaces; `expect` compares allow and tier (the reason is informative)",
+ "description": "the peer filter: any node may say hello, and before hello any node may enroll (an invited device registers its profile, round 33 G1); nothing else before hello; a node that vouches for its hello actor is admitted as server (a server actor), or as member for a call on a space where the actor holds a role (round 32, Z7: judged per space), or for a call naming no space when the actor is an owner or member of a served space that isn't open-join, or for the append of a member.set (`conn.kind`) into an agent's or a service's profile space by the operator that profile names (`spaces[...].operator`, P-03); anyone else only for join, cancel, any call naming a space not held here (routing answers it), reads of public and profile spaces, and appends to open-join spaces; `expect` compares allow and tier (the reason is informative)",
  "spaces": {
   "team:a.example": {
    "policy": {
@@ -248,6 +248,35 @@
     "node": "VPzQEwfdDS2TCBifjcCmESqpmkUOiqwNwbdAM_mJBs8",
     "call": "join",
     "space": "team:a.example"
+   },
+   "expect": {
+    "allow": false
+   }
+  },
+  {
+   "name": "enroll before hello (G1)",
+   "conn": {
+    "node": "VPzQEwfdDS2TCBifjcCmESqpmkUOiqwNwbdAM_mJBs8",
+    "call": "enroll",
+    "space": "team:a.example"
+   },
+   "expect": {
+    "allow": true,
+    "tier": "open"
+   }
+  },
+  {
+   "name": "enroll after hello: not a call of an authenticated connection (G1)",
+   "conn": {
+    "node": "8qJmWFG16n60IUyDj24oddRNUwncOOf16-mEflJ8jlY",
+    "call": "enroll",
+    "space": "team:a.example",
+    "hello": {
+     "who": "@bob:b.example",
+     "nodes": [
+      "8qJmWFG16n60IUyDj24oddRNUwncOOf16-mEflJ8jlY"
+     ]
+    }
    },
    "expect": {
     "allow": false

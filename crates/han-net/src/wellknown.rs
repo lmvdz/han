@@ -75,7 +75,12 @@ pub fn wellknown_verdict(doc: &Value) -> Option<&'static str> {
     if nodes.len() != seq.len() {
         return Some("sequencer: a node twice");
     }
-    let Some(keys) = doc["keys"].as_array().filter(|l| !l.is_empty()) else {
+    keys_verdict(&doc["keys"])
+}
+
+/// Why `keys` is not the `keys` of a well-known or a ticket (one or more ServerKeys), or `None` if it is.
+pub fn keys_verdict(keys: &Value) -> Option<&'static str> {
+    let Some(keys) = keys.as_array().filter(|l| !l.is_empty()) else {
         return Some("keys");
     };
     for k in keys {

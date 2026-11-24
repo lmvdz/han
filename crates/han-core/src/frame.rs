@@ -8,8 +8,8 @@ use crate::limits::MAX_FRAME_BYTES;
 /// A frame nests at most this many arrays and objects, the frame object itself counted.
 pub const MAX_FRAME_DEPTH: usize = json::MAX_DEPTH;
 
-/// The calls of section 3 and the ten of section 8.2.
-const CALLS: [&str; 15] = [
+/// The calls of section 3 and the eleven of section 8.2.
+const CALLS: [&str; 16] = [
     "effectReady",
     "hello",
     "append",
@@ -25,6 +25,7 @@ const CALLS: [&str; 15] = [
     "cancel",
     "invite",
     "join",
+    "enroll",
 ];
 
 /// The control calls of test mode (G-11), and of nothing else.

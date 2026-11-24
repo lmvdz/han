@@ -327,7 +327,7 @@ export type ReplyFrame =
 // QUIC + TLS 1.3, ALPN "han/1", dialled by node id (G-07). A frame is one I-JSON object, sent as a 4-byte big-endian length then its UTF-8 bytes
 // (≤ maxFrameBytes). The server opens a unidirectional control stream and sends a bare `Challenge` (no id) on it. Each call is one bidirectional stream
 // opened by the client: one request frame, then the reply (`ok`/`error`, or `read`'s items and `end`). The deliveries of `read` with `follow`, `subscribe`
-// and `watch` go on a unidirectional stream the server opens for that call. The client's first call is `hello`; any other call before it, `join` included,
+// and `watch` go on a unidirectional stream the server opens for that call. The client's first call is `hello` (or `enroll`, round 33 G1); any other call before it, `join` included,
 // is `denied` (G-07 (3), X12); after it, admit (N-02) decides which calls reach their rules. Request ids are integers in [1, 2^53), chosen by the client; a streaming call whose id is still open is `invalid`.
 // A request frame is exactly {id, call, args} (args an object, closed per call). A frame that is not an I-JSON object is answered `{ id: 0, error: invalid }`
 // and the server closes the connection; an integer of 2^53 or more anywhere is answered `invalid` on the request's own id when that is usable (the connection
@@ -350,6 +350,7 @@ export interface BindingCalls {
   cancel:    { args: { target: number }; ok: null };              // ends the streaming call whose request id is `target`
   invite:    { args: { space: SpaceId; hash: Hex /* sha256 of the ticket's secret */; expiresAt: Time /* at most 7 days ahead */ }; ok: null };   // N-03: an owner (a member when membersMayInvite) registers a ticket at the home; never in the log
   join:      { args: { space: SpaceId; secret: string }; ok: null };   // N-03: after hello, on a joining node's connection (N-02 c); a known, unused, unexpired secret is used up; anything else `denied` and the connection closes
+  enroll:    { args: { space: SpaceId; secret: string; actor: ActorId }; ok: null };   // N-03 (round 33, G1): BEFORE hello, a device with no profile at this home registers one: `actor` must be a user of this server (not `@:S`) and free, or already have key `d1` equal to the connection's node id; the secret is used up as by `join`, the home creates the human profile `actor` with key `d1` = the connection's node id, and signals the owners as for `join`. `invalid` for an actor not this server's, `denied` for a taken actor or a bad secret; any failure closes the connection. After it the connection may `hello` as `actor`
 }
 /** G-11: the control call of test mode, and of nothing else. Outside test mode it is not a call: a server answers `invalid` (G-07 (2)) and a production server MUST NOT offer it.
  *  `wall` sets the wall reading (any instant); `steadyAdvance` (integer seconds, ≥ 0) advances the steady reading. Both are independent. Answers the readings after the call. */
@@ -431,12 +432,13 @@ export type StreamItem = { space: SpaceId; session: EntryId; n: number; time: Ti
 /** N-01: a node id is a device's Ed25519 public key, in the same base64url form as a profile key's `publicKey` (43 characters, canonical).
  *  A registered device is a `valid` key of its actor's profile; its node id is that key. Every `han/1` connection is dialled by node id (G-07). */
 export type NodeId = string;
-/** N-03: what an inviter hands a joining person: the home's ServerName, a node of it with its addresses, the space, and a one-time secret (32 random bytes, base64url).
- *  Passed on as the text "han1" + base64url(JCS(ticket)). The home keeps only sha256(secret), registered with `invite`. `node` is a dial hint only (round 32, Z4): before `hello`
- *  the client confirms that `node.node` is listed for `server` in the /.well-known/han it fetches over HTTPS. Whether its issuing owner's device auto-admits is that device's per-ticket choice, off by default (SR-17). */
-export interface InviteTicket { server: ServerName /* the ServerName to put in `dialed` (G-08): the space's home when the ticket was made */; node: NodeAddr; space: SpaceId; secret: string }
+/** N-03 (round 33, G1): what an inviter hands a joining person: the home's ServerName, a node of it, the space, a one-time secret (32 random bytes, base64url), and the
+ *  home's receipt keys. Passed on as the text "han1" + base64url(JCS(ticket)). The home keeps only sha256(secret), registered with `invite`. The ticket **pins** `node` and `keys`:
+ *  whoever holds it trusts them as it trusts the person who sent it, and fetches no /.well-known/han (a home needs no DNS name or TLS front). `node` may be key-only (no
+ *  addresses, no relays): the dialer finds it by its id through its own discovery. Whether its issuing owner's device auto-admits is that device's per-ticket choice, off by default (SR-17). */
+export interface InviteTicket { server: ServerName /* the ServerName to put in `dialed` (G-08): the space's home when the ticket was made */; node: NodeAddr; space: SpaceId; secret: string; keys: ServerKey[] }
 /** §4.3, N-01 (X10): how to dial a node from the docs alone: its node id, its direct addresses ("ip:port"; IPv6 in brackets) and its relay URLs
- *  (https), at most 16 of each and at least one of the two. Every implementation MUST dial from these; it MAY also use other discovery. */
+ *  (https), at most 16 of each and at least one of the two in a well-known document (a ticket's may have neither, G1). Every implementation MUST dial from these; it MAY also use other discovery. */
 export interface NodeAddr { node: NodeId; addrs: string[]; relays: string[] }
 /** §4.3, D13: `GET /.well-known/han` and `GET /.well-known/han-peers` over HTTPS, both `200 application/json`; an absent optional member is omitted, never null. */
 export interface ServerKey { keyId: KeyId; publicKey: string; from: Time; until?: Time; compromised?: true }

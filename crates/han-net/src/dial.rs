@@ -1,12 +1,13 @@
 //! Finding the node to dial, and which node ids to trust there.
 //!
-//! A ticket's node is only a hint that `/.well-known/han` must confirm (round 32, Z4). Everything that decides "which node ids may answer as this server" goes through
-//! [`trusted_nodes_for_server`] and [`trusted_nodes_for_ticket`].
+//! A hint's node is only where to dial, and `/.well-known/han` must confirm it (round 32, Z4). A ticket pins
+//! its node and the home's keys instead (round 33, G1). Everything that decides "which node ids may answer as
+//! this server" goes through [`trusted_nodes_for_server`] and [`trusted_nodes_for_ticket`].
 
-use han_core::json::{self, Value};
+use han_core::json::Value;
 
 use crate::addr::{NodeAddr, NodeId};
-use crate::error::{NetError, Result};
+use crate::error::Result;
 use crate::ticket::InviteTicket;
 use crate::wellknown::{Fetcher, wellknown_verdict};
 
@@ -20,9 +21,9 @@ pub async fn trusted_nodes_for_server(
     Ok((doc.nodes(), doc.sequencer))
 }
 
-/// Z4: a ticket's or a hint's `node` is only where to dial. It is confirmed when `wellknown` (the document
-/// fetched over HTTPS from `server`) is well formed, names `server` and lists `node` in `sequencer`. `None`
-/// when confirmed, otherwise the reason: the client does not say `hello`. (`ref/carrier.py` `dial_verdict`,
+/// Z4: a hint's `node` is only where to dial. It is confirmed when `wellknown` (the document fetched over
+/// HTTPS from `server`) is well formed, names `server` and lists `node` in `sequencer`. `None` when
+/// confirmed, otherwise the reason: the client does not say `hello`. (`ref/carrier.py` `dial_verdict`,
 /// replayed against `control.json`'s `dials`.)
 pub fn dial_verdict(server: &str, node: &str, wellknown: &Value) -> Option<String> {
     if let Some(why) = wellknown_verdict(wellknown) {
@@ -37,22 +38,8 @@ pub fn dial_verdict(server: &str, node: &str, wellknown: &Value) -> Option<Strin
     (!listed).then(|| "node not listed for the server".into())
 }
 
-/// The node ids that may answer for a ticket's `server` (N-03): the ticket's `node`, once `server`'s
-/// `/.well-known/han` confirms it ([`dial_verdict`], round 32 Z4). A node the document does not list is
-/// refused here, before any `hello`.
-pub async fn trusted_nodes_for_ticket(
-    fetcher: &Fetcher,
-    ticket: &InviteTicket,
-) -> Result<Vec<NodeId>> {
-    if ticket.node.addrs.is_empty() && ticket.node.relays.is_empty() {
-        return Err(NetError::Dial("the ticket's node has no address".into()));
-    }
-    let doc = fetcher.wellknown(&ticket.server).await?;
-    let doc = json::to_value(&doc).map_err(|e| NetError::Protocol(e.to_string()))?;
-    match dial_verdict(&ticket.server, &ticket.node.node, &doc) {
-        None => Ok(vec![ticket.node.node.clone()]),
-        Some(why) => Err(NetError::Dial(format!(
-            "the ticket's node is refused: {why}"
-        ))),
-    }
+/// The node ids that may answer for a ticket's `server` (N-03, round 33 G1): the ticket's `node`, which the
+/// ticket pins with the home's keys. Whoever holds a ticket trusts it as it trusts the person who sent it.
+pub fn trusted_nodes_for_ticket(ticket: &InviteTicket) -> Vec<NodeId> {
+    vec![ticket.node.node.clone()]
 }

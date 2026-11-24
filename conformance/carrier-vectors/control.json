@@ -7,10 +7,10 @@
   "Z4",
   "SR-13"
  ],
- "description": "the client's checks before it says hello: a ticket's or a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
+ "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
  "dials": [
   {
-   "name": "a ticket's node listed in the server's well-known",
+   "name": "a hint's node listed in the server's well-known",
    "server": "a.example",
    "node": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
    "wellknown": {
@@ -37,7 +37,7 @@
    "expect": "ok"
   },
   {
-   "name": "a crafted ticket: an attacker's node for the victim's home (K1)",
+   "name": "a crafted hint: an attacker's node for the victim's home (K1)",
    "server": "a.example",
    "node": "qLjQhv68lyiF_lao1j6GO1l9RjNc22Rtx5d6Iy_-sKc",
    "wellknown": {

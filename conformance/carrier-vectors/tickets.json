@@ -2,13 +2,14 @@
  "name": "tickets",
  "rules": [
   "N-03",
-  "X13"
+  "X13",
+  "G1"
  ],
- "description": "a ticket is \"han1\" + base64url(JCS({server, node: NodeAddr, space, secret})), exactly; `server` is the ServerName to dial (X13); `expect` is the parsed ticket or \"invalid\"",
+ "description": "a ticket is \"han1\" + base64url(JCS({server, node: NodeAddr, space, secret, keys})), exactly; `server` is the ServerName to dial (X13); `node` and `keys` (the home's receipt keys) are pinned by whoever holds the ticket, and `node` may be its key alone, resolved by the dialer's discovery (round 33, G1); `expect` is the parsed ticket or \"invalid\"",
  "cases": [
   {
    "name": "well formed",
-   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9",
    "expect": {
     "server": "a.example",
     "node": {
@@ -21,12 +22,19 @@
      ]
     },
     "space": "team:a.example",
-    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "keys": [
+     {
+      "keyId": "h1",
+      "publicKey": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+      "from": "2026-01-01T00:00:00Z"
+     }
+    ]
    }
   },
   {
    "name": "after a move: server names the new home, the space id the first",
-   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJCWHlPSDY2RVNqVGtidVluNk51UVpYY2NEXy1PTW1KUFpiZ3ZRbTg5ZnYwIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJiLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiQlh5T0g2NkVTalRrYnVZbjZOdVFaWGNjRF8tT01tSlBaYmd2UW04OWZ2MCIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYi5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9",
    "expect": {
     "server": "b.example",
     "node": {
@@ -39,8 +47,51 @@
      ]
     },
     "space": "team:a.example",
-    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "keys": [
+     {
+      "keyId": "h1",
+      "publicKey": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+      "from": "2026-01-01T00:00:00Z"
+     }
+    ]
    }
+  },
+  {
+   "name": "a key-only node (G1)",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6W10sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
+   "expect": {
+    "server": "a.example",
+    "node": {
+     "node": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+     "addrs": [],
+     "relays": []
+    },
+    "space": "team:a.example",
+    "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "keys": [
+     {
+      "keyId": "h1",
+      "publicKey": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+      "from": "2026-01-01T00:00:00Z"
+     }
+    ]
+   }
+  },
+  {
+   "name": "round 32's ticket, no keys",
+   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
+   "expect": "invalid"
+  },
+  {
+   "name": "no key",
+   "text": "han1eyJrZXlzIjpbXSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9",
+   "expect": "invalid"
+  },
+  {
+   "name": "a key that is no curve point",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiQWdBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9",
+   "expect": "invalid"
   },
   {
    "name": "round 30's ticket, no server",
@@ -49,27 +100,27 @@
   },
   {
    "name": "not JCS (members out of order)",
-   "text": "han1eyJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJub2RlIjp7Im5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwiYWRkcnMiOlsiMTkyLjAuMi4xOjcwMDAiXSwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNwYWNlIjoidGVhbTphLmV4YW1wbGUiLCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4In0",
+   "text": "han1eyJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJub2RlIjp7Im5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwiYWRkcnMiOlsiMTkyLjAuMi4xOjcwMDAiXSwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNwYWNlIjoidGVhbTphLmV4YW1wbGUiLCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwia2V5cyI6W3sia2V5SWQiOiJoMSIsInB1YmxpY0tleSI6IldZZGQ5MzM0VGxBa0xKRmpLOF9RRUhFVGE2TGJwZDJXZWpIUzF5RmI4dFUiLCJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoifV19",
    "expect": "invalid"
   },
   {
    "name": "padded base64url",
-   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0=",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9=",
    "expect": "invalid"
   },
   {
    "name": "another prefix",
-   "text": "han2eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
+   "text": "han2eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJ0ZWFtOmEuZXhhbXBsZSJ9",
    "expect": "invalid"
   },
   {
    "name": "a secret of 31 bytes",
-   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInNlcnZlciI6ImEuZXhhbXBsZSIsInNwYWNlIjoidGVhbTphLmV4YW1wbGUifQ",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InRlYW06YS5leGFtcGxlIn0",
    "expect": "invalid"
   },
   {
    "name": "a profile space",
-   "text": "han1eyJub2RlIjp7ImFkZHJzIjpbIjE5Mi4wLjIuMTo3MDAwIl0sIm5vZGUiOiJXWWRkOTMzNFRsQWtMSkZqSzhfUUVIRVRhNkxicGQyV2VqSFMxeUZiOHRVIiwicmVsYXlzIjpbImh0dHBzOi8vcmVsYXkuZXhhbXBsZS8iXX0sInNlY3JldCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzZXJ2ZXIiOiJhLmV4YW1wbGUiLCJzcGFjZSI6InByb2ZpbGU6QGFsaWNlOmEuZXhhbXBsZSJ9",
+   "text": "han1eyJrZXlzIjpbeyJmcm9tIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJrZXlJZCI6ImgxIiwicHVibGljS2V5IjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSJ9XSwibm9kZSI6eyJhZGRycyI6WyIxOTIuMC4yLjE6NzAwMCJdLCJub2RlIjoiV1lkZDkzMzRUbEFrTEpGaks4X1FFSEVUYTZMYnBkMldlakhTMXlGYjh0VSIsInJlbGF5cyI6WyJodHRwczovL3JlbGF5LmV4YW1wbGUvIl19LCJzZWNyZXQiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4Iiwic2VydmVyIjoiYS5leGFtcGxlIiwic3BhY2UiOiJwcm9maWxlOkBhbGljZTphLmV4YW1wbGUifQ",
    "expect": "invalid"
   }
  ]

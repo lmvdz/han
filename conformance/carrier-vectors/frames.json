@@ -76,6 +76,11 @@
    "expect": null
   },
   {
+   "text": "{\"id\":1,\"call\":\"enroll\",\"args\":{}}",
+   "expect": null,
+   "note": "enroll is a call of han/1 (round 33, G1)"
+  },
+  {
    "text": "{\"id\":-0,\"call\":\"read\",\"args\":{}}",
    "expect": [
     0,

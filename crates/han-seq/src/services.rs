@@ -478,12 +478,44 @@ impl Home {
     /// `join` (N-03): uses up a known, unused, unexpired secret, then signals the space's owners. Anything
     /// else is `denied` (the caller closes the connection).
     pub(crate) fn join(&self, who: &str, space: &str, secret: &[u8]) -> Result<()> {
-        let mut g = self.lock();
+        self.use_invite(space, secret)?;
+        self.signal_join(space, who);
+        Ok(())
+    }
+
+    /// `enroll` (round 33, G1): an invited device that has no profile here yet registers one before `hello`.
+    /// It uses up the ticket's secret like `join`, creates the human profile `actor` whose key `d1` is the
+    /// connection's node id (the device that connected is the device that signs, SR-13), then signals the
+    /// space's owners. The actor must be one of this server's and must be free, or already this node's.
+    pub(crate) fn enroll(&self, node: &str, space: &str, secret: &[u8], actor: &str) -> Result<()> {
+        let ours = actor
+            .rsplit_once(':')
+            .is_some_and(|(name, server)| server == self.server && name.len() > 1);
+        if !grammar::is_actor_id(actor) || actor.starts_with("@:") || !ours {
+            return Err(WireError::invalid("actor: a user of this server"));
+        }
+        if let Some(state) = self.state_of(&format!("profile:{actor}"))
+            && state
+                .profile
+                .as_ref()
+                .and_then(|p| p.keys.get("d1"))
+                .is_none_or(|k| k.public_key != node)
+        {
+            return Err(WireError::denied("the actor is taken"));
+        }
+        self.use_invite(space, secret)?;
+        self.register(actor, "human", "d1", node, None)?;
+        self.signal_join(space, actor);
+        Ok(())
+    }
+
+    /// Uses up the invite secret of `space`, or says `denied`.
+    fn use_invite(&self, space: &str, secret: &[u8]) -> Result<()> {
+        let g = self.lock();
         self.route(&g, space)?;
-        let sp = g
-            .spaces
-            .get(space)
-            .ok_or_else(|| WireError::not_found("no such space"))?;
+        if !g.spaces.contains_key(space) {
+            return Err(WireError::not_found("no such space"));
+        }
         let key = format!("{space}|{}", ids::sha256_hex(secret));
         let live = self
             .store
@@ -497,9 +529,17 @@ impl Home {
         }
         // Used up at once; a failed delete means the secret might be replayed, so refuse.
         match self.store.delete(NS_INVITE, &key) {
-            Ok(true) => {}
-            _ => return Err(WireError::denied("unknown, used or expired ticket")),
+            Ok(true) => Ok(()),
+            _ => Err(WireError::denied("unknown, used or expired ticket")),
         }
+    }
+
+    /// Tells the owners of `space` who are subscribed with signals that `who` joined by ticket.
+    fn signal_join(&self, space: &str, who: &str) {
+        let mut g = self.lock();
+        let Some(sp) = g.spaces.get(space) else {
+            return;
+        };
         let state = std::sync::Arc::clone(&sp.state);
         let item = jv::obj([
             ("type", jv::s("signal")),
@@ -518,7 +558,6 @@ impl Home {
                 }
             });
         }
-        Ok(())
     }
 }
 

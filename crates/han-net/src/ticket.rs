@@ -1,4 +1,5 @@
-//! Invite tickets (N-03): `han1` followed by the base64url of the JCS of `{server, node, space, secret}`.
+//! Invite tickets (N-03, round 33 G1): `han1` followed by the base64url of the JCS of
+//! `{server, node, space, secret, keys}`.
 
 use han_core::json::{self, Value};
 use han_core::{base64url, grammar};
@@ -6,23 +7,26 @@ use serde::{Deserialize, Serialize};
 
 use han_seq::ServerKey;
 
-use crate::addr::{NodeAddr, node_addr_verdict};
-use crate::wellknown::wellknown_verdict;
+use crate::addr::{NodeAddr, ticket_node_verdict};
+use crate::wellknown::keys_verdict;
 
 const PREFIX: &str = "han1";
 
-/// What an inviter hands a joining person.
+/// What an inviter hands a joining person. Whoever holds it trusts the node and keys in it (ticket-pinned
+/// trust, G1): joining needs no `/.well-known/han`, so a home needs no DNS name or TLS front.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InviteTicket {
     /// The ServerName to put in `dialed` (G-08): the space's home when the ticket was made.
     pub server: String,
-    /// A node of that home with its addresses and relays. A hint: see [`crate::dial::trusted_nodes`].
+    /// A node of that home; its addresses and relays may be empty, and the dialer then finds it by its id.
     pub node: NodeAddr,
     /// The space.
     pub space: String,
     /// 32 random bytes, base64url. The home keeps only its hash.
     pub secret: String,
+    /// The keys that sign the home's receipts.
+    pub keys: Vec<ServerKey>,
 }
 
 impl InviteTicket {
@@ -43,11 +47,12 @@ impl InviteTicket {
         let Value::Object(m) = &v else {
             return None;
         };
-        if m.len() != 4 {
+        if m.len() != 5 {
             return None;
         }
         let ok = v["server"].as_str().is_some_and(grammar::is_server_name)
-            && node_addr_verdict(&v["node"]).is_none()
+            && ticket_node_verdict(&v["node"]).is_none()
+            && keys_verdict(&v["keys"]).is_none()
             && v["space"]
                 .as_str()
                 .is_some_and(|s| grammar::is_space_id(s) && !s.starts_with("profile:"))
@@ -64,6 +69,15 @@ impl InviteTicket {
     /// The secret's bytes.
     pub fn secret_bytes(&self) -> Option<Vec<u8>> {
         base64url::decode(&self.secret).ok()
+    }
+
+    /// The home this ticket pins: its server, node and keys.
+    pub fn home(&self) -> HomeTicket {
+        HomeTicket {
+            server: self.server.clone(),
+            node: self.node.clone(),
+            keys: self.keys.clone(),
+        }
     }
 }
 
@@ -95,7 +109,7 @@ impl HomeTicket {
         format!("{HOME_PREFIX}{}", base64url::encode(&jcs))
     }
 
-    /// Parses ticket text (exactly canonical), checking the shape the way a well-known document is checked.
+    /// Parses ticket text (exactly canonical): a ServerName, a node that may be key-only (G1), and keys.
     pub fn parse(text: &str) -> Option<HomeTicket> {
         let raw = base64url::decode(text.strip_prefix(HOME_PREFIX)?).ok()?;
         let v = json::parse(&raw).ok()?;
@@ -105,21 +119,11 @@ impl HomeTicket {
         let Value::Object(m) = &v else {
             return None;
         };
-        if m.len() != 3 || !v["server"].as_str().is_some_and(grammar::is_server_name) {
-            return None;
-        }
-        let doc = Value::Object(
-            [
-                ("server".to_owned(), v["server"].clone()),
-                (
-                    "sequencer".to_owned(),
-                    Value::Array(vec![v["node"].clone()]),
-                ),
-                ("keys".to_owned(), v["keys"].clone()),
-            ]
-            .into(),
-        );
-        if wellknown_verdict(&doc).is_some() {
+        if m.len() != 3
+            || !v["server"].as_str().is_some_and(grammar::is_server_name)
+            || ticket_node_verdict(&v["node"]).is_some()
+            || keys_verdict(&v["keys"]).is_some()
+        {
             return None;
         }
         json::from_value(&v).ok()

@@ -125,6 +125,9 @@ pub fn admit(conn: &AdmitConn, spaces: &AdmitSpaces) -> AdmitVerdict {
     if call == "hello" {
         return AdmitVerdict::Allow(Tier::Open); // any node may say hello (X9)
     }
+    if call == "enroll" && conn.hello.is_none() {
+        return AdmitVerdict::Allow(Tier::Open); // an invited device registers its profile (round 33, G1)
+    }
     let Some(hello) = &conn.hello else {
         return AdmitVerdict::Deny("hello first"); // G-07 (3); `join` too (X12)
     };

@@ -11,7 +11,8 @@ use han_net::client::args as call_args;
 use han_net::dial::{trusted_nodes_for_server, trusted_nodes_for_ticket};
 use han_net::quic::IrohConn;
 use han_net::wellknown::Fetcher;
-use han_net::{Client, InviteTicket, IrohOptions, IrohTransport, NodeAddr};
+use han_net::{Client, HomeTicket, InviteTicket, IrohOptions, IrohTransport, NodeAddr};
+use han_seq::ServerKey;
 use han_seq::build::{EntrySpec, sign_entry, space_policy};
 
 use crate::keys;
@@ -34,9 +35,12 @@ pub struct DialArgs {
     /// The ServerName to dial (`dialed`, G-08). Its nodes come from `/.well-known/han` unless `--node` is given.
     #[arg(long)]
     server: Option<String>,
-    /// Dial this node id directly (with `--addr` or `--relay`).
+    /// Dial this node id directly (with `--addr` or `--relay`, or by its id alone through discovery).
     #[arg(long)]
     node: Option<String>,
+    /// A home ticket (`han1home.…`): dial its node and trust its keys, with no well-known.
+    #[arg(long)]
+    home_ticket: Option<String>,
     /// A direct address of the node.
     #[arg(long)]
     addr: Vec<SocketAddr>,
@@ -137,6 +141,8 @@ struct Session {
     server: String,
     fetcher: Fetcher,
     node: NodeAddr,
+    /// The home's keys when a ticket pinned them.
+    keys: Option<Vec<ServerKey>>,
 }
 
 pub async fn run(args: DialArgs) -> Result<(), Error> {
@@ -149,11 +155,21 @@ pub async fn run(args: DialArgs) -> Result<(), Error> {
     if let (Some(base), Some(server)) = (&args.wellknown_base, &args.server) {
         fetcher = fetcher.with_base(server, base);
     }
-    // where to dial, as which ServerName, and which node ids may answer
-    let (server, node, trusted) = if let Command::Join { ticket } = &args.command {
-        let t = InviteTicket::parse(ticket).ok_or("not a ticket")?;
-        let trusted = trusted_nodes_for_ticket(&fetcher, &t).await?;
-        (t.server, t.node, trusted)
+    let home = match &args.home_ticket {
+        Some(t) => Some(HomeTicket::parse(t).ok_or("not a home ticket")?),
+        None => None,
+    };
+    let invite = match &args.command {
+        Command::Join { ticket } => Some(InviteTicket::parse(ticket).ok_or("not a ticket")?),
+        _ => None,
+    };
+    // where to dial, as which ServerName, which node ids may answer, and the keys a ticket pins
+    let (server, node, trusted, pinned) = if let Some(t) = &invite {
+        let trusted = trusted_nodes_for_ticket(t);
+        (t.server.clone(), t.node.clone(), trusted, Some(t.keys.clone()))
+    } else if let Some(h) = home {
+        let trusted = vec![h.node.node.clone()];
+        (h.server, h.node, trusted, Some(h.keys))
     } else if let Some(node) = &args.node {
         let server = args
             .server
@@ -164,24 +180,41 @@ pub async fn run(args: DialArgs) -> Result<(), Error> {
             addrs: args.addr.iter().map(ToString::to_string).collect(),
             relays: args.relay_url.clone(),
         };
-        (server, addr, vec![node.clone()])
+        (server, addr, vec![node.clone()], None)
     } else {
         let server = args
             .server
             .clone()
-            .ok_or("give --server (and --node), or a ticket")?;
+            .ok_or("give --server (and --node), a home ticket, or a ticket")?;
         let (nodes, addrs) = trusted_nodes_for_server(&fetcher, &server).await?;
-        (
-            server,
-            addrs
-                .into_iter()
-                .next()
-                .ok_or("no node in the well-known document")?,
-            nodes,
-        )
+        let first = addrs
+            .into_iter()
+            .next()
+            .ok_or("no node in the well-known document")?;
+        (server, first, nodes, None)
     };
     let client = Client::connect(&transport, &node, &server, &trusted).await?;
     let actor = args.actor.clone().ok_or("--actor is required")?;
+    // G1: a device of the ticket's home enrolls, before any hello: one call registers it and joins
+    if let Some(t) = &invite
+        && han_core::grammar::server_of(&actor) == Some(t.server.as_str())
+    {
+        let done = client
+            .call(
+                "enroll",
+                call_args([
+                    ("space", s(&t.space)),
+                    ("secret", s(&t.secret)),
+                    ("actor", s(&actor)),
+                ]),
+            )
+            .await;
+        client.close();
+        transport.shutdown().await;
+        done?;
+        println!("enrolled {actor} and joined {}", t.space);
+        return Ok(());
+    }
     client.hello(&actor, &args.key_id, &key).await?;
     let session = Session {
         client,
@@ -191,6 +224,7 @@ pub async fn run(args: DialArgs) -> Result<(), Error> {
         server,
         fetcher,
         node,
+        keys: pinned,
     };
     let done = session.command(args.command).await;
     session.client.close();
@@ -293,6 +327,7 @@ impl Session {
                     node: self.node.clone(),
                     space,
                     secret: base64url::encode(&secret),
+                    keys: self.home_keys().await?,
                 };
                 println!("{}", ticket.to_text());
             }
@@ -342,9 +377,17 @@ impl Session {
         Ok(())
     }
 
+    /// The home's receipt keys: the ones a ticket pinned, else its well-known's.
+    async fn home_keys(&self) -> Result<Vec<ServerKey>, Error> {
+        match &self.keys {
+            Some(k) => Ok(k.clone()),
+            None => Ok(self.fetcher.wellknown(&self.server).await?.keys),
+        }
+    }
+
     async fn read(&self, space: &str, after: u64, follow: bool, verify: bool) -> Result<(), Error> {
         let keys = if verify {
-            Some(self.fetcher.wellknown(&self.server).await?.keys)
+            Some(self.home_keys().await?)
         } else {
             None
         };

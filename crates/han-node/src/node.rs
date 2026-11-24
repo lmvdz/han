@@ -1254,30 +1254,38 @@ impl<T: Transport> Node<T> {
             Command::SpaceJoin { ticket } => {
                 let t = InviteTicket::parse(&ticket)
                     .ok_or_else(|| NodeError::invalid("not an invite ticket"))?;
-                let trusted = han_net::dial::trusted_nodes_for_ticket(&inner.cfg.fetcher, &t)
-                    .await
-                    .map_err(|e| NodeError::invalid(e.to_string()))?;
                 if inner.engine().has_space(&t.space) {
                     return Err(NodeError::conflict("the space is already followed"));
                 }
-                let home = HomeAddr {
-                    server: t.server.clone(),
-                    node: t.node.node.clone(),
-                    addrs: t.node.addrs.clone(),
-                    relays: t.node.relays.clone(),
-                };
-                self.ensure_link(&home, trusted);
-                let client = inner
-                    .client_for(&home.server, inner.cfg.connect_wait)
-                    .await?;
-                client
-                    .call(
-                        "join",
-                        args([("space", s(&t.space)), ("secret", s(&t.secret))]),
-                    )
-                    .await
-                    .map_err(|e| map_net_error(&e))?;
-                self.follow(&home, vec![home.node.clone()], &t.space)?;
+                // G1: the ticket pins the home's node and keys; no well-known is fetched.
+                let (home, trusted) = self.pin_home(&t.home().to_text())?;
+                let own = grammar::server_of(&inner.cfg.actor).unwrap_or_default();
+                let (space, secret) = (s(&t.space), s(&t.secret));
+                if own == t.server {
+                    // A device of this home's users enrolls: one call registers its profile (or finds it
+                    // already this device's) and joins, before any hello.
+                    let addr = NodeAddr {
+                        node: home.node.clone(),
+                        addrs: home.addrs.clone(),
+                        relays: home.relays.clone(),
+                    };
+                    let client = Client::connect(&inner.transport, &addr, &home.server, &trusted)
+                        .await
+                        .map_err(|e| map_net_error(&e))?;
+                    let enroll = [("space", space), ("secret", secret), ("actor", s(&inner.cfg.actor))];
+                    let done = client.call("enroll", args(enroll)).await;
+                    client.close();
+                    done.map_err(|e| map_net_error(&e))?;
+                } else {
+                    let client = inner
+                        .client_for(&home.server, inner.cfg.connect_wait)
+                        .await?;
+                    client
+                        .call("join", args([("space", space), ("secret", secret)]))
+                        .await
+                        .map_err(|e| map_net_error(&e))?;
+                }
+                self.follow(&home, trusted, &t.space)?;
                 Ok(CallResult::Space { space: t.space })
             }
             Command::HomePin { ticket } => {
@@ -1368,6 +1376,10 @@ impl<T: Transport> Node<T> {
                 let home = self
                     .home_ref(&server)
                     .ok_or_else(|| NodeError::unavailable("no link to the home"))?;
+                let keys = inner
+                    .keys_for(&server, false)
+                    .await
+                    .map_err(NodeError::unavailable)?;
                 let mut secret = [0u8; 32];
                 getrandom::fill(&mut secret).map_err(unavailable)?;
                 client
@@ -1390,6 +1402,7 @@ impl<T: Transport> Node<T> {
                     },
                     space,
                     secret: base64url::encode(&secret),
+                    keys,
                 };
                 if auto_admit {
                     let until = inner.now_secs() + ttl;

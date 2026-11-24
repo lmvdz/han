@@ -1,6 +1,7 @@
-//! A live test: three QUIC endpoints on localhost, a home and two people's devices (the device key is the
-//! node id, N-01). Alice creates a space, invites Bob with a ticket, Bob joins, Alice admits him, they append,
-//! read and follow, and every receipt verifies against the keys the home publishes at `/.well-known/han`.
+//! A live test: QUIC endpoints on localhost, a home and people's devices (the device key is the node id,
+//! N-01). Alice creates a space, invites Bob with a ticket, Bob joins, Alice admits him, they append, read and
+//! follow, and every receipt verifies against the keys the home publishes at `/.well-known/han`. Carol, who
+//! has no profile on the home, enrolls with a ticket alone (round 33, G1).
 
 mod common;
 
@@ -117,6 +118,7 @@ async fn scenario() {
         node: home_addr.clone(),
         space: "team:a.localhost".into(),
         secret: han_core::base64url::encode(&secret),
+        keys: doc.keys.clone(),
     };
     let expires = han_seq::time::format_time(
         i64::try_from(
@@ -142,10 +144,10 @@ async fn scenario() {
 
     // Bob, on his own device, parses the ticket, dials its node, says hello and joins
     let ticket = InviteTicket::parse(&text).unwrap();
-    let trusted = trusted_nodes_for_ticket(&fetcher, &ticket).await.unwrap();
+    let trusted = trusted_nodes_for_ticket(&ticket);
     assert_eq!(trusted, vec![ticket.node.node.clone()]);
-    // a crafted ticket names an attacker's node for this home: the well-known does not list it, so it is
-    // refused before any hello (Z4)
+    // a crafted ticket names an attacker's node at this home's addresses: the node reached is not the one the
+    // ticket pins, so the client aborts before any hello (G-08)
     let crafted = InviteTicket {
         node: NodeAddr {
             node: key(66).public_key().to_base64url(),
@@ -153,11 +155,18 @@ async fn scenario() {
         },
         ..ticket.clone()
     };
-    let refused = trusted_nodes_for_ticket(&fetcher, &crafted).await;
-    assert!(
-        matches!(&refused, Err(han_net::NetError::Dial(why)) if why.contains("not listed")),
-        "{refused:?}"
-    );
+    let probe_t = endpoint(65).await;
+    let refused = Client::connect(
+        &probe_t,
+        &NodeAddr {
+            node: ticket.node.node.clone(),
+            ..crafted.node.clone()
+        },
+        &crafted.server,
+        &trusted_nodes_for_ticket(&crafted),
+    )
+    .await;
+    assert!(refused.is_err(), "the reached node is not the pinned one");
     let bob_t = endpoint(32).await;
     let b = Client::connect(&bob_t, &ticket.node, &ticket.server, &trusted)
         .await
@@ -231,6 +240,96 @@ async fn scenario() {
     tokio::time::timeout(Duration::from_secs(5), again.connection().closed())
         .await
         .expect("closed after a failed join");
+
+    // Carol has no profile here: with a ticket alone, her device enrolls before hello. One call registers
+    // her profile under the connection's node id and joins; then she can say hello (G1)
+    let carol = "@carol:a.localhost";
+    let carol_key = key(33);
+    let mut carol_secret = [0u8; 32];
+    getrandom::fill(&mut carol_secret).unwrap();
+    a.call(
+        "invite",
+        args([
+            ("space", s("team:a.localhost")),
+            ("hash", s(&ids::sha256_hex(&carol_secret))),
+            ("expiresAt", s(&expires)),
+        ]),
+    )
+    .await
+    .unwrap();
+    let carol_secret = han_core::base64url::encode(&carol_secret);
+    let carol_t = endpoint(33).await;
+    let c = Client::connect(&carol_t, &ticket.node, &ticket.server, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.hello(carol, "d1", &carol_key)
+            .await
+            .unwrap_err()
+            .wire()
+            .map(|w| w.code),
+        Some(Code::NotFound),
+        "no profile yet"
+    );
+    let enroll = |actor: &str| {
+        args([
+            ("space", s("team:a.localhost")),
+            ("secret", s(&carol_secret)),
+            ("actor", s(actor)),
+        ])
+    };
+    // another server's actor, or the server actor, cannot be enrolled here; a failed enroll closes the
+    // connection, like a failed join
+    for wrong in ["@carol:b.localhost", "@:a.localhost"] {
+        let c = Client::connect(&carol_t, &ticket.node, &ticket.server, &trusted)
+            .await
+            .unwrap();
+        let e = c.call("enroll", enroll(wrong)).await.unwrap_err();
+        assert_eq!(e.wire().map(|w| w.code), Some(Code::Invalid), "{wrong}");
+    }
+    let c = Client::connect(&carol_t, &ticket.node, &ticket.server, &trusted)
+        .await
+        .unwrap();
+    // an actor someone else holds is taken; the secret is not used up
+    let e = c.call("enroll", enroll(bob)).await.unwrap_err();
+    assert_eq!(e.wire().map(|w| w.code), Some(Code::Denied), "{e:?}");
+    let c = Client::connect(&carol_t, &ticket.node, &ticket.server, &trusted)
+        .await
+        .unwrap();
+    c.call("enroll", enroll(carol)).await.unwrap();
+    let joined = signals
+        .next_within(Duration::from_secs(5))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        joined["body"],
+        obj([("type", s("join")), ("actor", s(carol))]),
+        "an enrollment is a join"
+    );
+    // the profile's key is the connection's node: her device says hello on the same connection
+    c.hello(carol, "d1", &carol_key).await.unwrap();
+    // and another device cannot say hello as her (SR-13)
+    let mallory_t = endpoint(34).await;
+    let m = Client::connect(&mallory_t, &ticket.node, &ticket.server, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.hello(carol, "d1", &key(34)).await.unwrap_err().wire().map(|w| w.code),
+        Some(Code::Denied)
+    );
+    let e = c.call("enroll", enroll(carol)).await.unwrap_err();
+    assert_eq!(
+        e.wire().map(|w| w.code),
+        Some(Code::Denied),
+        "after hello, enroll is not admitted"
+    );
+    // the secret was used up
+    let d = Client::connect(&carol_t, &ticket.node, &ticket.server, &trusted)
+        .await
+        .unwrap();
+    let e = d.call("enroll", enroll(carol)).await.unwrap_err();
+    assert_eq!(e.wire().map(|w| w.code), Some(Code::Denied));
 
     // Alice admits Bob
     let (e2, _) = entry(

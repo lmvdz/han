@@ -48,6 +48,7 @@ fn allowed_args(call: &str) -> &'static [&'static str] {
         "host" => &["space", "records", "head"],
         "invite" => &["space", "hash", "expiresAt"],
         "join" => &["space", "secret"],
+        "enroll" => &["space", "secret", "actor"],
         "test.clock" => &["wall", "steadyAdvance"],
         "test.limits" => &["maxFrameBytes"],
         _ => &[],
@@ -275,7 +276,9 @@ impl Conn {
     ) -> std::result::Result<Done, (WireError, bool)> {
         let plain = |e: WireError| (e, false);
         if call != "hello" {
-            self.authenticated().map_err(plain)?;
+            if call != "enroll" {
+                self.authenticated().map_err(plain)?;
+            }
             self.admit(call, args).map_err(plain)?;
         }
         let Value::Object(members) = args else {
@@ -434,6 +437,23 @@ impl Conn {
                 home.join(&who, space, &secret)
                     .map(|()| Done::Ok(Value::Null))
                     .map_err(|e| (e, true)) // the home closes the connection after a failed join
+            }
+            "enroll" => {
+                if self.st().who.is_some() {
+                    return Err(plain(WireError::invalid("already authenticated")));
+                }
+                let space = space_arg(args).map_err(plain)?;
+                let secret = args["secret"]
+                    .as_str()
+                    .and_then(|s| base64url::decode(s).ok())
+                    .filter(|b| b.len() == 32)
+                    .ok_or_else(|| plain(WireError::invalid("secret")))?;
+                let actor = args["actor"]
+                    .as_str()
+                    .ok_or_else(|| plain(WireError::invalid("actor")))?;
+                home.enroll(&self.peer, space, &secret, actor)
+                    .map(|()| Done::Ok(Value::Null))
+                    .map_err(|e| (e, true)) // like a failed join, a failed enroll closes the connection
             }
             #[cfg(feature = "conformance")]
             "test.clock" => self.test_clock(args).map(Done::Ok).map_err(plain),

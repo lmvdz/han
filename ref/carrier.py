@@ -4,10 +4,11 @@
   encode_frame / decode_frame    G-07: a 4-byte big-endian length, then that many bytes of UTF-8 I-JSON
   request_verdict(text)          G-07 (1), (1a), (2) for one frame of a call stream (ref/wire.py frame_verdict, with han/1's calls)
   challenge_verdict(...)         G-07, G-08: the client's check of the control stream and of the node it reached
-  dial_verdict(server, node, wk) Z4: a ticket's or a hint's node is confirmed against the server's well-known before hello
+  dial_verdict(server, node, wk) Z4: a hint's node is confirmed against the server's well-known before hello (a ticket's is pinned, G1)
   hello_message(challenge, dialed, node)   G-08: the bytes a han/1 hello proof signs (round 32: the server's node id too)
   hello_binding(who, keyId, node, keys)    G-08, SR-13: the signing key is the connection's node (a user) or a listed node (a server)
-  parse_wellknown / parse_ticket §4.3, N-03: node ids with their direct addresses and relays (X10), a ticket's server (X13)
+  parse_wellknown / parse_ticket §4.3, N-03: node ids with their direct addresses and relays (X10), a ticket's server (X13), its
+                                 pinned keys and a key-only node (round 33, G1)
   stream_item_verdict / stream_right   T-07, G-05: StreamItem shapes, `profile` items (X11; bodies opaque, Z6), and the right
                                  each type needs; status_body_verdict: a face's check of a `han.status/1` body (SR-59)
   typed_stream / read_typed_stream   G-07 (round 32, Z5): the framing of a typed one-way stream; its frames are the profile's
@@ -41,6 +42,7 @@ def admit(conn: dict, spaces: dict) -> dict:
     (a stranger's call, rate-limited per node by the host), or {allow: False, reason}. Nothing else is read."""
     call, hello = conn["call"], conn.get("hello")
     if call == "hello": return {"allow": True, "tier": "open"}                       # any node may say hello (X9)
+    if call == "enroll" and not hello: return {"allow": True, "tier": "open"}       # an invited device registers its profile (G1)
     if not hello: return {"allow": False, "reason": "hello first"}                   # G-07 (3); `join` too (X12)
     who, bound = hello["who"], conn["node"] in hello["nodes"]
     if bound and who.startswith("@:"): return {"allow": True, "tier": "server"}     # G-10: a node listed by the server it speaks for
@@ -159,15 +161,26 @@ def addr_ok(v) -> bool:
         return False
     return (ip.version == 6) == bool(m.group(2)) and str(ip) == (m.group(2) or m.group(3))
 
-def node_addr_verdict(v) -> str | None:
+def node_addr_verdict(v, key_only: bool = False) -> str | None:
     """han.ts NodeAddr {node, addrs, relays}: a node id, at most 16 direct addresses and 16 relay URLs (https, printable ASCII, at most
-    1024 characters), at least one of the two, no repeats."""
+    1024 characters), no repeats, and at least one of the two unless `key_only`: a ticket's node may be its key alone (round 33, G1),
+    which a dialer resolves by its own discovery; a well-known's may not."""
     if not (isinstance(v, dict) and set(v) == {"node", "addrs", "relays"}): return "NodeAddr members"
     if not node_id_ok(v["node"]): return "node id"
     for k, ok in (("addrs", addr_ok), ("relays", lambda u: isinstance(u, str) and bool(RELAY.fullmatch(u)))):
         x = v[k]
         if not (isinstance(x, list) and len(x) <= MAX_ADDRS and all(ok(a) for a in x) and len(set(x)) == len(x)): return k
-    if not v["addrs"] and not v["relays"]: return "no address and no relay"
+    if not key_only and not v["addrs"] and not v["relays"]: return "no address and no relay"
+    return None
+
+def keys_verdict(keys) -> str | None:
+    """The `keys` of a well-known or a ticket: one or more ServerKeys {keyId, publicKey, from, until?, compromised?}."""
+    if not isinstance(keys, list) or not keys: return "keys"
+    for k in keys:
+        if not (isinstance(k, dict) and {"keyId", "publicKey", "from"} <= set(k) <= {"keyId", "publicKey", "from", "until", "compromised"}): return "key members"
+        if not (P._keyid(k["keyId"]) and node_id_ok(k["publicKey"]) and P._time(k["from"])): return "key"
+        if "until" in k and not (P._time(k["until"]) and k["until"] > k["from"]): return "key until"
+        if "compromised" in k and k["compromised"] is not True: return "key compromised"
     return None
 
 def parse_wellknown(doc) -> str | None:
@@ -180,31 +193,28 @@ def parse_wellknown(doc) -> str | None:
         err = node_addr_verdict(n)
         if err: return f"sequencer: {err}"
     if len({n["node"] for n in seq}) != len(seq): return "sequencer: a node twice"
-    if not isinstance(doc["keys"], list) or not doc["keys"]: return "keys"
-    for k in doc["keys"]:
-        if not (isinstance(k, dict) and {"keyId", "publicKey", "from"} <= set(k) <= {"keyId", "publicKey", "from", "until", "compromised"}): return "key members"
-        if not (P._keyid(k["keyId"]) and node_id_ok(k["publicKey"]) and P._time(k["from"])): return "key"
-        if "until" in k and not (P._time(k["until"]) and k["until"] > k["from"]): return "key until"
-        if "compromised" in k and k["compromised"] is not True: return "key compromised"
-    return None
+    return keys_verdict(doc["keys"])
 
 def ticket_text(t: dict) -> str:
     return "han1" + W.b64(P.jcs(t))
 
 def parse_ticket(text):
-    """N-03: "han1" + base64url(JCS(ticket)), ticket = {server, node: NodeAddr, space, secret}. Returns the ticket, or ("invalid", reason).
-    The text must be exactly that form: canonical base64url of the ticket's JCS bytes."""
+    """N-03 (round 33, G1): "han1" + base64url(JCS(ticket)), ticket = {server, node: NodeAddr, space, secret, keys}. Returns the ticket,
+    or ("invalid", reason). The text must be exactly that form: canonical base64url of the ticket's JCS bytes. `keys` are the home's
+    receipt keys: the ticket pins them and `node`, so joining needs no /.well-known/han (ticket-pinned trust); `node` may be key-only."""
     if not (isinstance(text, str) and text.startswith("han1")): return ("invalid", "prefix")
     try:
         raw = W.unb64(text[4:])
         t = json.loads(raw.decode("utf-8"), object_pairs_hook=W._pairs, parse_float=W._bad, parse_constant=W._bad, parse_int=W._int_form)
     except (ValueError, UnicodeDecodeError):
         return ("invalid", "not base64url of I-JSON")
-    if not (isinstance(t, dict) and set(t) == {"server", "node", "space", "secret"}): return ("invalid", "members")
+    if not (isinstance(t, dict) and set(t) == {"server", "node", "space", "secret", "keys"}): return ("invalid", "members")
     if P.jcs(t) != raw: return ("invalid", "not JCS")
     if not (isinstance(t["server"], str) and P.SERVER.fullmatch(t["server"])): return ("invalid", "server")
-    err = node_addr_verdict(t["node"])
+    err = node_addr_verdict(t["node"], key_only=True)
     if err: return ("invalid", f"node: {err}")
+    err = keys_verdict(t["keys"])
+    if err: return ("invalid", err)
     if not P._space(t["space"]) or t["space"].startswith("profile:"): return ("invalid", "space")
     try:
         if len(W.unb64(t["secret"])) != 32: return ("invalid", "secret")

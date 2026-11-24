@@ -72,6 +72,16 @@ fn relay_ok(url: &str) -> bool {
 /// Why a `NodeAddr` is not one (X10), or `None` if it is: a strict node id, at most 16 direct addresses
 /// and 16 relay URLs without repeats, and at least one of the two.
 pub fn node_addr_verdict(v: &Value) -> Option<&'static str> {
+    verdict(v, false)
+}
+
+/// A ticket's `NodeAddr` (round 33, G1): as [`node_addr_verdict`], but it may be the node id alone, which the
+/// dialer resolves through its own discovery.
+pub fn ticket_node_verdict(v: &Value) -> Option<&'static str> {
+    verdict(v, true)
+}
+
+fn verdict(v: &Value, key_only: bool) -> Option<&'static str> {
     let Value::Object(m) = v else {
         return Some("NodeAddr members");
     };
@@ -101,7 +111,7 @@ pub fn node_addr_verdict(v: &Value) -> Option<&'static str> {
         }
         any |= !list.is_empty();
     }
-    (!any).then_some("no address and no relay")
+    (!any && !key_only).then_some("no address and no relay")
 }
 
 fn name_static(name: &str) -> &'static str {

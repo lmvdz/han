@@ -40,10 +40,12 @@ def conn(node, call, space=None, who=None, nodes=None, kind=None):
     return c
 OPEN, MEMBER, SERVER, NO = {"allow": True, "tier": "open"}, {"allow": True, "tier": "member"}, {"allow": True, "tier": "server"}, {"allow": False}
 FILES["admit"] = {"name": "admit", "rules": ["N-02", "G-07", "X9", "X12", "Z7", "P-03"], "function": "admit(conn, spaces)",
-    "description": "the peer filter: any node may say hello; nothing else before it; a node that vouches for its hello actor is admitted as server (a server actor), or as member for a call on a space where the actor holds a role (round 32, Z7: judged per space), or for a call naming no space when the actor is an owner or member of a served space that isn't open-join, or for the append of a member.set (`conn.kind`) into an agent's or a service's profile space by the operator that profile names (`spaces[...].operator`, P-03); anyone else only for join, cancel, any call naming a space not held here (routing answers it), reads of public and profile spaces, and appends to open-join spaces; `expect` compares allow and tier (the reason is informative)",
+    "description": "the peer filter: any node may say hello, and before hello any node may enroll (an invited device registers its profile, round 33 G1); nothing else before hello; a node that vouches for its hello actor is admitted as server (a server actor), or as member for a call on a space where the actor holds a role (round 32, Z7: judged per space), or for a call naming no space when the actor is an owner or member of a served space that isn't open-join, or for the append of a member.set (`conn.kind`) into an agent's or a service's profile space by the operator that profile names (`spaces[...].operator`, P-03); anyone else only for join, cancel, any call naming a space not held here (routing answers it), reads of public and profile spaces, and appends to open-join spaces; `expect` compares allow and tier (the reason is informative)",
     "spaces": SPACES, "cases": [
     {"name": "hello from any node", "conn": conn(STRANGER, "hello"), "expect": OPEN},
     {"name": "join before hello (X12)", "conn": conn(STRANGER, "join", "team:a.example"), "expect": NO},
+    {"name": "enroll before hello (G1)", "conn": conn(STRANGER, "enroll", "team:a.example"), "expect": OPEN},
+    {"name": "enroll after hello: not a call of an authenticated connection (G1)", "conn": conn(BOB, "enroll", "team:a.example", B, [BOB]), "expect": NO},
     {"name": "read before hello", "conn": conn(ALICE, "read", "pub:a.example"), "expect": NO},
     {"name": "a member's device: any call", "conn": conn(ALICE, "append", "team:a.example", A, [ALICE]), "expect": MEMBER},
     {"name": "a member's device, a space not held here: open, routing answers (§4.1 step 2)", "conn": conn(ALICE, "watch", "other:a.example", A, [ALICE]), "expect": OPEN},
@@ -115,6 +117,7 @@ FILES["frames"] = {"name": "frames", "rules": ["G-07", "§2", "X18"],
         {"text": '{"args":{},"call":"read","id":1}', "expect": None, "note": "X18: any key order is accepted"},
         {"text": '{"id":1,"call":"join","args":{}}', "expect": None, "note": "join is a call of han/1"},
         {"text": '{"id":1,"call":"invite","args":{}}', "expect": None},
+        {"text": '{"id":1,"call":"enroll","args":{}}', "expect": None, "note": "enroll is a call of han/1 (round 33, G1)"},
         {"text": '{"id":-0,"call":"read","args":{}}', "expect": [0, True], "note": "X18: -0 is not I-JSON for HAN"},
         {"text": '{"id":1,"call":"read","args":{"after":-0}}', "expect": [0, True]},
         {"text": '{"id":1,"call":"read","args":{"after":0}}', "expect": None},
@@ -160,13 +163,17 @@ FILES["wellknown"] = {"name": "wellknown", "rules": ["§4.3", "N-01", "X10"],
         {"name": "a ServerName of 254 characters", "doc": wk(server=".".join(["a" * 63] * 3 + ["b" * 62])), "expect": "invalid"},
     ]}
 SECRET = W.b64(bytes(range(32)))
-TK = {"server": "a.example", "node": na(SRV), "space": "team:a.example", "secret": SECRET}
+TK = {"server": "a.example", "node": na(SRV), "space": "team:a.example", "secret": SECRET, "keys": [SK]}
 def ttext(t): return "han1" + W.b64(P.jcs(t))
-FILES["tickets"] = {"name": "tickets", "rules": ["N-03", "X13"],
-    "description": "a ticket is \"han1\" + base64url(JCS({server, node: NodeAddr, space, secret})), exactly; `server` is the ServerName to dial (X13); `expect` is the parsed ticket or \"invalid\"",
+FILES["tickets"] = {"name": "tickets", "rules": ["N-03", "X13", "G1"],
+    "description": "a ticket is \"han1\" + base64url(JCS({server, node: NodeAddr, space, secret, keys})), exactly; `server` is the ServerName to dial (X13); `node` and `keys` (the home's receipt keys) are pinned by whoever holds the ticket, and `node` may be its key alone, resolved by the dialer's discovery (round 33, G1); `expect` is the parsed ticket or \"invalid\"",
     "cases": [
         {"name": "well formed", "text": ttext(TK), "expect": TK},
         {"name": "after a move: server names the new home, the space id the first", "text": ttext(dict(TK, server="b.example", node=na(SRVB))), "expect": dict(TK, server="b.example", node=na(SRVB))},
+        {"name": "a key-only node (G1)", "text": ttext(dict(TK, node=na(SRV, addrs=(), relays=()))), "expect": dict(TK, node=na(SRV, addrs=(), relays=()))},
+        {"name": "round 32's ticket, no keys", "text": ttext({k: v for k, v in TK.items() if k != "keys"}), "expect": "invalid"},
+        {"name": "no key", "text": ttext(dict(TK, keys=[])), "expect": "invalid"},
+        {"name": "a key that is no curve point", "text": ttext(dict(TK, keys=[dict(SK, publicKey=W.b64((2).to_bytes(32, "little")))])), "expect": "invalid"},
         {"name": "round 30's ticket, no server", "text": ttext({"node": SRV.pub, "space": "team:a.example", "secret": SECRET}), "expect": "invalid"},
         {"name": "not JCS (members out of order)", "text": "han1" + W.b64(json.dumps(TK, separators=(",", ":")).encode()), "expect": "invalid"},
         {"name": "padded base64url", "text": ttext(TK) + "=", "expect": "invalid"},
@@ -184,10 +191,10 @@ NODES = [SRV.pub]
 msg = ("han-hello-v2\n" + CH + "\n" + "a.example" + "\n" + SRV.pub).encode()
 EVIL = key("attacker")
 FILES["control"] = {"name": "control", "rules": ["G-07", "G-08", "N-03", "Z4", "SR-13"],
-    "description": "the client's checks before it says hello: a ticket's or a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
+    "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
     "dials": [
-        {"name": "a ticket's node listed in the server's well-known", "server": "a.example", "node": SRV.pub, "wellknown": wk(), "expect": "ok"},
-        {"name": "a crafted ticket: an attacker's node for the victim's home (K1)", "server": "a.example", "node": EVIL.pub, "wellknown": wk(), "expect": "abort"},
+        {"name": "a hint's node listed in the server's well-known", "server": "a.example", "node": SRV.pub, "wellknown": wk(), "expect": "ok"},
+        {"name": "a crafted hint: an attacker's node for the victim's home (K1)", "server": "a.example", "node": EVIL.pub, "wellknown": wk(), "expect": "abort"},
         {"name": "a well-known that names another server", "server": "a.example", "node": SRV.pub, "wellknown": wk(server="b.example"), "expect": "abort"},
         {"name": "a malformed well-known", "server": "a.example", "node": SRV.pub, "wellknown": wk(sequencer=[]), "expect": "abort"},
         {"name": "after a move: the new home's node, listed by the new home", "server": "b.example", "node": SRVB.pub, "wellknown": wk(server="b.example", sequencer=[na(SRVB)]), "expect": "ok"},
