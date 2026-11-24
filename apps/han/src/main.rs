@@ -64,6 +64,10 @@ enum Cmd {
     Device(han_faces::device::DeviceArgs),
     /// List the entries signed here and their way to the home, or retry a failed one, through the running node.
     Outbox(han_faces::outbox::OutboxArgs),
+    /// List the people your trust book knows, or put someone at a level, through the running node.
+    Contacts(han_faces::contacts::ContactsArgs),
+    /// Send requests to other people's nodes, read what arrived, accept, decline or reply, through the running node.
+    Talk(han_faces::talk::TalkArgs),
     /// Run a home: the sequencer of one server on a QUIC endpoint.
     #[command(args_conflicts_with_subcommands = true)]
     Seq(Box<seq::SeqArgs>),
@@ -146,6 +150,8 @@ async fn run(cli: Cli) {
         Cmd::Task(a) => han_faces::task::run(a).await,
         Cmd::Device(a) => han_faces::device::run(a).await,
         Cmd::Outbox(a) => han_faces::outbox::run(a).await,
+        Cmd::Contacts(a) => han_faces::contacts::run(a).await,
+        Cmd::Talk(a) => han_faces::talk::run(a).await,
         Cmd::Seq(a) => seq::run(*a).await,
         Cmd::Ticket(a) => seq::ticket(&a),
         Cmd::Dial(a) => dial::run(a).await,

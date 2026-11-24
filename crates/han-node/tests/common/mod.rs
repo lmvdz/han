@@ -29,6 +29,8 @@ pub fn pubkey(n: u8) -> String {
 
 pub struct World {
     pub net: MemNetwork,
+    /// The nodes' `han-talk/1` side: the same node ids on a network of their own.
+    pub talk_net: MemNetwork,
     pub clock: Arc<TestClock>,
     pub home: Arc<Home>,
     pub keys: Arc<StaticKeys>,
@@ -104,6 +106,7 @@ impl World {
         World {
             fetcher,
             net,
+            talk_net: MemNetwork::default(),
             clock,
             home,
             keys,
@@ -165,6 +168,7 @@ impl World {
             keys: Arc::new(store),
             server_keys: self.keys.clone(),
             supervisor,
+            talk: Some(MemTransport::new(&self.talk_net, &pubkey(n))),
         })
         .unwrap()
     }

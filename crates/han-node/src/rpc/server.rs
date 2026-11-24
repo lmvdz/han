@@ -14,7 +14,10 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{ErrorObject, Message, code, local_name, read_line};
-use crate::api::{Command, ConnectionClass, NodeApi, NodeError, Query};
+use crate::api::{
+    Command, ConnectionClass, NodeApi, NodeError, PasskeyAssertion, PasskeyRequest, PasskeyUnlock,
+    Query,
+};
 
 /// A listening node API. Dropping it stops accepting, closes the connections that are open and ends their
 /// views.
@@ -272,6 +275,8 @@ struct Lock {
     pending: AtomicBool,
     /// Spacing after refused unlocks on this connection.
     backoff: Mutex<crate::presence::Backoff>,
+    /// The passkey request this connection was given, the only one it may answer (P-18).
+    passkey_pending: Mutex<Option<String>>,
 }
 
 impl Lock {
@@ -281,6 +286,7 @@ impl Lock {
             until: Mutex::default(),
             pending: AtomicBool::new(false),
             backoff: Mutex::default(),
+            passkey_pending: Mutex::default(),
         }
     }
 
@@ -327,11 +333,13 @@ fn describe_peer(conn: &Stream) -> Option<String> {
     Some(format!("process {pid}"))
 }
 
-/// One `unlock` request on a face connection.
+/// One `unlock` request on a face connection. On a passkey node, `answer` is the `passkey` member of the
+/// request: none asks for what the passkey must sign; one answers the request this connection was given.
 async fn unlock(
     api: Arc<dyn NodeApi>,
     lock: Arc<Lock>,
     client: Option<String>,
+    answer: Option<PasskeyAssertion>,
 ) -> Result<Value, ErrorObject> {
     let reply = |window: Duration| Ok(json!({ "window_ms": window.as_millis() as u64 }));
     // already unlocked: nothing to ask
@@ -351,17 +359,74 @@ async fn unlock(
     if let Some(wait) = wait {
         return Err(ErrorObject::node(&crate::presence::spaced_out(wait)));
     }
+    if api.passkey_presence() {
+        return passkey_unlock(api, &lock, answer).await.map(|w| match w {
+            Ok(window) => reply_window(&lock, window),
+            Err(request) => json!({ "passkey": request }),
+        });
+    }
     match api.confirm_unlock(client).await {
         Ok(window) => {
             lock.backoff
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .allowed();
-            *lock.until.lock().unwrap_or_else(|e| e.into_inner()) = Some({
-                let (mono, wall) = lock.clock.now();
-                (mono + window, wall + window)
-            });
-            reply(window)
+            Ok(reply_window(&lock, window))
+        }
+        Err(e) => {
+            if matches!(e, NodeError::Denied { .. }) {
+                lock.backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .refused();
+            }
+            Err(ErrorObject::node(&e))
+        }
+    }
+}
+
+/// Opens `lock` for `window` and says so.
+fn reply_window(lock: &Lock, window: Duration) -> Value {
+    *lock.until.lock().unwrap_or_else(|e| e.into_inner()) = Some({
+        let (mono, wall) = lock.clock.now();
+        (mono + window, wall + window)
+    });
+    json!({ "window_ms": window.as_millis() as u64 })
+}
+
+/// The passkey step of an unlock: `Ok(Ok(window))` once the assertion checks, `Ok(Err(request))` when the
+/// passkey must sign first. An answer must answer this connection's own request.
+async fn passkey_unlock(
+    api: Arc<dyn NodeApi>,
+    lock: &Lock,
+    answer: Option<PasskeyAssertion>,
+) -> Result<Result<Duration, PasskeyRequest>, ErrorObject> {
+    let slot = || {
+        lock.passkey_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    if let Some(a) = &answer {
+        let mine = slot().take();
+        if mine.as_deref() != Some(a.pending.as_str()) {
+            let e = NodeError::denied(format!(
+                "{}the passkey answered a request this connection was not given",
+                crate::presence::NOT_UNLOCKED
+            ));
+            return Err(ErrorObject::node(&e));
+        }
+    }
+    match api.passkey_unlock(answer).await {
+        Ok(PasskeyUnlock::Request(r)) => {
+            *slot() = Some(r.pending.clone());
+            Ok(Err(r))
+        }
+        Ok(PasskeyUnlock::Unlocked(window)) => {
+            lock.backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allowed();
+            Ok(Ok(window))
         }
         Err(e) => {
             if matches!(e, NodeError::Denied { .. }) {
@@ -463,6 +528,18 @@ async fn connection(
                 let _ = out.send(respond(&id, Err(ErrorObject::node(&e))));
             }
             Some("unlock") => {
+                let answer = match params.get("passkey") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(p) => serde_json::from_value::<PasskeyAssertion>(p.clone()).map(Some),
+                };
+                let answer = match answer {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let e = NodeError::invalid(format!("unlock: bad passkey answer: {e}"));
+                        let _ = out.send(respond(&id, Err(ErrorObject::node(&e))));
+                        continue;
+                    }
+                };
                 let (api, out, lock, client) = (
                     Arc::clone(&api),
                     out.clone(),
@@ -470,7 +547,7 @@ async fn connection(
                     client.clone(),
                 );
                 calls.spawn(async move {
-                    let _ = out.send(respond(&id, unlock(api, lock, client).await));
+                    let _ = out.send(respond(&id, unlock(api, lock, client, answer).await));
                 });
             }
             Some("view") => match (id.as_u64(), serde_json::from_value::<Query>(params)) {

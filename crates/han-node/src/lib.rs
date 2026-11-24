@@ -36,6 +36,8 @@ pub mod supervisor;
 #[cfg(feature = "runtime")]
 mod sync;
 #[cfg(feature = "runtime")]
+mod talk;
+#[cfg(feature = "runtime")]
 pub mod timeline;
 #[cfg(feature = "runtime")]
 pub mod views;
@@ -44,3 +46,5 @@ pub mod views;
 pub use node::{Freshness, Node, NodeConfig, NodeParts};
 #[cfg(feature = "runtime")]
 pub use sync::{ServerKeys, StaticKeys, WellKnownKeys};
+#[cfg(feature = "runtime")]
+pub use talk::MAX_TALK_ITEMS;

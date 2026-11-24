@@ -52,13 +52,23 @@ impl RpcClient {
     }
 
     /// Asks the device to confirm a person for this connection, and returns how long the unlock lasts. The
-    /// answer comes when the person has answered the device's prompt.
+    /// answer comes when the person has answered the device's prompt. On a passkey node (P-18) there is no
+    /// prompt: the answer is `presence_required` carrying what the passkey must sign, for
+    /// [`RpcClient::unlock_with_passkey`].
     pub async fn unlock(&self) -> Result<std::time::Duration, NodeError> {
         let v = self.request("unlock", Value::Null).await?;
-        let ms = v["window_ms"]
-            .as_u64()
-            .ok_or_else(|| NodeError::unavailable("rpc: bad unlock result"))?;
-        Ok(std::time::Duration::from_millis(ms))
+        unlock_result(v)
+    }
+
+    /// Answers this connection's passkey unlock request with the person's assertion (P-18, SR-108).
+    pub async fn unlock_with_passkey(
+        &self,
+        answer: &crate::api::PasskeyAssertion,
+    ) -> Result<std::time::Duration, NodeError> {
+        let v = self
+            .request("unlock", serde_json::json!({ "passkey": answer }))
+            .await?;
+        unlock_result(v)
     }
 
     async fn open(endpoint: &str, unlocks: bool) -> io::Result<RpcClient> {
@@ -196,11 +206,15 @@ impl NodeApi for RpcClient {
             let params =
                 serde_json::to_value(&cmd).map_err(|e| NodeError::invalid(e.to_string()))?;
             let mut result = self.request("call", params.clone()).await;
-            if self.unlocks && matches!(result, Err(NodeError::PresenceRequired { .. })) {
+            let prompt = |r: &Result<Value, NodeError>| {
+                matches!(r, Err(NodeError::PresenceRequired { passkey: None, .. }))
+            };
+            // a passkey request is the person's to answer in a face: it is returned, never unlocked here
+            if self.unlocks && prompt(&result) {
                 let _one = self.unlocking.lock().await;
                 // another call may have unlocked the connection while this one waited
                 result = self.request("call", params.clone()).await;
-                if matches!(result, Err(NodeError::PresenceRequired { .. })) {
+                if prompt(&result) {
                     self.unlock().await?;
                     result = self.request("call", params).await;
                 }
@@ -237,4 +251,20 @@ impl NodeApi for RpcClient {
             subs: Arc::clone(&self.subs),
         })
     }
+}
+
+/// An `unlock` result: the window, or on a passkey node what the passkey must sign (`presence_required`).
+fn unlock_result(v: Value) -> Result<std::time::Duration, NodeError> {
+    if let Some(request) = v.get("passkey") {
+        let request = serde_json::from_value(request.clone())
+            .map_err(|e| NodeError::unavailable(format!("rpc: bad unlock result: {e}")))?;
+        return Err(NodeError::passkey_required(
+            "this node takes passkey presence: confirm with your passkey in a face",
+            request,
+        ));
+    }
+    let ms = v["window_ms"]
+        .as_u64()
+        .ok_or_else(|| NodeError::unavailable("rpc: bad unlock result"))?;
+    Ok(std::time::Duration::from_millis(ms))
 }

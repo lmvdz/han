@@ -41,7 +41,7 @@ key cannot produce one.
 
 ## Node (SR-106, SR-108)
 
-Decided here; the pure parts are built (`han-presence::passkey`), the node wiring is **open** (see Status).
+Built: `han-presence::passkey` (pure) and the `han-node` wiring below (`crates/han-node/src/passkey_flow.rs`).
 
 - `han-presence` gains a **passkey backend** (`presence.backend = passkey`): no operating-system prompt. For an approval the
   node builds the unsigned entry, computes its challenge (one per valid passkey: the challenge binds which passkey signs)
@@ -68,11 +68,31 @@ Decided here; the pure parts are built (`han-presence::passkey`), the node wirin
 - Rust: `crates/han-core` (`policy::presence`, `p256` 0.14; Log: passkey keys in `Entry::validate`),
   `crates/han-seq` (pinned views carry passkey fields; a passkey is no node id and signs no entry),
   `crates/han-presence` (`passkey`: challenge, embed with low-S normalization, unlock challenge, pending store;
-  `BackendChoice::Passkey`).
+  `BackendChoice::Passkey`), `crates/han-node` (`passkey_flow.rs`; `NodeError::PresenceRequired.passkey`,
+  `PasskeyRequest`, `PasskeyOption`, `PasskeyAssertion`; commands `PresenceAnswer` and `PasskeyAdd`;
+  `NodeApi::passkey_presence`/`passkey_unlock`; `unlock {passkey}` in `rpc/server.rs`;
+  `RpcClient::unlock_with_passkey`; `tests/passkey.rs`).
+
+## The node API for a web face
+
+1. A command that needs the person (on a `passkey` node: `EffectApprove`, `MemberSet` except leaving, `PolicySet`, device
+   and key changes, `PasskeyAdd`) fails with `presence_required` whose `passkey` member is a `PasskeyRequest`
+   `{pending, rp_id, options: [{key_id, credential_id, challenge}], summary}` (byte strings base64url; `challenge` is
+   32 bytes). Nothing is signed yet.
+2. The face shows `summary` (and the plan it fetched, P-08) and calls `navigator.credentials.get({publicKey: {challenge:
+   b64u(option.challenge), rpId: rp_id, allowCredentials: [{type: "public-key", id: b64u(option.credential_id)}],
+   userVerification: "required"}})` for the option of a passkey it holds.
+3. It sends `call(PresenceAnswer {pending, key_id, authenticator_data, client_data_json, signature})` with the
+   response's three byte strings base64url (signature as given, DER; the node makes it low-S). The answer is the
+   entry's (`Receipt`, `Queued`, or the home's refusal). A request is answered once, within the presence timeout.
+4. `PasskeyAdd {key_id, public_key, credential_id, rp_id}` registers a credential from `navigator.credentials.create`
+   (`public_key`: the uncompressed P-256 point, 65 bytes); its request is signed by the new credential itself while the
+   profile has no valid passkey, else by an existing one.
+5. Face unlock (SR-108): JSON-RPC `unlock` with no params returns `{passkey: PasskeyRequest}`; the face answers on the
+   **same connection** with `unlock {passkey: PasskeyAssertion}` and gets `{window_ms}`.
 
 ## Status
 
-Open: the `han-node` wiring (the `PresenceAnswer` and `PasskeyAdd` commands, the passkey request on `presence_required`,
-the passkey unlock in `rpc/server.rs`, and its integration test). Until it lands, a node on the `passkey` backend refuses
-approvals and unlocks (fails closed), and a passkey-bound person's approvals and governance can only be made by a client
-that builds the entry with `han-presence::passkey`.
+Open: a web face that drives these calls; `han node presence --backend passkey` needs no code beyond the parsed
+setting. On the passkey backend a governing face command is unlocked by one passkey touch and its log entry asks for a
+second (per entry); merging the two is left for later.

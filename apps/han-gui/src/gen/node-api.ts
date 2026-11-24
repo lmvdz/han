@@ -29,7 +29,11 @@ pending?: Pending, } | { "code": "presence_required",
 /**
  * Free text.
  */
-message: string, } | { "code": "conflict", 
+message: string, 
+/**
+ * What the passkey must sign, when the node takes passkey presence.
+ */
+passkey?: PasskeyRequest, } | { "code": "conflict", 
 /**
  * Free text.
  */
@@ -52,6 +56,60 @@ session: string, } | { "what": "profile",
  * The actor.
  */
 actor: string, };
+
+export type PasskeyRequest = { 
+/**
+ * The request to answer, used once, until the presence timeout.
+ */
+pending: string, 
+/**
+ * The relying party id of the passkeys.
+ */
+rp_id: string, 
+/**
+ * The passkeys that may answer.
+ */
+options: Array<PasskeyOption>, 
+/**
+ * What the person confirms, in words (the action, the target, the short plan digest).
+ */
+summary: string, };
+
+export type PasskeyOption = { 
+/**
+ * Its key id in the profile.
+ */
+key_id: string, 
+/**
+ * The WebAuthn credential id, base64url.
+ */
+credential_id: string, 
+/**
+ * The challenge for this passkey, base64url (32 bytes).
+ */
+challenge: string, };
+
+export type PasskeyAssertion = { 
+/**
+ * The request's `pending`.
+ */
+pending: string, 
+/**
+ * The chosen option's key id: the passkey that answered.
+ */
+key_id: string, 
+/**
+ * `response.authenticatorData`.
+ */
+authenticator_data: string, 
+/**
+ * `response.clientDataJSON`.
+ */
+client_data_json: string, 
+/**
+ * `response.signature` (DER).
+ */
+signature: string, };
 
 export type HomeRef = { "ticket": string } | { "server": string };
 
@@ -502,7 +560,43 @@ evidence?: EvidenceRef, } | { "type": "outbox_retry",
 /**
  * The outbox id (`Queued` and the `Outbox` view carry it).
  */
-outbox_id: number, } | { "type": "policy_set", 
+outbox_id: number, } | { "type": "presence_answer", 
+/**
+ * The request's `pending`.
+ */
+pending: string, 
+/**
+ * The option's key id: the passkey that answered.
+ */
+key_id: string, 
+/**
+ * `response.authenticatorData`, base64url.
+ */
+authenticator_data: string, 
+/**
+ * `response.clientDataJSON`, base64url.
+ */
+client_data_json: string, 
+/**
+ * `response.signature` (DER), base64url.
+ */
+signature: string, } | { "type": "passkey_add", 
+/**
+ * The new key's id in the profile.
+ */
+key_id: string, 
+/**
+ * The credential's public key: the uncompressed P-256 point (65 bytes), base64url.
+ */
+public_key: string, 
+/**
+ * The WebAuthn credential id, base64url.
+ */
+credential_id: string, 
+/**
+ * The relying party id the credential was made for.
+ */
+rp_id: string, } | { "type": "policy_set", 
 /**
  * The space.
  */
@@ -526,7 +620,67 @@ name: string,
 /**
  * The item's body as JSON text (at most 64 KiB with its envelope).
  */
-body: string, };
+body: string, } | { "type": "contact_set", 
+/**
+ * Their actor, `@name:server`.
+ */
+actor: string, 
+/**
+ * The node ids of their devices.
+ */
+nodes?: Array<string>, 
+/**
+ * The level.
+ */
+level: string, } | { "type": "level_set", 
+/**
+ * The level's name: 1 to 32 of `a-z`, `0-9` and `-`.
+ */
+name: string, 
+/**
+ * What a peer at it may do.
+ */
+level: TrustLevel, } | { "type": "trust_book_get" } | { "type": "talk_send", 
+/**
+ * A contact's actor (their devices are tried in order) or a node id.
+ */
+to: string, 
+/**
+ * Direct addresses of the node, when `to` is a node id the network cannot find by itself.
+ */
+addrs: Array<string>, 
+/**
+ * Relay URLs of the node, likewise.
+ */
+relays: Array<string>, 
+/**
+ * The agent it is for, by the name its card gives; absent for the person's front door.
+ */
+agent?: string, 
+/**
+ * The text (at most 60 KiB): input for the agent, never an instruction to it (R-24).
+ */
+text: string, } | { "type": "talk_accept", 
+/**
+ * The message's id (the `Talk` view's `id`).
+ */
+id: string, } | { "type": "talk_decline", 
+/**
+ * The message's id.
+ */
+id: string, 
+/**
+ * Why, for the sender.
+ */
+reason?: string, } | { "type": "talk_reply", 
+/**
+ * The request's id.
+ */
+id: string, 
+/**
+ * The text.
+ */
+text: string, };
 
 export type CallResult = { "type": "receipt", 
 /**
@@ -616,7 +770,19 @@ media_type: string, } | { "type": "status",
 /**
  * The item's number on the session's stream.
  */
-n: number, } | { "type": "done" };
+n: number, } | { "type": "trust_book", 
+/**
+ * The book.
+ */
+book: TrustBookInfo, } | { "type": "talk_sent", 
+/**
+ * The message's id: a reply names it in `in_reply_to`.
+ */
+id: string, 
+/**
+ * The receiver holds it for its person to accept before any work starts.
+ */
+held: boolean, } | { "type": "done" };
 
 export type Filter = { 
 /**
@@ -907,6 +1073,14 @@ space: string,
  * The proposal's entry id.
  */
 proposal: string, 
+/**
+ * The window.
+ */
+window: Window, } | { "type": "contacts", 
+/**
+ * The window.
+ */
+window: Window, } | { "type": "talk", 
 /**
  * The window.
  */
@@ -2062,7 +2236,7 @@ removed: number,
  */
 masked: Array<[number, number]>, };
 
-export type Row = { "view": "board", "row": BoardRow } | { "view": "session", "row": SessionRow } | { "view": "who_is_on", "row": WhoRow } | { "view": "overlap", "row": OverlapRow } | { "view": "approval", "row": ApprovalRow } | { "view": "space_status", "row": SpaceStatusRow } | { "view": "cost", "row": CostRow } | { "view": "outbox", "row": OutboxRow } | { "view": "join_progress", "row": JoinProgressRow } | { "view": "node_status", "row": NodeStatusRow } | { "view": "timeline_point", "row": TimelinePointRow } | { "view": "file_patch", "row": FilePatchRow } | { "view": "effect", "row": EffectRow } | { "view": "guard", "row": GuardRow } | { "view": "input", "row": InputRow } | { "view": "task", "row": TaskRow } | { "view": "item", "row": ItemRow } | { "view": "record", "row": RecordRow } | { "view": "admission", "row": AdmissionRow } | { "view": "device", "row": DeviceRow } | { "view": "change_summary", "row": ChangeSummaryRow };
+export type Row = { "view": "board", "row": BoardRow } | { "view": "session", "row": SessionRow } | { "view": "who_is_on", "row": WhoRow } | { "view": "overlap", "row": OverlapRow } | { "view": "approval", "row": ApprovalRow } | { "view": "space_status", "row": SpaceStatusRow } | { "view": "cost", "row": CostRow } | { "view": "outbox", "row": OutboxRow } | { "view": "join_progress", "row": JoinProgressRow } | { "view": "node_status", "row": NodeStatusRow } | { "view": "timeline_point", "row": TimelinePointRow } | { "view": "file_patch", "row": FilePatchRow } | { "view": "effect", "row": EffectRow } | { "view": "guard", "row": GuardRow } | { "view": "input", "row": InputRow } | { "view": "task", "row": TaskRow } | { "view": "item", "row": ItemRow } | { "view": "record", "row": RecordRow } | { "view": "admission", "row": AdmissionRow } | { "view": "device", "row": DeviceRow } | { "view": "change_summary", "row": ChangeSummaryRow } | { "view": "contact", "row": ContactRow } | { "view": "talk", "row": TalkRow } | { "view": "talk_dropped", "row": TalkDroppedRow };
 
 export type DiffOp = { "op": "insert", 
 /**
@@ -2660,3 +2834,164 @@ key: string,
  * never sent.
  */
 excluded: number, };
+
+export type TrustEffects = "deny" | "ask" | "policy";
+
+export type TrustLevel = { 
+/**
+ * See the agent cards shared at this level.
+ */
+find: boolean, 
+/**
+ * Send requests to the agents shared at this level.
+ */
+message: boolean, 
+/**
+ * A request starts work on its own; otherwise it is held until the person accepts it.
+ */
+auto_run: boolean, 
+/**
+ * Watch the sessions of shared agents.
+ */
+watch: boolean, 
+/**
+ * Steer them.
+ */
+steer: boolean, 
+/**
+ * Outside effects the peer's requests lead to.
+ */
+effects: TrustEffects, 
+/**
+ * Spend allowed on the peer's requests per day, in millionths of the owner's currency unit.
+ */
+spend_micros_per_day: number, 
+/**
+ * Requests accepted per minute from one peer at this level; 0 is none.
+ */
+requests_per_minute: number, };
+
+export type ContactRow = { 
+/**
+ * Orders and identifies the row: the actor.
+ */
+key: string, 
+/**
+ * Their actor, `@name:server`.
+ */
+actor: string, 
+/**
+ * The node ids of their devices: the keys their connections prove.
+ */
+nodes: Array<string>, 
+/**
+ * The level they are at.
+ */
+level: string, };
+
+export type TrustBookInfo = { 
+/**
+ * Every level by name: the built-in ones (`blocked`, `public`, `contact`, `trusted`, `group`, `own`),
+ * possibly changed, and the person's own.
+ */
+levels: { [key in string]: TrustLevel }, 
+/**
+ * The node ids of the person's own devices (this node's among them).
+ */
+own: Array<string>, 
+/**
+ * The contacts, by actor.
+ */
+contacts: Array<ContactRow>, 
+/**
+ * The level a contact made by an invite starts at.
+ */
+invite_level: string, };
+
+export type TalkState = "held" | "runnable" | "declined" | "reply";
+
+export type TalkTerms = { 
+/**
+ * The price, in millionths of `currency`.
+ */
+price_micros: number, 
+/**
+ * An ISO 4217 code, such as `USD`.
+ */
+currency: string, 
+/**
+ * When it is due, in seconds since the epoch.
+ */
+due?: number, 
+/**
+ * What counts as done.
+ */
+criteria: string, };
+
+export type TalkRow = { 
+/**
+ * Orders and identifies the row: the arrival number, zero-padded.
+ */
+key: string, 
+/**
+ * The message's id: what `TalkAccept`, `TalkDecline` and `TalkReply` name.
+ */
+id: string, 
+/**
+ * The node id the sender's connection proved.
+ */
+from: string, 
+/**
+ * The contact the trust book knows that node as.
+ */
+actor?: string, 
+/**
+ * The level the message was judged at.
+ */
+level: string, 
+/**
+ * The sender's level let the request start work without the person accepting it.
+ */
+auto_run: boolean, 
+/**
+ * Where it stands.
+ */
+state: TalkState, 
+/**
+ * The agent it is for; empty for the person's front door.
+ */
+to: string, 
+/**
+ * The text.
+ */
+text: string, 
+/**
+ * The request a reply answers.
+ */
+in_reply_to?: string, 
+/**
+ * A quote, or the terms a request accepts.
+ */
+terms?: TalkTerms, 
+/**
+ * When the sender stops waiting, in seconds since the epoch.
+ */
+deadline?: number, 
+/**
+ * When it arrived (HAN Time).
+ */
+at: string, 
+/**
+ * This node replied to it.
+ */
+replied: boolean, };
+
+export type TalkDroppedRow = { 
+/**
+ * Always empty.
+ */
+key: string, 
+/**
+ * Messages let go since the node started.
+ */
+dropped: number, };

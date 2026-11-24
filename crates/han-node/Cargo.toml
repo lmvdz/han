@@ -15,7 +15,9 @@ runtime = [
     "dep:han-net",
     "dep:han-presence",
     "dep:han-seq",
+    "dep:han-talk",
     "dep:han-timeline",
+    "dep:han-trust",
     "dep:keyring",
     "dep:rusqlite",
     "dep:rusqlite_migration",
@@ -42,7 +44,9 @@ han-core = { workspace = true, optional = true }
 han-net = { workspace = true, optional = true }
 han-presence = { path = "../han-presence", version = "0.1.0", optional = true }
 han-seq = { workspace = true, optional = true }
+han-talk = { path = "../han-talk", version = "0.1.0", optional = true }
 han-timeline = { path = "../han-timeline", version = "0.1.0", optional = true }
+han-trust = { path = "../han-trust", version = "0.1.0", optional = true }
 getrandom = { workspace = true, optional = true }
 keyring = { version = "4", optional = true }
 rusqlite = { workspace = true, optional = true }
@@ -62,6 +66,9 @@ han-tui = { path = "../../apps/han-tui", version = "0.1.0" }
 rusqlite.workspace = true
 proptest = "1"
 tokio = { workspace = true, features = ["test-util"] }
+# A software WebAuthn authenticator for the passkey tests (tests/passkey.rs).
+p256.workspace = true
+sha2.workspace = true
 
 [lints.rust]
 # Reading the process token calls the Win32 API and needs `unsafe`; `rpc/winsid.rs` is the only module that allows it.

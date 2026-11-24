@@ -170,6 +170,7 @@ impl World {
             keys: Arc::new(store),
             server_keys: self.keys.clone(),
             supervisor: Arc::new(NoSupervisor),
+            talk: None,
         })
         .unwrap()
     }

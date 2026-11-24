@@ -407,6 +407,7 @@ impl<T: Transport> Inner<T> {
         {
             self.engine().join_signal(space, actor);
             self.read_wanted_profiles(client, space);
+            self.contact_from_join(client, space, actor);
         }
     }
 

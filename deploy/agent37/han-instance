@@ -1,0 +1,9 @@
+#!/bin/sh
+# Entry point of a HAN instance. What the instance runs is written once by the orchestrator (`han cloud`) to
+# ~/.han/start on the persistent volume, so a restart or a wake from sleep runs it again. Without it the instance
+# idles until the orchestrator configures it over exec.
+mkdir -p "$HOME/.han"
+if [ -x "$HOME/.han/start" ]; then
+  "$HOME/.han/start" >> "$HOME/.han/start.log" 2>&1 &
+fi
+exec sleep infinity

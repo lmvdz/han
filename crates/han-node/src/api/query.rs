@@ -728,6 +728,20 @@ pub enum Query {
         #[serde(default)]
         window: Window,
     },
+    /// The contacts of the person's trust book, by actor; a contact made by an invite shows up as it is made.
+    Contacts {
+        /// The window.
+        #[serde(default)]
+        window: Window,
+    },
+    /// The messages other nodes sent to this one (`han-talk/1`), oldest first: held requests wait for the
+    /// person; runnable ones may be started by the agent they are for. The node keeps the last 1,000; a
+    /// `TalkDropped` row (key empty, first) counts the ones it let go.
+    Talk {
+        /// The window.
+        #[serde(default)]
+        window: Window,
+    },
 }
 
 impl Query {
@@ -762,7 +776,9 @@ impl Query {
             | Query::Guard { window, .. }
             | Query::Inputs { window, .. }
             | Query::Tasks { window, .. }
-            | Query::ChangeSet { window, .. } => window,
+            | Query::ChangeSet { window, .. }
+            | Query::Contacts { window }
+            | Query::Talk { window } => window,
         }
     }
 }

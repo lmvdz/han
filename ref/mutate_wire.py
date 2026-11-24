@@ -86,7 +86,7 @@ MUTATIONS = [  # (rule, description, exact text in wire.py, replacement); text a
     ("R-25", "a public key of the wrong length is accepted", '        if len(raw) != 32: return "publicKey length"\n        err = strict_key(raw)', '        err = strict_key(raw) if len(raw) == 32 else None'),    ("§3", "effect read of an unknown effect is empty", 'if effect not in view["effects"]: return "not_found", "no such effect"', 'pass'),
     ("§3", "a reader who may read nothing gets an empty read", 'if not self.readable_any(st, as_): return "not_found", None', 'pass'),
     ("§3", "a stranger's state is denied, not not_found", 'if self.readable_any(st, as_) else ("not_found", None)', 'if True else ("not_found", None)'),
-    ("H10", "state is not a call", '"read", "state", "subscribe"', '"read", "subscribe"'),
+    ("H10", "state is not a call", '"read", "state", "effectReady"', '"read", "effectReady"'),
     # round 23: byte-bounded pages (F3 c), read combinations and notices (F4), negative big integers (G-07 1a)
     ("F3 c", "state pages ignore the byte bound", '                if used + add > cap: closed = True; break', '                pass'),
     ("H3", "state pages cut only effects and tasks", 'paths = [p for p in PAGED if _has(view, p)]', 'paths = [p for p in ("effects", "tasks") if _has(view, p)]'),

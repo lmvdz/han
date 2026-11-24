@@ -32,6 +32,9 @@ use crate::sync::{LinkCmd, LinkHandle, ServerKeys, run_link};
 pub use crate::views::Freshness;
 use crate::views::{Engine, NodeInfo};
 
+#[path = "passkey_flow.rs"]
+mod passkey_flow;
+
 /// How a node is set up.
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -130,6 +133,10 @@ pub struct NodeParts<T: Transport> {
     pub server_keys: Arc<dyn ServerKeys>,
     /// What runs child roles.
     pub supervisor: Arc<dyn Supervisor>,
+    /// The same endpoint speaking `han-talk/1` (`IrohTransport::talk`; in tests, a node of a second network
+    /// with the same node id), for messages between people's nodes with no home in between. Absent, the node
+    /// keeps its trust book but sends and takes no messages.
+    pub talk: Option<T>,
 }
 
 pub(crate) struct Inner<T: Transport> {
@@ -165,6 +172,14 @@ pub(crate) struct Inner<T: Transport> {
     presence_live: bool,
     /// Root made this node headless: nobody sits at it, so it has no unlock and never approves.
     presence_headless: bool,
+    /// Entries and unlocks that wait for the person's passkey (P-18), each answered once.
+    passkeys: passkey_flow::Store,
+    /// Messages between people's nodes (`han-talk/1`), when the endpoint speaks it.
+    pub talk: Option<han_talk::Talk<T>>,
+    /// The person's trust book, as kept in `node.db` (`talk::BOOK_KEY`); han-talk judges by a copy of it.
+    pub book: Mutex<han_trust::TrustBook>,
+    /// Moves the messages han-talk takes into the `Talk` view.
+    talk_pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// The most a face may fetch or put of a blob through the node.
@@ -339,7 +354,7 @@ impl<T: Transport> Inner<T> {
     }
 
     /// The client of the link to `server`, waiting up to `wait` for the link to come up.
-    async fn client_for(
+    pub(crate) async fn client_for(
         &self,
         server: &str,
         wait: Duration,
@@ -577,6 +592,7 @@ impl<T: Transport> Node<T> {
             keys,
             server_keys,
             supervisor,
+            talk,
         } = parts;
         if !grammar::is_actor_id(&config.actor) {
             return Err(NodeError::invalid("the node's actor is not an ActorId"));
@@ -594,6 +610,11 @@ impl<T: Transport> Node<T> {
         if transport.node_id() != node_id {
             return Err(NodeError::invalid(
                 "the endpoint's node id is not the device key's public key (N-01)",
+            ));
+        }
+        if talk.as_ref().is_some_and(|t| t.node_id() != node_id) {
+            return Err(NodeError::invalid(
+                "the han-talk endpoint's node id is not the device key's public key (N-01)",
             ));
         }
         let db = match &config.data_dir {
@@ -656,6 +677,15 @@ impl<T: Transport> Node<T> {
         let pins = db.home_pins().map_err(unavailable)?;
         let timelines = Arc::new(crate::timeline::StreamTimelines::new());
         engine.set_timeline(timelines.clone());
+        let book = crate::talk::load_book(&db, &key.public_key().to_base64url())?;
+        engine.talk_change(|t| t.set_contacts(&book));
+        let (talk, inbox) = match talk {
+            Some(t) => {
+                let (talk, inbox) = han_talk::Talk::start(t, book.clone());
+                (Some(talk), Some(inbox))
+            }
+            None => (None, None),
+        };
         let inner = Arc::new(Inner {
             timelines,
             cfg: config,
@@ -679,6 +709,10 @@ impl<T: Transport> Node<T> {
             presence_settings,
             presence_live,
             presence_headless,
+            passkeys: passkey_flow::Store::default(),
+            talk,
+            book: Mutex::new(book),
+            talk_pump: Mutex::new(None),
         });
         let node = Node { inner };
         let pinned: Vec<HomeTicket> = node
@@ -695,6 +729,14 @@ impl<T: Transport> Node<T> {
         for f in &follows {
             node.inner.refresh_outbox(&f.space);
             node.ensure_link(&f.home, vec![f.home.node.clone()]);
+        }
+        if let Some(inbox) = inbox {
+            let pump = crate::talk::spawn_pump(Arc::downgrade(&node.inner), inbox);
+            *node
+                .inner
+                .talk_pump
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(pump);
         }
         let weak = Arc::downgrade(&node.inner);
         let every = node.inner.cfg.tick_every;
@@ -723,6 +765,15 @@ impl<T: Transport> Node<T> {
         if let Some(t) = self
             .inner
             .ticker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            t.abort();
+        }
+        if let Some(t) = self
+            .inner
+            .talk_pump
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
@@ -986,6 +1037,17 @@ impl<T: Transport> Node<T> {
         body: Value,
         content: Option<Value>,
     ) -> Result<CallResult, NodeError> {
+        // A passkey node: the person's approvals and governance carry their passkey's assertion (P-18).
+        if self.passkey_backend()
+            && passkey_flow::needs_presence(&self.inner.cfg.actor, kind, &body)
+        {
+            let ask = passkey_flow::Ask {
+                summary: format!("{kind} in {space}"),
+                subject: None,
+                new_key: None,
+            };
+            return self.passkey_begin(space, kind, body, content, ask).await;
+        }
         let inner = &self.inner;
         let seen = inner
             .engine()
@@ -1006,6 +1068,17 @@ impl<T: Transport> Node<T> {
             &inner.key,
         )
         .map_err(|e| NodeError::invalid(e.to_string()))?;
+        self.send_signed(space, entry, content).await
+    }
+
+    /// Queues a signed entry in the outbox and tries to send it (R-07: stored before the first send).
+    async fn send_signed(
+        &self,
+        space: &str,
+        entry: Value,
+        content: Option<Value>,
+    ) -> Result<CallResult, NodeError> {
+        let inner = &self.inner;
         let id = entry_id(&entry).map_err(|e| NodeError::invalid(e.to_string()))?;
         let row = inner
             .db
@@ -1135,6 +1208,13 @@ impl<T: Transport> Node<T> {
 
     /// An entry in this actor's profile space (`key.add`, `key.revoke`), which the device follows on demand.
     async fn profile_append(&self, kind: &str, body: Value) -> Result<CallResult, NodeError> {
+        let space = self.profile_space_ready().await?;
+        self.append(&space, kind, body, None).await
+    }
+
+    /// This actor's profile space, followed, once its records have arrived (an entry must say what it has
+    /// seen).
+    async fn profile_space_ready(&self) -> Result<String, NodeError> {
         let actor = self.inner.cfg.actor.clone();
         let space = format!("profile:{actor}");
         if !self.inner.engine().has_space(&space) {
@@ -1144,12 +1224,11 @@ impl<T: Transport> Node<T> {
                 .ok_or_else(|| NodeError::unavailable("no link to this actor's home"))?;
             self.follow(&home, vec![home.node.clone()], &space)?;
         }
-        // The profile's records must have arrived before an entry can say what it has seen.
         self.wait_engine(self.inner.cfg.connect_wait, |e| {
             (e.head(&space).unwrap_or(0) > 0).then_some(())
         })
         .await;
-        self.append(&space, kind, body, None).await
+        Ok(space)
     }
 
     /// The number the next item of a session's stream will carry.
@@ -1293,7 +1372,11 @@ impl<T: Transport> Node<T> {
                     let client = Client::connect(&inner.transport, &addr, &home.server, &trusted)
                         .await
                         .map_err(|e| map_net_error(&e))?;
-                    let enroll = [("space", space), ("secret", secret), ("actor", s(&inner.cfg.actor))];
+                    let enroll = [
+                        ("space", space),
+                        ("secret", secret),
+                        ("actor", s(&inner.cfg.actor)),
+                    ];
                     let done = client.call("enroll", args(enroll)).await;
                     client.close();
                     done.map_err(|e| map_net_error(&e))?;
@@ -1307,6 +1390,8 @@ impl<T: Transport> Node<T> {
                         .map_err(|e| map_net_error(&e))?;
                 }
                 self.follow(&home, trusted, &t.space)?;
+                // whoever invited this person: the space's owners become contacts once its records arrive
+                inner.contacts_from_owners(&t.space);
                 Ok(CallResult::Space { space: t.space })
             }
             Command::HomePin { ticket } => {
@@ -1923,6 +2008,29 @@ impl<T: Transport> Node<T> {
                     ));
                     content.insert("evidence".to_owned(), evidence_ref(&e.record));
                 }
+                // A passkey node: the person's passkey signs the exact entry, in a face (P-18).
+                if self.passkey_backend() {
+                    let short = &subject.digest[..subject.digest.len().min(12)];
+                    let summary = format!(
+                        "approve {} on {} (plan {short}) in {space}, proposed by {}",
+                        subject.action, subject.target, subject.requester
+                    );
+                    return self
+                        .passkey_begin(
+                            &space,
+                            "effect.approve",
+                            Value::Object(
+                                body.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            ),
+                            (!content.is_empty()).then_some(Value::Object(content)),
+                            passkey_flow::Ask {
+                                summary,
+                                subject: Some((proposal.clone(), subject.digest.clone())),
+                                new_key: None,
+                            },
+                        )
+                        .await;
+                }
                 // A person confirms on this device, out of band, before anything is signed (SR-106).
                 inner
                     .prompter
@@ -2217,6 +2325,48 @@ impl<T: Transport> Node<T> {
                 let n = self.publish_item(&space, &session, &name, body).await?;
                 Ok(CallResult::Status { n })
             }
+            Command::PresenceAnswer {
+                pending,
+                key_id,
+                authenticator_data,
+                client_data_json,
+                signature,
+            } => {
+                self.passkey_answer(crate::api::PasskeyAssertion {
+                    pending,
+                    key_id,
+                    authenticator_data,
+                    client_data_json,
+                    signature,
+                })
+                .await
+            }
+            Command::PasskeyAdd {
+                key_id,
+                public_key,
+                credential_id,
+                rp_id,
+            } => {
+                let space = self.profile_space_ready().await?;
+                let body = obj([
+                    ("keyId", s(&key_id)),
+                    ("publicKey", s(&public_key)),
+                    ("alg", s(han_core::policy::presence::PASSKEY_ALG)),
+                    ("credentialId", s(&credential_id)),
+                    ("rpId", s(&rp_id)),
+                ]);
+                let ask = passkey_flow::Ask {
+                    summary: format!("add the passkey {key_id} ({rp_id}) to your profile"),
+                    subject: None,
+                    new_key: Some(passkey_flow::Passkey {
+                        key_id,
+                        public_key,
+                        credential_id,
+                        rp_id,
+                    }),
+                };
+                self.passkey_begin(&space, "key.add", body, None, ask).await
+            }
             Command::OutboxRetry { outbox_id } => {
                 let info = inner
                     .db
@@ -2276,6 +2426,13 @@ impl<T: Transport> Node<T> {
                 )
                 .await
             }
+            cmd @ (Command::ContactSet { .. }
+            | Command::LevelSet { .. }
+            | Command::TrustBookGet
+            | Command::TalkSend { .. }
+            | Command::TalkAccept { .. }
+            | Command::TalkDecline { .. }
+            | Command::TalkReply { .. }) => inner.talk_execute(cmd).await,
         }
     }
 }
@@ -2324,6 +2481,17 @@ impl<T: Transport> NodeApi for Node<T> {
                 )
                 .await
         })
+    }
+
+    fn passkey_presence(&self) -> bool {
+        self.passkey_backend()
+    }
+
+    fn passkey_unlock(
+        &self,
+        answer: Option<crate::api::PasskeyAssertion>,
+    ) -> BoxFuture<'_, Result<crate::api::PasskeyUnlock, NodeError>> {
+        Box::pin(self.passkey_unlock_step(answer))
     }
 
     fn view(&self, query: Query) -> ViewStream {

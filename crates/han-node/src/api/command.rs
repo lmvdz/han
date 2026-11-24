@@ -439,6 +439,36 @@ pub enum Command {
         /// The outbox id (`Queued` and the `Outbox` view carry it).
         outbox_id: u64,
     },
+    /// Answers a `presence_required` that carried a passkey request (P-18): the WebAuthn assertion the face
+    /// got from `navigator.credentials.get` for one of the request's options. The node checks it against its
+    /// actor's profile as Policy will, makes the signature low-S, embeds it in the entry it built, signs and
+    /// appends. Each request is answered once. The answer is the entry's.
+    PresenceAnswer {
+        /// The request's `pending`.
+        pending: String,
+        /// The option's key id: the passkey that answered.
+        key_id: String,
+        /// `response.authenticatorData`, base64url.
+        authenticator_data: String,
+        /// `response.clientDataJSON`, base64url.
+        client_data_json: String,
+        /// `response.signature` (DER), base64url.
+        signature: String,
+    },
+    /// Adds a WebAuthn passkey to this actor's profile (`key.add` with `alg: "webauthn-es256"`, P-18), from
+    /// what `navigator.credentials.create` returned. It always needs the passkey: the answer is a
+    /// `presence_required` with a request that the new passkey itself (while the profile has no valid one) or
+    /// an existing valid passkey must sign.
+    PasskeyAdd {
+        /// The new key's id in the profile.
+        key_id: String,
+        /// The credential's public key: the uncompressed P-256 point (65 bytes), base64url.
+        public_key: String,
+        /// The WebAuthn credential id, base64url.
+        credential_id: String,
+        /// The relying party id the credential was made for.
+        rp_id: String,
+    },
     /// Replaces the space's policy (`policy.set`); an owner's command.
     PolicySet {
         /// The space.
@@ -457,6 +487,67 @@ pub enum Command {
         name: String,
         /// The item's body as JSON text (at most 64 KiB with its envelope).
         body: String,
+    },
+    /// Puts `actor` in the trust book at `level` (a level the book has). `nodes` are the node ids of their
+    /// devices, the keys their connections prove; absent, a known contact keeps theirs (a new one needs them).
+    ContactSet {
+        /// Their actor, `@name:server`.
+        actor: String,
+        /// The node ids of their devices.
+        #[serde(default)]
+        #[ts(optional)]
+        nodes: Option<Vec<String>>,
+        /// The level.
+        level: String,
+    },
+    /// Adds a level of the person's own to the trust book, or changes one (`blocked` allows nothing, always).
+    LevelSet {
+        /// The level's name: 1 to 32 of `a-z`, `0-9` and `-`.
+        name: String,
+        /// What a peer at it may do.
+        level: super::TrustLevel,
+    },
+    /// The trust book: levels, own devices, contacts and the level an invite gives.
+    TrustBookGet,
+    /// Sends a request to another person's node, with no home in between (`han-talk/1`). Their node judges it by
+    /// the level its book puts this node at: it refuses it (`denied`), holds it for the person, or lets the
+    /// addressed agent start on it.
+    TalkSend {
+        /// A contact's actor (their devices are tried in order) or a node id.
+        to: String,
+        /// Direct addresses of the node, when `to` is a node id the network cannot find by itself.
+        #[serde(default)]
+        addrs: Vec<String>,
+        /// Relay URLs of the node, likewise.
+        #[serde(default)]
+        relays: Vec<String>,
+        /// The agent it is for, by the name its card gives; absent for the person's front door.
+        #[serde(default)]
+        #[ts(optional)]
+        agent: Option<String>,
+        /// The text (at most 60 KiB): input for the agent, never an instruction to it (R-24).
+        text: String,
+    },
+    /// Accepts a held request: the agent it is for may start on it.
+    TalkAccept {
+        /// The message's id (the `Talk` view's `id`).
+        id: String,
+    },
+    /// Declines a held request: tells the sender with a reply `declined` (and the reason), then marks it.
+    TalkDecline {
+        /// The message's id.
+        id: String,
+        /// Why, for the sender.
+        #[serde(default)]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
+    /// Replies to a request that arrived.
+    TalkReply {
+        /// The request's id.
+        id: String,
+        /// The text.
+        text: String,
     },
 }
 
@@ -536,11 +627,20 @@ impl Command {
             | Command::EffectApprove { .. }
             | Command::EffectCancel { .. }
             | Command::OutboxRetry { .. }
+            // a passkey's answer, and a new passkey: only the person's face holds them
+            | Command::PresenceAnswer { .. }
+            | Command::PasskeyAdd { .. }
             | Command::PolicySet { .. }
             // Steering is a face command: `<endpoint>-host` signs as the node's actor, so a command there
             // could steer as the person. An agent's own in-process node (`ClassApi`) may send it, and the
             // policy decides (session rights, guarding).
-            | Command::SessionInput { .. } => CommandClass::Face,
+            | Command::SessionInput { .. }
+            // the person's trust: who may reach them and what a peer's request may start
+            | Command::ContactSet { .. }
+            | Command::LevelSet { .. }
+            | Command::TrustBookGet
+            | Command::TalkAccept { .. }
+            | Command::TalkDecline { .. } => CommandClass::Face,
             Command::TaskCreate { .. }
             | Command::TaskUpdate { .. }
             | Command::SessionOpen { .. }
@@ -548,7 +648,10 @@ impl Command {
             | Command::StatusPublish { .. }
             | Command::StreamPublish { .. }
             | Command::LeaseSet { .. }
-            | Command::EffectPropose { .. } => CommandClass::Agent,
+            | Command::EffectPropose { .. }
+            // people's agents collaborate: an agent asks another person's agent, and answers what it was asked
+            | Command::TalkSend { .. }
+            | Command::TalkReply { .. } => CommandClass::Agent,
             Command::EffectReady { .. }
             | Command::EffectClaim { .. }
             | Command::EffectOutcome { .. }
@@ -576,7 +679,10 @@ impl Command {
             | Command::DevicePair { .. }
             | Command::DeviceRevoke { .. }
             | Command::PolicySet { .. }
-            | Command::SessionInput { .. } => true,
+            | Command::SessionInput { .. }
+            // raising a peer's level lets their requests start work here on their own
+            | Command::ContactSet { .. }
+            | Command::LevelSet { .. } => true,
             // a home given by ticket is pinned (its node and receipt keys become the trust anchor of its
             // server), which is `HomePin` by another door
             Command::SpaceCreate { home, .. } | Command::SpaceFollow { home, .. } => {
@@ -604,8 +710,16 @@ impl Command {
             | Command::EffectOutcome { .. }
             | Command::RevertApprove { .. }
             | Command::ReviewApprove { .. }
+            // the person's passkey is the presence: it signs the entry's challenge (P-18), so no unlock is asked
+            | Command::PresenceAnswer { .. }
+            | Command::PasskeyAdd { .. }
             | Command::OutboxRetry { .. }
-            | Command::StreamPublish { .. } => false,
+            | Command::StreamPublish { .. }
+            | Command::TrustBookGet
+            | Command::TalkSend { .. }
+            | Command::TalkAccept { .. }
+            | Command::TalkDecline { .. }
+            | Command::TalkReply { .. } => false,
         }
     }
 
@@ -698,6 +812,18 @@ pub enum CallResult {
     Status {
         /// The item's number on the session's stream.
         n: u64,
+    },
+    /// The trust book (`TrustBookGet`).
+    TrustBook {
+        /// The book.
+        book: super::TrustBookInfo,
+    },
+    /// A message was sent (`TalkSend`, `TalkReply`), and what the receiver did with it.
+    TalkSent {
+        /// The message's id: a reply names it in `in_reply_to`.
+        id: String,
+        /// The receiver holds it for its person to accept before any work starts.
+        held: bool,
     },
     /// Done; nothing to return.
     Done,

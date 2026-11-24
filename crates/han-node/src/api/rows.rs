@@ -1166,6 +1166,12 @@ pub enum Row {
     Device(DeviceRow),
     /// The totals of a change set.
     ChangeSummary(ChangeSummaryRow),
+    /// A contact in the trust book.
+    Contact(super::ContactRow),
+    /// A message another node sent.
+    Talk(super::TalkRow),
+    /// How many messages the `Talk` view let go.
+    TalkDropped(super::TalkDroppedRow),
 }
 
 impl Row {
@@ -1193,6 +1199,9 @@ impl Row {
             Row::Admission(r) => &r.key,
             Row::Device(r) => &r.key,
             Row::ChangeSummary(r) => &r.key,
+            Row::Contact(r) => &r.key,
+            Row::Talk(r) => &r.key,
+            Row::TalkDropped(r) => &r.key,
         }
     }
 }

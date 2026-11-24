@@ -179,6 +179,10 @@ pub struct Engine {
     /// Sessions `(space, session)` whose live stream the node has asked the home for (and got its answer):
     /// from then on the items a session publishes come back to this node.
     watch_settled: BTreeSet<(String, String)>,
+    /// The messages other nodes sent and the trust book's contacts (the `Talk` and `Contacts` views).
+    talk: crate::talk::TalkBox,
+    /// Moves when `talk` changes.
+    talk_rev: u64,
 }
 
 /// The rows of a window, ordered by key, with where the window sits among all matching rows.
@@ -327,6 +331,8 @@ impl Engine {
             errors: VecDeque::new(),
             node_rev: 0,
             live_subs: 0,
+            talk: crate::talk::TalkBox::default(),
+            talk_rev: 0,
         }
     }
 
@@ -505,6 +511,33 @@ impl Engine {
     /// Whether `space` is projected.
     pub fn has_space(&self, space: &str) -> bool {
         self.spaces.contains_key(space)
+    }
+
+    /// The owners of a followed space, as its records say so far.
+    pub fn owners_of(&self, space: &str) -> Vec<String> {
+        self.spaces.get(space).map_or_else(Vec::new, |m| {
+            m.roles
+                .iter()
+                .filter(|(_, r)| **r == han_core::policy::Role::Owner)
+                .map(|(a, _)| a.clone())
+                .collect()
+        })
+    }
+
+    /// The messages other nodes sent, and the contacts.
+    pub(crate) fn talk(&self) -> &crate::talk::TalkBox {
+        &self.talk
+    }
+
+    /// Changes the messages or the contacts, and updates the views of them.
+    pub(crate) fn talk_change<R>(
+        &mut self,
+        change: impl FnOnce(&mut crate::talk::TalkBox) -> R,
+    ) -> R {
+        let r = change(&mut self.talk);
+        self.talk_rev += 1;
+        self.publish();
+        r
     }
 
     /// The home of `space`.
@@ -1026,6 +1059,8 @@ impl Engine {
                 .timeline
                 .change_set(space, proposal)
                 .map(|rows| Self::patch_rows(rows, 0)),
+            Query::Contacts { .. } => Ok(self.talk.contact_rows()),
+            Query::Talk { .. } => Ok(self.talk.rows()),
         }
     }
 
@@ -1062,6 +1097,8 @@ impl Engine {
             | Query::Outbox {
                 space: Some(space), ..
             } => one(space, &mut h),
+            // only the messages and the contacts
+            Query::Contacts { .. } | Query::Talk { .. } => self.talk_rev.hash(&mut h),
             _ => {
                 for (sp, m) in &self.spaces {
                     sp.hash(&mut h);

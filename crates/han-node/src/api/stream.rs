@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use futures_core::Stream;
 
-use super::{CallResult, Command, ConnectionClass, NodeError, Query, ViewEvent};
+use super::{
+    CallResult, Command, ConnectionClass, NodeError, PasskeyAssertion, PasskeyRequest, Query,
+    ViewEvent,
+};
 
 /// A boxed future, so [`NodeApi`] can be used as a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -39,6 +42,31 @@ pub trait NodeApi: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Duration, NodeError>> {
         Box::pin(async { Err(NodeError::unavailable("this node has no presence check")) })
     }
+
+    /// Whether this node takes passkey presence (P-18, `presence.backend = passkey`): an unlock is then a
+    /// passkey assertion ([`NodeApi::passkey_unlock`]) instead of an operating-system prompt.
+    fn passkey_presence(&self) -> bool {
+        false
+    }
+
+    /// A face unlock by passkey (SR-108 on the passkey backend). Without `answer` it answers what the passkey
+    /// must sign; with one, it checks the assertion against the actor's own profile and returns how long the
+    /// unlock lasts. The RPC server keeps the request and the window on one connection.
+    fn passkey_unlock(
+        &self,
+        _answer: Option<PasskeyAssertion>,
+    ) -> BoxFuture<'_, Result<PasskeyUnlock, NodeError>> {
+        Box::pin(async { Err(NodeError::unavailable("this node has no passkey presence")) })
+    }
+}
+
+/// One step of a passkey unlock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasskeyUnlock {
+    /// What the person's passkey must sign.
+    Request(PasskeyRequest),
+    /// The assertion checked: the unlock lasts this long.
+    Unlocked(Duration),
 }
 
 /// A role process's own node, as the role may use it: a host or an executor that runs its own node in process

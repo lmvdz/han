@@ -126,6 +126,7 @@ pub async fn start(
         keys: store,
         server_keys: Arc::new(WellKnownKeys::new(Fetcher::new())),
         supervisor: Arc::new(NoSupervisor),
+        talk: None,
     })?;
     match node
         .call(Command::SpaceFollow {

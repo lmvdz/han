@@ -16,12 +16,15 @@ mod preset;
 mod query;
 mod rows;
 mod stream;
+mod talk;
 
 pub use bindings::typescript;
 pub use command::{
     ApprovalEvidence, CallResult, Command, CommandClass, ConnectionClass, EvidenceRef, HomeRef,
 };
-pub use error::{APPROVAL_NOT_SIGNED, NodeError, Pending};
+pub use error::{
+    APPROVAL_NOT_SIGNED, NodeError, PasskeyAssertion, PasskeyOption, PasskeyRequest, Pending,
+};
 pub use items::{
     ActorKind, AdmissionRow, ChangeSummaryRow, DeviceRow, DeviceState, InputState, ItemBody,
     ItemRow, MessageRole, RecordRow, Span, ToolKind, ToolLocation, ToolStatus, ToolText,
@@ -42,7 +45,11 @@ pub use rows::{
     SpaceStatusRow, StateCounts, StatusBody, TaskBudget, TaskRow, Tests, TimelinePointRow, Tokens,
     TrustedSetup, ViewEvent, ViewMirror, WhoRow,
 };
-pub use stream::{BoxFuture, ClassApi, MAX_BACKLOG, NodeApi, ViewSink, ViewStream};
+pub use stream::{BoxFuture, ClassApi, MAX_BACKLOG, NodeApi, PasskeyUnlock, ViewSink, ViewStream};
+pub use talk::{
+    ContactRow, TalkDroppedRow, TalkRow, TalkState, TalkTerms, TrustBookInfo, TrustEffects,
+    TrustLevel,
+};
 
 /// The default size of a window.
 pub const DEFAULT_LIMIT: u32 = 200;

@@ -343,6 +343,8 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = IrohOptions::new(seed);
     opts.bind = args.bind;
     opts.relay = relay_choice(&args.relay);
+    // People's nodes talk directly (`han-talk/1`) on the same endpoint, with no home in between.
+    opts.talk = true;
     let transport = IrohTransport::bind(opts).await?;
     transport.online(std::time::Duration::from_secs(5)).await;
 
@@ -375,6 +377,7 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
         // Hosts are told the host endpoint and no other (SR-107).
         // and are started only where the agent's sandbox works (the gate says why not).
         supervisor: Arc::new(GatedSpawner::new(spawner, ShimCommand::of_current_exe()?)),
+        talk: transport.talk(),
     })?;
 
     let server = serve_roles(Arc::new(node.clone()), &endpoint)?;

@@ -4,6 +4,10 @@
 use ts_rs::{Config, TS};
 
 use super::command::{ApprovalEvidence, EvidenceRef};
+use super::talk::{
+    ContactRow, TalkDroppedRow, TalkRow, TalkState, TalkTerms, TrustBookInfo, TrustEffects,
+    TrustLevel,
+};
 
 use super::{
     ActorKind, AdmissionRow, AgentText, ApprovalRow, BoardRow, BoardTotals, BudgetStatus,
@@ -12,11 +16,11 @@ use super::{
     GuardRow, HomeRef, InputRow, InputState, ItemBody, ItemRow, JoinProgressRow, JoinStage,
     MessageRole, Needed, NeededGuard, NodeError, NodeStatusRow, OutboxRow, OverlapClaim,
     OverlapConflict, OverlapFile, OverlapKind, OverlapParty, OverlapRow, OverlapSummary,
-    PatchStatus, Pending, PlanItem, Query, RecordRow, RoleInfo, Row, Sandbox, SandboxBackend,
-    Scope, SessionPart, SessionRights, SessionRow, SessionState, SpaceLink, SpaceStatusRow,
-    StateCounts, StatusBody, Target, TaskBudget, TaskRow, Tests, TimelinePointRow, Tokens,
-    ToolKind, ToolLocation, ToolStatus, ToolText, TrustedSetup, TurnDriver, ViewEvent, WhoRow,
-    Window,
+    PasskeyAssertion, PasskeyOption, PasskeyRequest, PatchStatus, Pending, PlanItem, Query,
+    RecordRow, RoleInfo, Row, Sandbox, SandboxBackend, Scope, SessionPart, SessionRights,
+    SessionRow, SessionState, SpaceLink, SpaceStatusRow, StateCounts, StatusBody, Target,
+    TaskBudget, TaskRow, Tests, TimelinePointRow, Tokens, ToolKind, ToolLocation, ToolStatus,
+    ToolText, TrustedSetup, TurnDriver, ViewEvent, WhoRow, Window,
 };
 
 const HEADER: &str = "// Generated from crates/han-node by `cargo test -p han-node --test parts` (set HAN_UPDATE_GEN=1 to rewrite).\n// Do not edit by hand. These are the node API types: call(Command) and view(Query).\n\n";
@@ -38,6 +42,9 @@ pub fn typescript() -> String {
     decls!(
         NodeError,
         Pending,
+        PasskeyRequest,
+        PasskeyOption,
+        PasskeyAssertion,
         HomeRef,
         EvidenceRef,
         ApprovalEvidence,
@@ -116,6 +123,14 @@ pub fn typescript() -> String {
         DeviceState,
         DeviceRow,
         ChangeSummaryRow,
+        TrustEffects,
+        TrustLevel,
+        ContactRow,
+        TrustBookInfo,
+        TalkState,
+        TalkTerms,
+        TalkRow,
+        TalkDroppedRow,
     );
     out.truncate(out.trim_end().len());
     out.push('\n');
