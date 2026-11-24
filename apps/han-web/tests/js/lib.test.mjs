@@ -2,6 +2,7 @@
 // runs it too when node or bun is on PATH. Exits non-zero on the first failure.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   Mirror,
   acceptQuoteCommand,
@@ -240,6 +241,21 @@ test("the QR encoder picks the smallest version and a mask on its own", () => {
   assert.equal(big.size, big.version * 4 + 17);
   assert.throws(() => qrEncode("x".repeat(3000)));
   assert.match(qrPath(small), /^M\d+ \d+h1v1h-1z/);
+});
+
+test("every element the page script names is in the page, Join and the Agents drawer among them", () => {
+  const here = new URL("../../assets/", import.meta.url);
+  const html = readFileSync(new URL("index.html", here), "utf8");
+  const js = readFileSync(new URL("app.js", here), "utf8");
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const named = new Set([...js.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]));
+  for (const id of named) assert.ok(ids.has(id), `app.js names #${id}, which index.html lacks`);
+  for (const id of ["join-text", "join-go", "agents", "open-agents", "confirm-go", "member-space", "start-space", "space-repo"]) {
+    assert.ok(named.has(id), `the page script does not use #${id}`);
+  }
+  for (const cmd of ["space_join", "member_set", "agent_start", "space_create_trusted"]) {
+    assert.ok(js.includes(`type: "${cmd}"`), `the page never sends ${cmd}`);
+  }
 });
 
 let failed = 0;

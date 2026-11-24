@@ -20,6 +20,7 @@ mod homecmd;
 mod host;
 mod keys;
 mod node;
+mod replay;
 mod review;
 mod rolenode;
 #[cfg(feature = "conformance")]
@@ -119,6 +120,8 @@ enum Cmd {
     RoleProbe(roleprobe::ProbeArgs),
     /// Check a signed release manifest for a newer version. Never installs anything.
     Update(update::UpdateArgs),
+    /// Replay a member's copy of a space's log through Policy: every receipt's decision and the final state.
+    Replay(replay::ReplayArgs),
     /// Print the public key (the node id) of a key file, creating the file if it does not exist.
     Key { file: std::path::PathBuf },
 }
@@ -181,6 +184,7 @@ async fn run(cli: Cli) {
         #[cfg(feature = "conformance")]
         Cmd::RoleProbe(a) => roleprobe::run(a).await,
         Cmd::Update(a) => update::run(a).await,
+        Cmd::Replay(a) => replay::run(a).await,
         Cmd::Shim { .. } => Ok(()),
         Cmd::Key { file } => keys::load_or_create(&file)
             .map(|seed| println!("{}", keys::signing_key(seed).public_key().to_base64url()))

@@ -427,6 +427,15 @@ pub(crate) fn load_book(db: &NodeDb, node_id: &str) -> Result<TrustBook, NodeErr
     Ok(book)
 }
 
+/// `to`, or when it carries no address and no relay, `to` on the relays `own` (this node's).
+fn with_own_relays(to: &NodeAddr, own: &[String]) -> NodeAddr {
+    let mut to = to.clone();
+    if to.addrs.is_empty() && to.relays.is_empty() {
+        to.relays = own.to_vec();
+    }
+    to
+}
+
 /// The node ids of the valid Ed25519 keys a profile space's records name (a passkey is no node). What the home
 /// says is taken as it is, as for the rest of a profile read this way.
 fn profile_nodes(items: &[Value]) -> Vec<String> {
@@ -619,8 +628,12 @@ impl<T: Transport> Inner<T> {
             return Err(NodeError::invalid(why));
         }
         let mut last = NodeError::not_found("no node to send it to");
+        // a peer known only by its node id is looked for on this node's own relays (a team shares one), since
+        // discovery may be out of reach (a cloud instance reaches its relay and nothing else)
+        let own = self.transport.addr().relays;
         for to in targets {
-            match talk.send(to, message).await {
+            let to = with_own_relays(to, &own);
+            match talk.send(&to, message).await {
                 Ok(accepted) => return Ok(accepted),
                 Err(TalkError::Net(e)) => {
                     last = NodeError::unavailable(format!("{}: {e}", to.node))
@@ -946,6 +959,28 @@ impl<T: Transport> Inner<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_known_by_its_id_alone_is_looked_for_on_our_relays() {
+        let own = vec!["https://relay.example/".to_owned()];
+        let bare = NodeAddr {
+            node: "n1".into(),
+            addrs: vec![],
+            relays: vec![],
+        };
+        assert_eq!(with_own_relays(&bare, &own).relays, own);
+        // what the sender gave is kept as it is
+        let given = NodeAddr {
+            relays: vec!["https://other.example/".into()],
+            ..bare.clone()
+        };
+        assert_eq!(with_own_relays(&given, &own), given);
+        let direct = NodeAddr {
+            addrs: vec!["10.0.0.1:1".into()],
+            ..bare
+        };
+        assert_eq!(with_own_relays(&direct, &own), direct);
+    }
 
     fn delivery(id_text: &str, auto_run: bool) -> Delivery {
         Delivery {

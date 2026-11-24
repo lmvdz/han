@@ -1221,6 +1221,20 @@ impl Home {
         {
             let g = self.lock();
             if let Some(s) = g.spaces.get(&space) {
+                // the same registration again changes nothing; another key, kind or operator for a taken actor
+                // is refused, never taken as done
+                let same = s.state.profile.as_ref().is_some_and(|p| {
+                    p.operator.as_deref() == operator
+                        && serde_json::to_value(p.actor_kind).ok() == Some(serde_json::json!(kind))
+                        && p.keys
+                            .get(key_id)
+                            .is_some_and(|k| k.public_key == public_key)
+                });
+                if !same {
+                    return Err(WireError::denied(format!(
+                        "{actor} is registered already, with another key, kind or operator"
+                    )));
+                }
                 return Ok(s.records[0].receipt.clone());
             }
         }

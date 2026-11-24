@@ -31,7 +31,7 @@ use han_registry::{Dirs, HarnessSpec, HostSpec, SandboxPolicy};
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Where the template keeps Node 22 (`deploy/agent37/Dockerfile`).
-pub const TEMPLATE_NODE: &str = "/usr/local/bin/node";
+pub const TEMPLATE_NODE: &str = roles::TEMPLATE_NODE;
 /// Where the template keeps the pi ACP adapter.
 pub const TEMPLATE_PI_ADAPTER: &str = "/opt/han/pi/node_modules/pi-acp";
 /// The team relay.
@@ -61,6 +61,11 @@ enum CloudCmd {
         #[command(subcommand)]
         cmd: ExecutorCmd,
     },
+    /// The credits issuer's instance: the ledger people's nodes pay on.
+    Credits {
+        #[command(subcommand)]
+        cmd: CreditsCmd,
+    },
     /// Inside a person's instance: the session queue, for the broker.
     #[command(hide = true)]
     Local {
@@ -81,8 +86,12 @@ enum PersonCmd {
         #[arg(long, default_value = TEAM_RELAY)]
         relay: String,
         /// The home's ServerName (default `<name>-<random>.han.home.arpa`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "team")]
         server: Option<String>,
+        /// Join a team: the instance of the person whose home the team uses. This instance then runs no home;
+        /// the person and their agents are registered at the team's (its ServerName is theirs).
+        #[arg(long)]
+        team: Option<String>,
         /// The provider region.
         #[arg(long, default_value = "us")]
         region: String,
@@ -171,6 +180,53 @@ enum ExecutorCmd {
         region: String,
     },
     /// Deletes the executor's instance.
+    Down {
+        /// The instance.
+        #[arg(long)]
+        instance: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CreditsCmd {
+    /// Creates the issuer's instance and starts its ledger on the team relay. Prints the instance and the
+    /// issuer's node id (give it to `han cloud person up --credits-issuer`).
+    Up {
+        /// The team relay (one `https://` URL).
+        #[arg(long, default_value = TEAM_RELAY)]
+        relay: String,
+        /// The provider region.
+        #[arg(long, default_value = "us")]
+        region: String,
+        /// The instance's name.
+        #[arg(long, default_value = "han-credits")]
+        name: String,
+    },
+    /// Issues credits to an account (a person's node id), once per `--key`.
+    Grant {
+        /// The issuer's instance.
+        #[arg(long)]
+        instance: String,
+        /// The account: a node id (`han cloud person up` prints the person's).
+        #[arg(long)]
+        account: String,
+        /// How much, in millionths of a credit (XHC).
+        #[arg(long)]
+        amount_micros: u64,
+        /// The idempotency key: the same key grants once.
+        #[arg(long)]
+        key: String,
+    },
+    /// Shows an account's funds on the issuer's ledger (balance, held, available).
+    Balance {
+        /// The issuer's instance.
+        #[arg(long)]
+        instance: String,
+        /// The account: a node id.
+        #[arg(long)]
+        account: String,
+    },
+    /// Deletes the issuer's instance and its ledger.
     Down {
         /// The instance.
         #[arg(long)]
@@ -283,6 +339,7 @@ pub async fn run(args: CloudArgs) -> Res<()> {
         CloudCmd::Person { cmd } => person(cmd).await,
         CloudCmd::Sessions { cmd } => sessions(cmd).await,
         CloudCmd::Executor { cmd } => executor(cmd).await,
+        CloudCmd::Credits { cmd } => credits(cmd).await,
     }
 }
 
@@ -304,20 +361,44 @@ fn local(cmd: LocalCmd) -> Res<()> {
     }
 }
 
+/// The ServerName of the home the person's instance `home` runs (its `home.json`).
+async fn team_server(p: &Agent37, home: &str) -> Res<String> {
+    let text = orchestrate::run_ok(
+        p,
+        home,
+        &format!("cat {}", sh(&format!("{PERSON_HOME}/home.json"))),
+    )
+    .await?;
+    server_of_settings(&text)
+}
+
+/// The `server` of a home's `home.json`.
+fn server_of_settings(text: &str) -> Res<String> {
+    let v: serde_json::Value = serde_json::from_str(text)?;
+    v["server"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "the team's home names no ServerName".into())
+}
+
 async fn person(cmd: PersonCmd) -> Res<()> {
     match cmd {
         PersonCmd::Up {
             name,
             relay,
             server,
+            team,
             region,
             budget_cents,
             credits_issuer,
         } => {
             broker::check_region(&region)?;
-            let server = match server {
-                Some(s) => s,
-                None => format!("{name}-{}.han.home.arpa", random_hex(3)?),
+            let p = provider()?;
+            let server = match (server, &team) {
+                (Some(s), _) => s,
+                (None, Some(home)) => team_server(&p, home).await?,
+                (None, None) => format!("{name}-{}.han.home.arpa", random_hex(3)?),
             };
             let plan = PersonPlan {
                 name,
@@ -326,11 +407,11 @@ async fn person(cmd: PersonCmd) -> Res<()> {
                 region,
                 budget_micros: Some(cents_to_micros(budget_cents)).filter(|b| *b > 0),
                 credits_issuer,
+                team: team.is_some(),
             };
-            let p = provider()?;
             let code = random_hex(16)?;
             eprintln!("creating {} (a few minutes)…", plan.instance_name());
-            let up = orchestrate::person_up(&p, &plan, &code).await?;
+            let up = orchestrate::person_up(&p, &plan, &code, team.as_deref()).await?;
             println!("instance {}", up.instance);
             println!("actor {}", up.actor);
             println!("node {}", up.node_id);
@@ -388,6 +469,53 @@ async fn sessions(cmd: SessionsCmd) -> Res<()> {
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
             r = crate::shutdown::requested() => return r.map_err(Into::into),
+        }
+    }
+}
+
+async fn credits(cmd: CreditsCmd) -> Res<()> {
+    match cmd {
+        CreditsCmd::Up {
+            relay,
+            region,
+            name,
+        } => {
+            broker::check_region(&region)?;
+            let plan = roles::IssuerPlan {
+                name,
+                relay,
+                region,
+            };
+            let up = orchestrate::credits_up(&provider()?, &plan).await?;
+            println!("instance {}", up.instance);
+            println!("issuer {}", up.issuer);
+            Ok(())
+        }
+        CreditsCmd::Grant {
+            instance,
+            account,
+            amount_micros,
+            key,
+        } => {
+            let command = roles::grant_command(&account, amount_micros, &key)?;
+            print!(
+                "{}",
+                orchestrate::run_ok(&provider()?, &instance, &command).await?
+            );
+            Ok(())
+        }
+        CreditsCmd::Balance { instance, account } => {
+            let command = roles::balance_command(&account)?;
+            print!(
+                "{}",
+                orchestrate::run_ok(&provider()?, &instance, &command).await?
+            );
+            Ok(())
+        }
+        CreditsCmd::Down { instance } => {
+            han_cloud::ComputeProvider::delete(&provider()?, &instance).await?;
+            println!("deleted {instance}");
+            Ok(())
         }
     }
 }
@@ -553,6 +681,23 @@ mod tests {
             roles::role_key_name("@exec:s.example"),
             crate::rolenode::key_name("@exec:s.example")
         );
+        let gate = "@gatekeeper:s-1.han.home.arpa";
+        assert_eq!(
+            Path::new(&roles::agent_state_dir(gate)),
+            han_registry::AgentsFile::default().state_dir(Path::new(roles::PERSON_NODE), gate)
+        );
+        assert!(TEMPLATE_PI_ADAPTER.starts_with(roles::TEMPLATE_HARNESS_DIR));
         assert_eq!(cents_to_micros(200), 2_000_000);
+    }
+
+    #[test]
+    fn a_team_members_server_is_the_one_its_home_json_names() {
+        let settings = crate::homecmd::HomeSettings {
+            server: Some("lars-1.han.home.arpa".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        assert_eq!(server_of_settings(&text).unwrap(), "lars-1.han.home.arpa");
+        assert!(server_of_settings("{}").is_err());
     }
 }

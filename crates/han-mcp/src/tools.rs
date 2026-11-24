@@ -39,7 +39,10 @@ proceed automatically after required checks. A returned proposal id records the 
 execution or landing. Kinds and their `effect` arguments: \
 `git_push` {\"branch\": \"han/...\", \"message\": \"commit message\"} pushes your worktree's changes on your \
 session branch; `open_pr` {\"title\": \"...\", \"body\": \"...\", \"base\": \"main\"} opens a pull request \
-from your session branch; `http_request` {\"method\": \"POST\", \"url\": \"https://...\", \"headers\": {}, \
+from your session branch; `queue_land` {\"title\": \"...\", \"body\": \"...\"} commits your worktree and hands \
+it to the merge queue in one effect: the executor pushes your session branch, opens the pull request and lands \
+it on the default branch once CI passes (use it where the repository lands through HAN's merge queue); \
+`http_request` {\"method\": \"POST\", \"url\": \"https://...\", \"headers\": {}, \
 \"body\": \"...\"} makes one HTTP request to an allowed host. `land` {\"title\": \"...\", \"rebaseOf\": \"<a rejected proposal>\"} proposes your committed work to the landing lane, when this space lands that way; what you proposed is then frozen, and later work becomes a new proposal that depends on it.";
 
 const SESSIONS_DESC: &str = "The live board of your team's space: every session, its agent, issue, state, \
@@ -82,7 +85,7 @@ pub fn tool_list() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "summary": summary_prop(),
-                    "kind": {"type": "string", "enum": ["git_push", "open_pr", "http_request", "land"],
+                    "kind": {"type": "string", "enum": ["git_push", "open_pr", "queue_land", "http_request", "land"],
                              "description": "The effect kind."},
                     "effect": {"type": "object", "description": "The effect's arguments, as the kind describes."}
                 },

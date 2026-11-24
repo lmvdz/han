@@ -1,0 +1,138 @@
+{
+  "journey": "HAN end-to-end on Agent37",
+  "round": 1,
+  "started_at": "2026-11-24T19:05:44+00:00",
+  "revision": {
+    "head": "4237eca58a699b9278c4dfd9199cf336cdaeea40",
+    "dirty": [
+      "M apps/han-web/assets/app.js",
+      " M apps/han-web/assets/index.html",
+      " M apps/han-web/tests/js/lib.test.mjs",
+      " M apps/han/src/cloud.rs",
+      " M apps/han/src/harness.rs",
+      " M apps/han/src/main.rs",
+      " M crates/han-cloud/src/orchestrate.rs",
+      " M crates/han-cloud/src/roles.rs",
+      " M crates/han-cloud/tests/live_person.rs",
+      " M crates/han-host/drivers/gatekeeper.md",
+      " M crates/han-host/src/front_door.rs",
+      " M crates/han-host/src/host.rs",
+      " M crates/han-mcp/src/front_door.rs",
+      " M crates/han-mcp/src/lib.rs",
+      " M crates/han-mcp/src/tools.rs",
+      " M crates/han-net/src/lib.rs",
+      "?? apps/han/src/replay.rs",
+      "?? crates/han-net/src/replay.rs",
+      "?? crates/han-net/tests/replay.rs",
+      "?? deploy/journey/",
+      "?? docs/reviews/round-1/journey-log.md"
+    ]
+  },
+  "relay": "https://relay.3-16-206-80.sslip.io/",
+  "repo": "lmvdz/han-journey",
+  "steps": {
+    "1": {
+      "name": "provision Lars, Sam and the credits issuer; enroll passkeys; sign in",
+      "ok": true,
+      "t0": 1795547144.860061,
+      "issuer": {
+        "instance": "uq6lhfcu6z",
+        "node": "Ul2_GJqOwUCZjXD7o-seHJyfWdyio4JmS8I2gcpeLRQ",
+        "grant": "granted 10000000 micros to 0Rm6wm3Vv0A4ILm4Ww_mS4LkF8Jvw5GngK6oJXhD6HU: journal seq 1"
+      },
+      "lars": {
+        "instance": "6obxmkfup0",
+        "actor": "@lars:lars-79a1a6.han.home.arpa",
+        "node": "0Rm6wm3Vv0A4ILm4Ww_mS4LkF8Jvw5GngK6oJXhD6HU",
+        "face": {
+          "face": "https://web-6obxmkfup0.agent37.app",
+          "me": "@lars:lars-79a1a6.han.home.arpa \u00b7 10.00 XHC",
+          "credential_ids": [
+            "RynUltcl2nNnpW4VBcD6WcAQH46ePoNxBp+B06nNRQ4="
+          ]
+        }
+      },
+      "sam": {
+        "instance": "v3b786b830",
+        "actor": "@sam:lars-79a1a6.han.home.arpa",
+        "node": "r5ZBTT0DoApQxNPadvmJK7uN1167IF6_7KMMuhBIcz8",
+        "face": {
+          "face": "https://web-v3b786b830.agent37.app",
+          "me": "@sam:lars-79a1a6.han.home.arpa",
+          "credential_ids": [
+            "aTuNlvF1eYZ0y90X/ZfrmL/7o7JVxFPOLRGxjZBLDYY="
+          ]
+        }
+      },
+      "balances": {
+        "lars": "0Rm6wm3Vv0A4ILm4Ww_mS4LkF8Jvw5GngK6oJXhD6HU XHC: balance 10000000 held 0 available 10000000",
+        "sam": "r5ZBTT0DoApQxNPadvmJK7uN1167IF6_7KMMuhBIcz8 XHC: balance 0 held 0 available 0"
+      },
+      "t1": 1795547229.5325246,
+      "secs": 84.7
+    },
+    "2": {
+      "name": "one invite link; contacts; Lars raises Sam; agents confirmed and members",
+      "ok": false,
+      "t0": 1795547229.534029,
+      "space": "v80i6y12dl:lars-79a1a6.han.home.arpa",
+      "invite_link_chars": 528,
+      "joined": "Joined v80i6y12dl:lars-79a1a6.han.home.arpa",
+      "contacts": {
+        "lars": [
+          "@sam:lars-79a1a6.han.home.arpa"
+        ],
+        "sam": []
+      },
+      "t1": 1795547431.307271,
+      "secs": 201.8,
+      "error": "Fail: they did not become contacts: {'lars': ['@sam:lars-79a1a6.han.home.arpa'], 'sam': []}"
+    },
+    "8": {
+      "name": "tear everything down",
+      "ok": true,
+      "t0": 1795547431.3122864,
+      "deleted": [
+        "v3b786b830",
+        "6obxmkfup0",
+        "uq6lhfcu6z"
+      ],
+      "leftover_instances": [],
+      "wallet_after": {
+        "balance_usd": 4.986024,
+        "tier": 0,
+        "memory_limit_gb": 32,
+        "instance_limit": 8,
+        "auto_top_up": null,
+        "past_due": false
+      },
+      "t1": 1795547442.6109848,
+      "secs": 11.3
+    }
+  },
+  "instances": [
+    {
+      "kind": "issuer",
+      "id": "uq6lhfcu6z"
+    },
+    {
+      "kind": "person",
+      "id": "6obxmkfup0"
+    },
+    {
+      "kind": "person",
+      "id": "v3b786b830"
+    }
+  ],
+  "wallet_before": {
+    "balance_usd": 4.987545,
+    "tier": 0,
+    "memory_limit_gb": 32,
+    "instance_limit": 8,
+    "auto_top_up": null,
+    "past_due": false
+  },
+  "all_green": false,
+  "cost_usd": 0.0015,
+  "finished_at": "2026-11-24T19:10:42+00:00"
+}

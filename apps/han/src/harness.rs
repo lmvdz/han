@@ -283,6 +283,92 @@ pub fn setup(
         data
     };
     let node = resolve_node(runtime_root, node)?;
+    // An installation already at the pinned version and integrity (the cloud template's, made at image build
+    // and read-only at run time) is recorded as it is: no npm, no network.
+    let (integrity, adapter_dir, driver_path) = match pinned_install(&install_dir, &adapter) {
+        Some((integrity, adapter_dir)) => {
+            println!(
+                "{}@{} is installed in {}",
+                adapter.package,
+                adapter.version,
+                install_dir.display()
+            );
+            // The installation may be shared by several drivers and not writable: the snapshot goes with the
+            // record, under the data directory.
+            let snapshot = data.join("harness").join(format!("{name}.driver.json"));
+            (integrity, adapter_dir, snapshot)
+        }
+        None => {
+            install(&node, &install_dir, name, &adapter)?;
+            let lock = std::fs::read_to_string(install_dir.join("package-lock.json"))?;
+            let integrity = lock_integrity(&lock, &adapter.package)
+                .ok_or("package-lock.json has no integrity for the adapter")?;
+            if !adapter.integrity.is_empty() && adapter.integrity != integrity {
+                return Err(format!(
+                    "{} {}: integrity {integrity} is not the pinned {}",
+                    adapter.package, adapter.version, adapter.integrity
+                )
+                .into());
+            }
+            let adapter_dir = install_dir.join("node_modules").join(&adapter.package);
+            if !adapter_dir.join(&adapter.entry).is_file() {
+                return Err(format!("{} has no {}", adapter_dir.display(), adapter.entry).into());
+            }
+            // Store a complete snapshot beside the adapter, where an OS-user host can read it. The source
+            // file may be moved afterwards; installing by name reuses this definition instead of guessing a
+            // built-in.
+            (integrity, adapter_dir, install_dir.join("driver.json"))
+        }
+    };
+    if let Some(parent) = driver_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&driver_path, serde_json::to_string_pretty(&driver)?)?;
+    let record = HarnessInstall {
+        harness: name.to_owned(),
+        node,
+        adapter_dir,
+        package: adapter.package,
+        version: adapter.version,
+        integrity,
+        driver: Some(driver_path),
+    };
+    record.save(data)?;
+    Ok(record)
+}
+
+/// The integrity and the package directory of an adapter already installed in `install_dir` at exactly the
+/// version and integrity the driver pins, with its entry in place; `None` when anything differs (or the
+/// driver pins no integrity, which only a fresh install may establish).
+fn pinned_install(
+    install_dir: &Path,
+    adapter: &han_host::driver::Adapter,
+) -> Option<(String, PathBuf)> {
+    if adapter.integrity.is_empty() {
+        return None;
+    }
+    let lock = std::fs::read_to_string(install_dir.join("package-lock.json")).ok()?;
+    let v: Value = serde_json::from_str(&lock).ok()?;
+    let entry = &v["packages"][format!("node_modules/{}", adapter.package)];
+    if entry["version"].as_str() != Some(adapter.version.as_str())
+        || entry["integrity"].as_str() != Some(adapter.integrity.as_str())
+    {
+        return None;
+    }
+    let adapter_dir = install_dir.join("node_modules").join(&adapter.package);
+    adapter_dir
+        .join(&adapter.entry)
+        .is_file()
+        .then(|| (adapter.integrity.clone(), adapter_dir))
+}
+
+/// Installs the pinned adapter into `install_dir` with npm.
+fn install(
+    node: &Path,
+    install_dir: &Path,
+    name: &str,
+    adapter: &han_host::driver::Adapter,
+) -> Res<()> {
     // A package.json of our own keeps npm from walking up to some other project.
     let manifest = install_dir.join("package.json");
     if !manifest.exists() {
@@ -298,8 +384,8 @@ pub fn setup(
         install_dir.display()
     );
     npm(
-        &node,
-        &install_dir,
+        node,
+        install_dir,
         &[
             "install",
             "--ignore-scripts",
@@ -308,36 +394,7 @@ pub fn setup(
             "--save-exact",
             &format!("{}@{}", adapter.package, adapter.version),
         ],
-    )?;
-    let lock = std::fs::read_to_string(install_dir.join("package-lock.json"))?;
-    let integrity = lock_integrity(&lock, &adapter.package)
-        .ok_or("package-lock.json has no integrity for the adapter")?;
-    if !adapter.integrity.is_empty() && adapter.integrity != integrity {
-        return Err(format!(
-            "{} {}: integrity {integrity} is not the pinned {}",
-            adapter.package, adapter.version, adapter.integrity
-        )
-        .into());
-    }
-    let adapter_dir = install_dir.join("node_modules").join(&adapter.package);
-    if !adapter_dir.join(&adapter.entry).is_file() {
-        return Err(format!("{} has no {}", adapter_dir.display(), adapter.entry).into());
-    }
-    // Store a complete snapshot beside the adapter, where an OS-user host can read it. The source file
-    // may be moved afterwards; installing by name reuses this definition instead of guessing a built-in.
-    let driver_path = install_dir.join("driver.json");
-    std::fs::write(&driver_path, serde_json::to_string_pretty(&driver)?)?;
-    let record = HarnessInstall {
-        harness: name.to_owned(),
-        node,
-        adapter_dir,
-        package: adapter.package,
-        version: adapter.version,
-        integrity,
-        driver: Some(driver_path),
-    };
-    record.save(data)?;
-    Ok(record)
+    )
 }
 
 /// Runs the adapter's login command with only this agent's harness login directory selected.
@@ -541,6 +598,46 @@ mod tests {
         let lock = r#"{"packages":{"":{},"node_modules/@a/b":{"version":"1.0.0","integrity":"sha512-xyz"}}}"#;
         assert_eq!(lock_integrity(lock, "@a/b").as_deref(), Some("sha512-xyz"));
         assert_eq!(lock_integrity(lock, "c"), None);
+    }
+
+    #[test]
+    fn an_install_at_the_pinned_version_and_integrity_is_reused() {
+        let driver = builtin("gatekeeper").unwrap();
+        let a = driver.adapter.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let lock = |version: &str, integrity: &str| {
+            serde_json::json!({"packages": {format!("node_modules/{}", a.package):
+                {"version": version, "integrity": integrity}}})
+            .to_string()
+        };
+        std::fs::write(
+            dir.path().join("package-lock.json"),
+            lock(&a.version, &a.integrity),
+        )
+        .unwrap();
+        // no entry file yet: not installed
+        assert!(pinned_install(dir.path(), &a).is_none());
+        let pkg = dir.path().join("node_modules").join(&a.package);
+        let entry = pkg.join(&a.entry);
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&entry, "").unwrap();
+        assert_eq!(
+            pinned_install(dir.path(), &a),
+            Some((a.integrity.clone(), pkg))
+        );
+        // another version or another integrity is installed again
+        std::fs::write(
+            dir.path().join("package-lock.json"),
+            lock("0.0.1", &a.integrity),
+        )
+        .unwrap();
+        assert!(pinned_install(dir.path(), &a).is_none());
+        std::fs::write(
+            dir.path().join("package-lock.json"),
+            lock(&a.version, "sha512-other"),
+        )
+        .unwrap();
+        assert!(pinned_install(dir.path(), &a).is_none());
     }
 
     #[test]

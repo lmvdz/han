@@ -10,6 +10,8 @@
 //! its state (the person accepted it, or the sender's level lets it run), the sender's level's effect gate
 //! (`Action::Effect`: `deny` starts nothing), whether work on it started, and the hold on the credits rail.
 
+use std::collections::HashMap;
+
 use han_node::api::{
     CallResult, Command, HoldInfo, HoldStatus, NodeError, Query, Row, TalkRow, TalkState,
     TalkTerms, TrustEffects, Window,
@@ -230,6 +232,67 @@ pub fn front_door_tool_list() -> Vec<Tool> {
     ]
 }
 
+/// An outside effect proposed in the work on a request: the effects charged to the request's task. The front
+/// door learns from it that the work it started ended (and how), to deliver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// The space.
+    pub space: String,
+    /// The proposal's entry id.
+    pub proposal: String,
+    /// The action (`queue.land`, `git_push`, …).
+    pub action: String,
+    /// `open`, `claimed` or `done`.
+    pub phase: String,
+    /// How it ended, once `done`: `succeeded`, `failed`, `cancelled` or `unknown`.
+    pub result: Option<String>,
+}
+
+/// The view the front door reads work through: the effects of every space the person's node follows, ended
+/// ones too.
+pub fn work_query() -> Query {
+    Query::Effects {
+        space: None,
+        executor: None,
+        include_done: true,
+        window: Window {
+            limit: TALK_WINDOW,
+            from_end: true,
+            ..Window::default()
+        },
+    }
+}
+
+/// The effects of `rows` (an `Effects` view) by the task they are charged to.
+pub fn work_by_task(rows: &[Row]) -> HashMap<String, Vec<Work>> {
+    let mut out: HashMap<String, Vec<Work>> = HashMap::new();
+    for r in rows {
+        let Row::Effect(e) = r else { continue };
+        let Some(task) = &e.task else { continue };
+        out.entry(task.clone()).or_default().push(Work {
+            space: e.space.clone(),
+            proposal: e.proposal.clone(),
+            action: e.action.clone(),
+            phase: e.phase.clone(),
+            result: e.ended.as_ref().and_then(|x| x.result.clone()),
+        });
+    }
+    out
+}
+
+/// Whether the work on a request has ended: one of its effects is done.
+fn work_ended(work: &[Work]) -> bool {
+    work.iter().any(|w| w.phase == "done")
+}
+
+/// The work on request `r`: the effects charged to its task.
+fn work_for<'a>(work: &'a HashMap<String, Vec<Work>>, r: &TalkRow) -> &'a [Work] {
+    r.task
+        .as_ref()
+        .and_then(|t| work.get(t))
+        .map_or(&[], Vec::as_slice)
+}
+
 /// What the node lets the front door do with a message, from what it recorded (never from the text).
 fn may(r: &TalkRow) -> Value {
     let request = r.state == TalkState::Held || r.state == TalkState::Runnable;
@@ -262,8 +325,8 @@ fn effects_name(e: TrustEffects) -> &'static str {
     }
 }
 
-/// The structured part of a message: everything but its free text (SR-54).
-fn row_data(r: &TalkRow) -> Value {
+/// The structured part of a message: everything but its free text (SR-54), and the effects of the work on it.
+fn row_data(r: &TalkRow, work: &[Work]) -> Value {
     json!({
         "id": r.id,
         "from": r.from,
@@ -284,6 +347,11 @@ fn row_data(r: &TalkRow) -> Value {
         "replied": r.replied,
         "task": r.task,
         "started": r.started,
+        "work": work.iter().map(|w| json!({
+            "space": w.space, "proposal": w.proposal, "action": w.action, "phase": w.phase,
+            "result": w.result,
+        })).collect::<Vec<_>>(),
+        "work_ended": work_ended(work),
         "may": may(r),
     })
 }
@@ -447,6 +515,12 @@ impl HanTools {
             Ok(r) => r,
             Err(e) => return node_error(&e),
         };
+        // the work on started requests: unknown (and so not pending) when the node cannot say
+        let work = match self.snapshot(work_query()).await {
+            Ok(effects) => work_by_task(&effects),
+            Err(_) => HashMap::new(),
+        };
+        let work_of = |r: &TalkRow| work_for(&work, r);
         let (picked, max_text): (Vec<&TalkRow>, usize) = match string_arg(args, "id") {
             Some(id) => match rows.iter().find(|r| r.id == id) {
                 Some(r) => (vec![r], MAX_ONE_TEXT),
@@ -455,7 +529,8 @@ impl HanTools {
             None => {
                 let pending = |r: &&TalkRow| match r.state {
                     TalkState::Held => true,
-                    TalkState::Runnable => !r.started,
+                    // not started yet, or its work ended and nothing was delivered
+                    TalkState::Runnable => !r.started || (!r.replied && work_ended(work_of(r))),
                     TalkState::Reply => r.terms.is_some(),
                     TalkState::Declined | TalkState::Ask => false,
                 };
@@ -470,7 +545,7 @@ impl HanTools {
         let mut data = Vec::with_capacity(picked.len());
         for r in &picked {
             text.push_str(&row_text(r, max_text));
-            data.push(row_data(r));
+            data.push(row_data(r, work_of(r)));
         }
         if picked.is_empty() {
             text.push_str("nothing waits");

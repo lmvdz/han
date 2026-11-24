@@ -34,6 +34,8 @@ pub const START_FILE: &str = "/home/node/.han/start";
 pub const START_LOG: &str = "/home/node/.han/start.log";
 /// The person's home (`han seq --data`).
 pub const PERSON_HOME: &str = "/home/node/.han/home";
+/// A team member's copy of the team home's ticket, when the home is another person's instance.
+pub const TEAM_TICKET: &str = "/home/node/.han/team.ticket";
 /// The person's node (`han node --data`).
 pub const PERSON_NODE: &str = "/home/node/.han/person";
 /// The one-time code that lets the person enroll the first passkey at the face.
@@ -44,6 +46,16 @@ pub const PERSON_MODEL_KEY: &str = "/home/node/.han/model-key";
 pub const FRONT_DOOR_REPO: &str = "/home/node/.han/frontdoor-repo";
 /// The port the face listens on.
 pub const WEB_PORT: u16 = 8080;
+/// The template's Node 22 (`deploy/agent37/Dockerfile`).
+pub const TEMPLATE_NODE: &str = "/usr/local/bin/node";
+/// Where the template installed the pi ACP adapter at the pinned version: every pi-based driver uses it.
+pub const TEMPLATE_HARNESS_DIR: &str = "/opt/han/pi";
+/// The agents every person's node has, by name and harness: the front door (the person's gatekeeper, run beside
+/// the node) and one worker whose sessions each get an instance of their own. The front door's cards name the
+/// worker.
+pub const PERSON_AGENTS: &[(&str, &str)] = &[("gatekeeper", "gatekeeper"), ("coder", "pi")];
+/// The credits issuer's directory (`han credits serve --data`): its key and its ledger.
+pub const CREDITS_DIR: &str = "/home/node/.han/credits";
 /// The prefix of the face's public host name (`web-<instance>`).
 pub const WEB_PREFIX: &str = "web";
 /// The session's directory.
@@ -103,6 +115,8 @@ pub enum Role {
     Session,
     /// The executor: the only instance with GitHub write credentials.
     Executor,
+    /// The credits issuer: the ledger people's nodes pay on (`han credits serve`).
+    Issuer,
 }
 
 impl Role {
@@ -112,6 +126,7 @@ impl Role {
         let own: &[&str] = match self {
             Role::Person | Role::Session => &[MODEL_HOST, GITHUB],
             Role::Executor => &[GITHUB, GITHUB_API],
+            Role::Issuer => &[],
         };
         let mut out: Vec<String> = Vec::new();
         for h in std::iter::once(relay_host)
@@ -254,12 +269,22 @@ pub struct PersonPlan {
     pub budget_micros: Option<u64>,
     /// The node id of the credits issuer the person's node pays through (`han node --credits-issuer`).
     pub credits_issuer: Option<String>,
+    /// The person belongs to a team home that another person's instance runs (its ticket is [`TEAM_TICKET`]):
+    /// this instance runs no home, and the orchestrator registers the person's and their agents' profiles at
+    /// the team home. `server` is then the team home's.
+    pub team: bool,
 }
 
 impl PersonPlan {
     /// The person's actor.
     pub fn actor(&self) -> String {
         format!("@{}:{}", self.name, self.server)
+    }
+
+    /// The actor of the person's agent `agent` ([`PERSON_AGENTS`]): `@<person>-<agent>:<server>`, so that the
+    /// agents of two people on one team home are never the same actor.
+    pub fn agent_actor(&self, agent: &str) -> String {
+        format!("@{}-{agent}:{}", self.name, self.server)
     }
 
     /// The instance's name.
@@ -331,12 +356,14 @@ pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudE
         .as_deref()
         .map(|i| format!(" --credits-issuer {}", sh(i)))
         .unwrap_or_default();
-    let lines = vec![
+    let mut lines = vec![
         "# A person's HAN instance, written by `han cloud person up`; the template runs it at every start."
             .to_owned(),
         "set -u".to_owned(),
         format!("H={}", sh(HAN_DIR)),
         format!("RELAY={}", sh(&plan.relay)),
+        // what the node launches (the front door beside it) dials the team relay too, never n0's
+        "export HAN_RELAY=\"$RELAY\"".to_owned(),
         format!("ACTOR={}", sh(&plan.actor())),
         "mkdir -p \"$H/home\" \"$H/person\"".to_owned(),
         format!("(umask 077 && printf '%s' \"${{{MODEL_TOKEN_ENV}:-}}\" > \"$H/model-key\")"),
@@ -344,25 +371,40 @@ pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudE
         "  git init -q \"$H/frontdoor-repo\" && git -C \"$H/frontdoor-repo\" -c user.name=han -c user.email=han@localhost commit -q --allow-empty -m 'front door' || exit 1"
             .to_owned(),
         "fi".to_owned(),
-        "if [ ! -f \"$H/home/home.json\" ]; then".to_owned(),
-        format!(
-            "  han home init --data \"$H/home\" --server {} --bind 0.0.0.0:0 --http 127.0.0.1:0 --relay \"$RELAY\" --hosting known || exit 1",
-            sh(&plan.server)
-        ),
-        "fi".to_owned(),
-        "han seq --data \"$H/home\" >> \"$H/seq.log\" 2>&1 &".to_owned(),
-        "PK=$(han key \"$H/person/keys/device.key\") || exit 1".to_owned(),
-        "n=0".to_owned(),
-        "until han home register \"$ACTOR\" --data \"$H/home\" --kind human --key-id d1 --public-key \"$PK\"; do"
-            .to_owned(),
-        "  n=$((n + 1)); if [ \"$n\" -ge 120 ]; then echo 'the home did not register the person'; exit 1; fi"
-            .to_owned(),
-        "  sleep 1".to_owned(),
-        "done".to_owned(),
+    ];
+    if plan.team {
+        // the team's home is another instance's: the orchestrator registered the profiles there
+        lines.push("PK=$(han key \"$H/person/keys/device.key\") || exit 1".to_owned());
+    } else {
+        lines.extend([
+            "if [ ! -f \"$H/home/home.json\" ]; then".to_owned(),
+            format!(
+                "  han home init --data \"$H/home\" --server {} --bind 0.0.0.0:0 --http 127.0.0.1:0 --relay \"$RELAY\" --hosting known || exit 1",
+                sh(&plan.server)
+            ),
+            "fi".to_owned(),
+            "han seq --data \"$H/home\" >> \"$H/seq.log\" 2>&1 &".to_owned(),
+            "PK=$(han key \"$H/person/keys/device.key\") || exit 1".to_owned(),
+            "n=0".to_owned(),
+            "until han home register \"$ACTOR\" --data \"$H/home\" --kind human --key-id d1 --public-key \"$PK\"; do"
+                .to_owned(),
+            "  n=$((n + 1)); if [ \"$n\" -ge 120 ]; then echo 'the home did not register the person'; exit 1; fi"
+                .to_owned(),
+            "  sleep 1".to_owned(),
+            "done".to_owned(),
+        ]);
+    }
+    let ticket = if plan.team {
+        TEAM_TICKET
+    } else {
+        "/home/node/.han/home/home.ticket"
+    };
+    lines.extend(person_agent_lines(plan));
+    lines.extend([
         "if [ ! -f \"$H/person/node.db\" ]; then".to_owned(),
         "  han node presence --backend passkey --file-keys --data \"$H/person\" || exit 1".to_owned(),
         "fi".to_owned(),
-        format!("han node --actor \"$ACTOR\" --data \"$H/person\" --file-keys --relay \"$RELAY\" --home \"$(cat \"$H/home/home.ticket\")\" --sessions cloud{issuer} >> \"$H/node.log\" 2>&1 &"),
+        format!("han node --actor \"$ACTOR\" --data \"$H/person\" --file-keys --relay \"$RELAY\" --home \"$(cat \"{ticket}\")\" --sessions cloud{issuer} >> \"$H/node.log\" 2>&1 &"),
         "if han web --help > /dev/null 2>&1; then".to_owned(),
         format!(
             "  HAN_WEB_SETUP_CODE=$(cat \"$H/web-setup-code\" 2>/dev/null) han web --data \"$H/person\" --bind 0.0.0.0:{WEB_PORT} --rp-id {} >> \"$H/web.log\" 2>&1 &",
@@ -370,8 +412,140 @@ pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudE
         ),
         "fi".to_owned(),
         "wait".to_owned(),
-    ];
+    ]);
     Ok(script(&lines))
+}
+
+/// An agent's state directory under the node's data, as `han-registry` names it (`agents/<safe actor>`).
+pub fn agent_state_dir(actor: &str) -> String {
+    let safe: String = actor
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{PERSON_NODE}/agents/{safe}")
+}
+
+/// The price the person's worker is offered at on its card, in micros of the credits unit (2 XHC). The card is
+/// written once; the person may change it afterwards.
+pub const CODER_PRICE_MICROS: u64 = 2_000_000;
+
+/// The person's agents ([`PERSON_AGENTS`]), made at every start and changing nothing the second time: the
+/// harnesses recorded from the template's pinned adapter (no network), each agent's key in the node's file
+/// store (made in the instance), its profile at the person's home with the person as its operator, and its
+/// launch settings. The front door runs beside the node, which holds no other agent's code, with the instance's
+/// router token as its model key; a worker's settings matter only to the node (the broker gives each session
+/// an instance of its own as its sandbox). The front door's cards file names the worker and its price.
+/// What only the person can do stays for their face: confirming each agent as its operator, making it a
+/// member of a space and starting the front door.
+fn person_agent_lines(plan: &PersonPlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut harnesses: Vec<&str> = PERSON_AGENTS.iter().map(|(_, h)| *h).collect();
+    harnesses.dedup();
+    for h in harnesses {
+        lines.push(format!(
+            "[ -f \"$H/person/harness/{h}.json\" ] || han agent setup-harness {h} --data \"$H/person\" --dir {} --node {} >> \"$H/agents.log\" 2>&1 || exit 1",
+            sh(TEMPLATE_HARNESS_DIR),
+            sh(TEMPLATE_NODE),
+        ));
+    }
+    let coder = plan.agent_actor("coder");
+    for (name, harness) in PERSON_AGENTS {
+        let actor = plan.agent_actor(name);
+        let key = format!("{PERSON_NODE}/keys/{}.key", role_key_name(&actor));
+        lines.push(format!("APK=$(han key {}) || exit 1", sh(&key)));
+        if !plan.team {
+            lines.push(format!(
+                "han home register {} --data \"$H/home\" --kind agent --key-id k1 --public-key \"$APK\" --operator \"$ACTOR\" >> \"$H/agents.log\" 2>&1 || exit 1",
+                sh(&actor)
+            ));
+        }
+        let model_key = if *harness == "gatekeeper" {
+            " --model-key-file \"$H/model-key\"".to_owned()
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "han agent set {} --data \"$H/person\" --harness {harness} --sandbox none --allow-advisory{model_key} >> \"$H/agents.log\" 2>&1 || exit 1",
+            sh(&actor)
+        ));
+        if *harness == "gatekeeper" {
+            let dir = agent_state_dir(&actor);
+            let card = serde_json::json!([{
+                "v": 1,
+                "owner": plan.actor(),
+                "name": "coder",
+                "title": format!("Code changes with tests on GitHub repositories, by the agent {coder}"),
+                "skills": ["python", "rust", "javascript", "git", "tests"],
+                "visibility": "contacts",
+                "pricing": {"model": "fixed", "priceMicros": CODER_PRICE_MICROS, "currency": "XHC"},
+            }]);
+            let file = FileSpec::new(&format!("{dir}/cards.json"), card.to_string(), 0o600);
+            lines.push(format!(
+                "[ -f {} ] || {{ {}; }} || exit 1",
+                sh(&file.path),
+                file.command()
+            ));
+        }
+    }
+    lines
+}
+
+/// A profile a team member's instance needs at the team home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamProfile {
+    /// The actor.
+    pub actor: String,
+    /// `human` or `agent`.
+    pub kind: &'static str,
+    /// The key's id in the profile.
+    pub key_id: &'static str,
+    /// The key file in the member's instance (made there; only the public key leaves it).
+    pub key_file: String,
+    /// The operator of an agent: the person.
+    pub operator: Option<String>,
+}
+
+/// The profiles of a team member's person and agents.
+pub fn team_profiles(plan: &PersonPlan) -> Vec<TeamProfile> {
+    let person = plan.actor();
+    let mut out = vec![TeamProfile {
+        actor: person.clone(),
+        kind: "human",
+        key_id: "d1",
+        key_file: format!("{PERSON_NODE}/keys/device.key"),
+        operator: None,
+    }];
+    for (name, _) in PERSON_AGENTS {
+        let actor = plan.agent_actor(name);
+        let key_file = format!("{PERSON_NODE}/keys/{}.key", role_key_name(&actor));
+        out.push(TeamProfile {
+            actor,
+            kind: "agent",
+            key_id: "k1",
+            key_file,
+            operator: Some(person.clone()),
+        });
+    }
+    out
+}
+
+impl TeamProfile {
+    /// The command, run where the home is, that registers the profile with `public_key` (again: nothing changes).
+    pub fn register_command(&self, public_key: &str) -> String {
+        let op = self
+            .operator
+            .as_deref()
+            .map(|o| format!(" --operator {}", sh(o)))
+            .unwrap_or_default();
+        format!(
+            "han home register {} --data {} --kind {} --key-id {} --public-key {}{op}",
+            sh(&self.actor),
+            sh(PERSON_HOME),
+            self.kind,
+            self.key_id,
+            sh(public_key)
+        )
+    }
 }
 
 /// One agent session's instance.
@@ -550,6 +724,86 @@ pub fn executor_start(plan: &ExecutorPlan) -> Result<String, CloudError> {
     ]))
 }
 
+/// The credits issuer's instance (`docs/payments.md`): a ledger on `han-pay/1`, reached through the relay only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerPlan {
+    /// The instance's name.
+    pub name: String,
+    /// The team relay URL.
+    pub relay: String,
+    /// The provider region.
+    pub region: String,
+}
+
+/// The issuer's instance: the template, the relay as its only egress, no credential.
+pub fn issuer_spec(plan: &IssuerPlan) -> Result<InstanceSpec, CloudError> {
+    let relay = relay_host(&plan.relay)?;
+    let mut spec = InstanceSpec::from_template(
+        &plan.name,
+        TEMPLATE,
+        Network::Allow(Role::Issuer.allowlist(&relay, &[])),
+    );
+    spec.region.clone_from(&plan.region);
+    Ok(spec)
+}
+
+/// The issuer's log, whose first lines name it (`issuer <node id>`).
+pub const CREDITS_LOG: &str = "/home/node/.han/credits/serve.log";
+
+/// The issuer's start script: the ledger served on the team relay. Its key (`node.key`, the issuer's node id) is
+/// made in the instance at the first start and never leaves it.
+pub fn issuer_start(plan: &IssuerPlan) -> Result<String, CloudError> {
+    relay_host(&plan.relay)?;
+    Ok(script(&[
+        "# The credits issuer, written by `han cloud credits up`; the template runs it at every start.".to_owned(),
+        "set -u".to_owned(),
+        format!("C={}", sh(CREDITS_DIR)),
+        "mkdir -p \"$C\"".to_owned(),
+        format!(
+            "exec han credits serve --data \"$C\" --relay {} > \"$C/serve.log\" 2>&1",
+            sh(&plan.relay)
+        ),
+    ]))
+}
+
+/// A ledger account or an idempotency key as one shell-safe word.
+fn ledger_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// The command that issues `amount_micros` credits to `account` (a node id) on the issuer's ledger, once per
+/// `key`.
+pub fn grant_command(account: &str, amount_micros: u64, key: &str) -> Result<String, CloudError> {
+    if !ledger_word(account) || !ledger_word(key) || amount_micros == 0 {
+        return Err(CloudError::Io(
+            "a grant names a node id, a positive amount and a key (letters, digits, - _ .)".into(),
+        ));
+    }
+    Ok(format!(
+        "han credits grant --data {} --account {} --amount-micros {amount_micros} --key {}",
+        sh(CREDITS_DIR),
+        sh(account),
+        sh(key)
+    ))
+}
+
+/// The command that shows `account`'s funds on the issuer's ledger.
+pub fn balance_command(account: &str) -> Result<String, CloudError> {
+    if !ledger_word(account) {
+        return Err(CloudError::Io(
+            "an account is a node id (letters, digits, - _ .)".into(),
+        ));
+    }
+    Ok(format!(
+        "han credits balance --data {} --account {}",
+        sh(CREDITS_DIR),
+        sh(account)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +816,7 @@ mod tests {
             region: "us".into(),
             budget_micros: None,
             credits_issuer: Some("issuerNodeId_1".into()),
+            team: false,
         }
     }
 
@@ -635,6 +890,74 @@ mod tests {
         let mut bad = person();
         bad.credits_issuer = Some("x; rm".into());
         assert!(person_start(&bad, "h").is_err());
+    }
+
+    #[test]
+    fn a_person_gets_a_front_door_and_a_worker_before_the_node_starts() {
+        let start = person_start(&person(), "web-ab12.agent37.app").unwrap();
+        for part in [
+            "export HAN_RELAY=\"$RELAY\"",
+            "han agent setup-harness gatekeeper --data \"$H/person\" --dir '/opt/han/pi' --node '/usr/local/bin/node'",
+            "han agent setup-harness pi --data \"$H/person\"",
+            "han key '/home/node/.han/person/keys/agent-lars-gatekeeper-lars-1.han.home.arpa.key'",
+            "han home register '@lars-coder:lars-1.han.home.arpa' --data \"$H/home\" --kind agent --key-id k1 --public-key \"$APK\" --operator \"$ACTOR\"",
+            "han agent set '@lars-gatekeeper:lars-1.han.home.arpa' --data \"$H/person\" --harness gatekeeper --sandbox none --allow-advisory --model-key-file \"$H/model-key\"",
+            "han agent set '@lars-coder:lars-1.han.home.arpa' --data \"$H/person\" --harness pi --sandbox none --allow-advisory >>",
+            "[ -f '/home/node/.han/person/agents/_lars_gatekeeper_lars_1_han_home_arpa/cards.json' ] ||",
+        ] {
+            assert!(start.contains(part), "{part} in\n{start}");
+        }
+        // the agents exist before the node may be asked to start one
+        let node = start.find("han node --actor").unwrap();
+        assert!(start.find("han agent set").unwrap() < node);
+        // the card names the worker by its actor, at its price
+        use base64::Engine as _;
+        let card_line = start.lines().find(|l| l.contains("cards.json")).unwrap();
+        let b64 = card_line
+            .split('\'')
+            .find(|w| w.starts_with("W3s"))
+            .unwrap();
+        let card: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card[0]["name"], "coder");
+        assert!(
+            card[0]["title"]
+                .as_str()
+                .unwrap()
+                .contains("@lars-coder:lars-1.han.home.arpa")
+        );
+        assert_eq!(card[0]["pricing"]["priceMicros"], CODER_PRICE_MICROS);
+    }
+
+    #[test]
+    fn the_issuer_reaches_only_the_relay_and_grants_by_node_id() {
+        let plan = IssuerPlan {
+            name: "han-credits".into(),
+            relay: "https://relay.example/".into(),
+            region: "us".into(),
+        };
+        let spec = issuer_spec(&plan).unwrap();
+        assert_eq!(spec.network, Network::Allow(vec!["relay.example".into()]));
+        assert!(spec.env.is_empty() && spec.public_ports.is_empty());
+        let start = issuer_start(&plan).unwrap();
+        assert!(start.contains(
+            "exec han credits serve --data \"$C\" --relay 'https://relay.example/' > \"$C/serve.log\""
+        ));
+        assert_eq!(
+            grant_command("aKMAl4em-Cx_v", 5_000_000, "journey-1").unwrap(),
+            "han credits grant --data '/home/node/.han/credits' --account 'aKMAl4em-Cx_v' --amount-micros 5000000 --key 'journey-1'"
+        );
+        assert!(grant_command("a; rm -rf", 1, "k").is_err());
+        assert!(grant_command("a", 0, "k").is_err());
+        assert_eq!(
+            balance_command("acct_1").unwrap(),
+            "han credits balance --data '/home/node/.han/credits' --account 'acct_1'"
+        );
+        assert!(balance_command("$(x)").is_err());
     }
 
     #[test]

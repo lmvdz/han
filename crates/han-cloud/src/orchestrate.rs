@@ -109,12 +109,20 @@ pub fn node_id_of(status: &str, actor: &str) -> Option<String> {
 }
 
 /// Makes the person's instance, writes its start script and the face's one-time `setup_code`, starts it and
-/// waits for the person's node to answer.
+/// waits for the person's node to answer. With `team_home` (the instance of the person whose home the team
+/// uses; `plan.team` must say so), the instance runs no home: the person's and their agents' keys are made in
+/// it, their public keys registered at the team home, and the team home's ticket written beside the node.
 pub async fn person_up<P: ComputeProvider>(
     p: &P,
     plan: &PersonPlan,
     setup_code: &str,
+    team_home: Option<&str>,
 ) -> Result<PersonUp, CloudError> {
+    if plan.team != team_home.is_some() {
+        return Err(CloudError::Io(
+            "a team member names the instance whose home the team uses, and only a team member does".into(),
+        ));
+    }
     let spec = roles::person_spec(plan)?;
     let made = p.create(&spec).await?;
     let id = made.id.clone();
@@ -127,15 +135,28 @@ pub async fn person_up<P: ComputeProvider>(
         let host = roles::url_host(&face)
             .ok_or_else(|| CloudError::Io(format!("not an https URL: {face}")))?
             .to_owned();
-        put_files(
-            p,
-            &id,
-            &[
-                FileSpec::new(WEB_SETUP_CODE, setup_code, 0o600),
-                FileSpec::new(START_FILE, roles::person_start(plan, &host)?, 0o700),
-            ],
-        )
-        .await?;
+        let mut files = vec![FileSpec::new(WEB_SETUP_CODE, setup_code, 0o600)];
+        if let Some(home) = team_home {
+            let ticket = run_ok(
+                p,
+                home,
+                &format!("cat {}", roles::sh(&format!("{}/home.ticket", roles::PERSON_HOME))),
+            )
+            .await?;
+            files.push(FileSpec::new(roles::TEAM_TICKET, ticket.trim(), 0o600));
+            for profile in roles::team_profiles(plan) {
+                let public_key = run_ok(p, &id, &format!("han key {}", roles::sh(&profile.key_file)))
+                    .await?
+                    .trim()
+                    .to_owned();
+                if public_key.is_empty() {
+                    return Err(CloudError::Io(format!("no key was made for {}", profile.actor)));
+                }
+                run_ok(p, home, &profile.register_command(&public_key)).await?;
+            }
+        }
+        files.push(FileSpec::new(START_FILE, roles::person_start(plan, &host)?, 0o700));
+        put_files(p, &id, &files).await?;
         start_role(p, &id).await?;
         let actor = plan.actor();
         let status = format!("han node status --data {}", roles::sh(PERSON_NODE));
@@ -208,6 +229,59 @@ pub async fn executor_up<P: ComputeProvider>(
             instance: id.clone(),
             public_key,
         })
+    }
+    .await;
+    or_delete(p, &id, up).await
+}
+
+/// The credits issuer's instance, up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerUp {
+    /// The instance.
+    pub instance: String,
+    /// The issuer's node id: what people's nodes are started with (`--credits-issuer`).
+    pub issuer: String,
+}
+
+/// The issuer's node id in the first lines of `han credits serve`.
+pub fn issuer_of(log: &str) -> Option<String> {
+    log.lines()
+        .find_map(|l| l.strip_prefix("issuer "))
+        .map(|i| i.trim().to_owned())
+        .filter(|i| !i.is_empty())
+}
+
+/// Makes the credits issuer's instance, starts its ledger and waits until it names itself.
+pub async fn credits_up<P: ComputeProvider>(
+    p: &P,
+    plan: &roles::IssuerPlan,
+) -> Result<IssuerUp, CloudError> {
+    let spec = roles::issuer_spec(plan)?;
+    let start = roles::issuer_start(plan)?;
+    let made = p.create(&spec).await?;
+    let id = made.id;
+    let up = async {
+        p.wait_running(&id, RUN_TIMEOUT).await?;
+        put_files(p, &id, &[FileSpec::new(START_FILE, start, 0o700)]).await?;
+        start_role(p, &id).await?;
+        let read = format!("cat {} 2>/dev/null || true", roles::sh(roles::CREDITS_LOG));
+        let until = tokio::time::Instant::now() + NODE_TIMEOUT;
+        loop {
+            let out = p.exec(&id, &read, &ExecOptions::default()).await?;
+            if let Some(issuer) = out.done().and_then(|(_, o)| issuer_of(o)) {
+                break Ok(IssuerUp {
+                    instance: id.clone(),
+                    issuer,
+                });
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err(CloudError::Timeout(format!(
+                    "the credits issuer (see {} in {id})",
+                    roles::CREDITS_LOG
+                )));
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
     .await;
     or_delete(p, &id, up).await
@@ -319,6 +393,7 @@ mod tests {
             region: "us".into(),
             budget_micros: None,
             credits_issuer: None,
+            team: false,
         }
     }
 
@@ -329,7 +404,7 @@ mod tests {
                 ok("service: none\nrunning: @sam:sam-1.han.home.arpa node n0de1d version 0.1.0\n")
             })
         });
-        let up = person_up(&m, &person(), "code-1234567890abcdef")
+        let up = person_up(&m, &person(), "code-1234567890abcdef", None)
             .await
             .unwrap();
         assert_eq!(up.node_id, "n0de1d");
@@ -378,8 +453,86 @@ mod tests {
         let m = Memory::new();
         let mut bad = person();
         bad.relay = "n0".into();
-        assert!(person_up(&m, &bad, "c").await.is_err());
+        assert!(person_up(&m, &bad, "c", None).await.is_err());
         assert!(m.ids().is_empty());
+        // a team member names the team's home, and only a team member does
+        assert!(person_up(&m, &person(), "c", Some("home")).await.is_err());
+        let mut member = person();
+        member.team = true;
+        assert!(person_up(&m, &member, "c", None).await.is_err());
+        assert!(m.ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_team_member_runs_no_home_and_is_registered_at_the_teams() {
+        let m = Memory::with_responder(|_, cmd| {
+            if cmd.starts_with("cat '/home/node/.han/home/home.ticket'") {
+                Some(ok("han1home.team\n"))
+            } else if let Some(file) = cmd.strip_prefix("han key ") {
+                Some(ok(&format!("PK{}\n", file.len())))
+            } else if cmd.starts_with("han home register") {
+                Some(ok("registered\n"))
+            } else {
+                cmd.starts_with("han node status").then(|| {
+                    ok("running: @sam:lars-1.han.home.arpa node n0de1d version 0.1.0\n")
+                })
+            }
+        });
+        let home = m
+            .create(&roles::person_spec(&PersonPlan {
+                name: "lars".into(),
+                server: "lars-1.han.home.arpa".into(),
+                ..person()
+            })
+            .unwrap())
+            .await
+            .unwrap()
+            .id;
+        let plan = PersonPlan {
+            server: "lars-1.han.home.arpa".into(),
+            team: true,
+            ..person()
+        };
+        let up = person_up(&m, &plan, "code", Some(&home)).await.unwrap();
+        assert_eq!(up.actor, "@sam:lars-1.han.home.arpa");
+        assert_eq!(
+            m.file(&up.instance, roles::TEAM_TICKET),
+            Some((b"han1home.team".to_vec(), 0o600))
+        );
+        let registered: Vec<String> = m
+            .execs(&home)
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| c.starts_with("han home register"))
+            .collect();
+        assert_eq!(registered.len(), 3, "{registered:?}");
+        assert!(registered[0].contains("'@sam:lars-1.han.home.arpa'") && registered[0].contains("--kind human"));
+        // the agents are Sam's own, never the team owner's of the same name
+        assert!(registered[1].contains("'@sam-gatekeeper:lars-1.han.home.arpa'"));
+        assert!(registered[2].contains("--operator '@sam:lars-1.han.home.arpa'"));
+        let start = String::from_utf8(m.file(&up.instance, START_FILE).unwrap().0).unwrap();
+        assert!(!start.contains("han seq") && !start.contains("han home"));
+        assert!(start.contains("--home \"$(cat \"/home/node/.han/team.ticket\")\""));
+    }
+
+    #[tokio::test]
+    async fn the_credits_issuer_comes_up_and_names_itself() {
+        let m = Memory::with_responder(|_, cmd| {
+            cmd.starts_with("cat '/home/node/.han/credits/serve.log'")
+                .then(|| ok("issuer iSsUeR_1\njournal seq 0 hash 00\n"))
+        });
+        let plan = roles::IssuerPlan {
+            name: "han-credits".into(),
+            relay: "https://relay.example/".into(),
+            region: "us".into(),
+        };
+        let up = credits_up(&m, &plan).await.unwrap();
+        assert_eq!(up.issuer, "iSsUeR_1");
+        let spec = m.spec(&up.instance).unwrap();
+        assert!(spec.env.is_empty());
+        assert_eq!(spec.network, Network::Allow(vec!["relay.example".into()]));
+        assert!(m.file(&up.instance, START_FILE).is_some());
+        assert_eq!(issuer_of("addr x\n"), None);
     }
 
     #[tokio::test]

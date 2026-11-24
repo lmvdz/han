@@ -18,6 +18,7 @@
   <nav id="nav" hidden>
     <button id="open-contacts" type="button">Contacts</button>
     <button id="open-invite" type="button">Invite</button>
+    <button id="open-agents" type="button">Agents</button>
     <button id="sign-out" type="button" class="quiet">Sign out</button>
   </nav>
 </header>
@@ -72,8 +73,39 @@
   <details>
     <summary>New space</summary>
     <label>Name <input id="space-name" value="contacts"></label>
+    <label>Repository <input id="space-repo" placeholder="github:owner/repo (optional: the Trusted team preset)" autocomplete="off" spellcheck="false"></label>
     <button id="space-create" type="button">Create space</button>
   </details>
+  <details id="join">
+    <summary>Join with an invite link</summary>
+    <p>Paste the link someone sent you: you join their space and become their contact.</p>
+    <textarea id="join-text" rows="4" autocomplete="off" spellcheck="false"></textarea>
+    <button id="join-go" type="button" class="primary">Join</button>
+  </details>
+</aside>
+
+<aside id="agents" class="drawer" hidden>
+  <header><h2>Agents</h2><button type="button" class="quiet close" data-close="agents">Close</button></header>
+  <section>
+    <h3>Confirm an agent you operate</h3>
+    <p>An agent or an executor whose profile names you as its operator acts only once you confirm it.</p>
+    <label>Agent <input id="confirm-actor" placeholder="@coder:server" autocomplete="off" spellcheck="false"></label>
+    <button id="confirm-go" type="button">Confirm with passkey</button>
+  </section>
+  <section>
+    <h3>Add a member to a space</h3>
+    <label>Who <input id="member-actor" placeholder="@name:server" autocomplete="off" spellcheck="false"></label>
+    <label>Space <select id="member-space" class="space-select"></select></label>
+    <button id="member-go" type="button">Add member</button>
+  </section>
+  <section>
+    <h3>Start an agent</h3>
+    <p>Your front door (the gatekeeper) answers what people send you while it runs.</p>
+    <label>Agent <input id="start-agent" placeholder="@gatekeeper:server" autocomplete="off" spellcheck="false"></label>
+    <label>Space <select id="start-space" class="space-select"></select></label>
+    <label>Repository <input id="start-repo" placeholder="github:owner/repo (optional)" autocomplete="off" spellcheck="false"></label>
+    <button id="start-go" type="button">Start</button>
+  </section>
 </aside>
 
 <div id="sheet" class="sheet" hidden>

@@ -638,6 +638,32 @@ function approval(row) {
   );
 }
 
+/**
+ * Someone who joined a space of the person's by an invite and waits to be admitted: the node admits on its own
+ * only where it may sign a membership without the person; where the passkey is required, the person admits here.
+ */
+function admission(row) {
+  const who = row.kind === "human" ? "a person" : row.operator_confirmed ? `an ${row.kind} confirmed by ${row.operator}` : `an ${row.kind} not confirmed by its operator`;
+  return h(
+    "li",
+    { class: "msg admission" },
+    h("div", { class: "meta" }, h("span", { class: "from" }, row.actor), h("span", { class: "badge" }, "wants in")),
+    h("p", { class: "text" }, `${row.actor} (${who}) joined ${row.space} with your invite and waits to be admitted.`),
+    h(
+      "div",
+      { class: "actions" },
+      button(
+        "Admit",
+        async () => {
+          await act({ type: "member_set", space: row.space, actor: row.actor, role: "member" });
+          toast(`${row.actor} is a member of ${row.space}`);
+        },
+        "primary",
+      ),
+    ),
+  );
+}
+
 function render() {
   const list = $("timeline");
   const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
@@ -653,7 +679,7 @@ function render() {
     items.length === 0 ? h("li", { class: "note" }, "No messages yet. Write @contact/agent and what you need.") : null,
     ...items.map((it) => (it.kind === "in" ? incoming(it.row) : it.kind === "out" ? outgoing(it.msg) : approval(it.row))),
   ];
-  list.replaceChildren(...kids.filter(Boolean));
+  list.replaceChildren(...kids.filter(Boolean), ...S.approvals.of("admission").map(admission));
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
@@ -731,14 +757,16 @@ function renderContacts() {
 // ---------------------------------------------------------------- invites
 
 function renderSpaces() {
-  const sel = $("invite-space");
-  const current = sel.value;
   // a profile space is a person's or agent's own record, not a place to invite anyone to
   const spaces = S.spaces
     .of("space_status")
     .map((r) => r.space)
     .filter((s) => !s.startsWith("profile:"));
-  sel.replaceChildren(...spaces.map((s) => h("option", { value: s, selected: s === current }, s)));
+  for (const id of ["invite-space", "member-space", "start-space"]) {
+    const sel = $(id);
+    const current = sel.value;
+    sel.replaceChildren(...spaces.map((s) => h("option", { value: s, selected: s === current }, s)));
+  }
   $("invite-make").disabled = spaces.length === 0;
 }
 
@@ -777,8 +805,55 @@ async function makeInvite() {
 async function createSpace() {
   const name = $("space-name").value.trim();
   if (!name) return;
-  const r = await act({ type: "space_create", name, visibility: "members", join: "invite" });
+  const repo = $("space-repo").value.trim();
+  // with a repository: the Trusted team preset (routine landings on it after checks; every other effect asks
+  // an owner, a person)
+  const cmd = repo
+    ? { type: "space_create_trusted", name, repos: [repo] }
+    : { type: "space_create", name, visibility: "members", join: "invite" };
+  const r = await act(cmd);
   toast(`Space ${r.space} created`);
+}
+
+async function joinSpace() {
+  const ticket = $("join-text").value.trim();
+  if (!ticket) return;
+  const r = await act({ type: "space_join", ticket });
+  $("join-text").value = "";
+  toast(`Joined ${r.space || "the space"}`);
+}
+
+/** The operator's confirmation: `member.set {you: owner}` in the agent's profile space, signed by the passkey. */
+async function confirmAgent() {
+  const actor = $("confirm-actor").value.trim();
+  if (!actor) return;
+  const profile = "profile:" + actor;
+  // following it again is no fault: confirming twice, or after a refusal, starts from the same place
+  await act({ type: "space_follow", space: profile }).catch((e) => {
+    if (!/already followed/.test(problem(e))) throw e;
+  });
+  await act({ type: "space_await", space: profile, timeout_ms: 30000 });
+  await act({ type: "member_set", space: profile, actor: S.me.actor, role: "owner" });
+  $("confirm-actor").value = "";
+  toast(`You confirmed ${actor}`);
+}
+
+async function addMember() {
+  const actor = $("member-actor").value.trim();
+  const space = $("member-space").value;
+  if (!actor || !space) return;
+  await act({ type: "member_set", space, actor, role: "member" });
+  $("member-actor").value = "";
+  toast(`${actor} is a member of ${space}`);
+}
+
+async function startAgent() {
+  const agent = $("start-agent").value.trim();
+  const space = $("start-space").value;
+  const repo = $("start-repo").value.trim();
+  if (!agent || !space) return;
+  await act({ type: "agent_start", space, agent, ...(repo ? { repo } : {}) });
+  toast(`${agent} started`);
 }
 
 // ---------------------------------------------------------------- drawers and wiring
@@ -786,6 +861,7 @@ async function createSpace() {
 function closeDrawers() {
   $("contacts").hidden = true;
   $("invite").hidden = true;
+  $("agents").hidden = true;
 }
 
 function openDrawer(id) {
@@ -821,12 +897,17 @@ function wire() {
   $("replying-cancel").addEventListener("click", stopReply);
   $("open-contacts").addEventListener("click", () => openDrawer("contacts"));
   $("open-invite").addEventListener("click", () => openDrawer("invite"));
+  $("open-agents").addEventListener("click", () => openDrawer("agents"));
   for (const b of document.querySelectorAll("[data-close]")) b.addEventListener("click", closeDrawers);
   $("invite-make").addEventListener("click", () => makeInvite().catch(fail));
   $("invite-copy").addEventListener("click", () =>
     navigator.clipboard.writeText($("invite-text").value).then(() => toast("Copied"), fail),
   );
   $("space-create").addEventListener("click", () => createSpace().catch(fail));
+  $("join-go").addEventListener("click", () => joinSpace().catch(fail));
+  $("confirm-go").addEventListener("click", () => confirmAgent().catch(fail));
+  $("member-go").addEventListener("click", () => addMember().catch(fail));
+  $("start-go").addEventListener("click", () => startAgent().catch(fail));
   $("sign-out").addEventListener("click", signOut);
 }
 

@@ -16,11 +16,14 @@ RUN chmod 755 /usr/local/bin/han /usr/local/bin/han-instance
 # The session harness: the pi ACP adapter at the version and npm integrity the built-in driver pins, on the
 # checksum-verified Node 22 that `han agent setup-harness` downloads, and the pi CLI it drives. Node and pi are put
 # on /usr/local/bin, the PATH an agent gets.
-ARG PI_VERSION=0.73.1
+# pi-acp 0.0.34 asks pi for `get_available_thinking_levels`; @mariozechner/pi-coding-agent 0.73.1 answers that
+# without the request id, so session/new never returned. The pi CLI that pairs with the adapter is the renamed
+# package's release just before it (round-1 journey log, attempt 2).
+ARG PI_VERSION=0.87.1
 RUN han agent setup-harness pi --data /tmp/han-setup --dir /opt/han/pi \
  && NODE_DIR=$(ls -d /opt/han/pi/runtime/node-v22*) \
  && ln -s "$NODE_DIR/bin/node" /usr/local/bin/node \
- && PATH="$NODE_DIR/bin:$PATH" npm install -g --no-audit --no-fund --prefix /opt/han/pi-cli "@mariozechner/pi-coding-agent@$PI_VERSION" \
+ && PATH="$NODE_DIR/bin:$PATH" npm install -g --no-audit --no-fund --prefix /opt/han/pi-cli "@earendil-works/pi-coding-agent@$PI_VERSION" \
  && ln -s /opt/han/pi-cli/bin/pi /usr/local/bin/pi \
  && rm -rf /tmp/han-setup /root/.npm \
  && chmod -R a+rX /opt/han

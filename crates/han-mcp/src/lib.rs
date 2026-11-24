@@ -53,7 +53,7 @@ use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use front_door::front_door_tool_list;
+pub use front_door::{Work, front_door_tool_list, work_by_task, work_query};
 pub use tools::{HanTools, tool_list};
 
 /// The MCP names of the team tools, in the order they are listed. A snapshot test pins this list (SR-29).

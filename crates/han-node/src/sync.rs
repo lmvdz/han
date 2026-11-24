@@ -452,13 +452,18 @@ impl<T: Transport> Inner<T> {
                     Some(Some(f)) if f.kind == han_core::policy::ActorKind::Human || f.confirmed)
         };
         if ok {
-            let _ = Node::from_inner(Arc::clone(self))
+            // A node whose person must sign memberships with a passkey cannot admit alone: the admission then
+            // waits in the owner's Approvals view (an `Admission` row) for the person.
+            if let Err(e) = Node::from_inner(Arc::clone(self))
                 .execute(Command::MemberSet {
                     space: space.to_owned(),
                     actor: actor.to_owned(),
                     role: "member".into(),
                 })
-                .await;
+                .await
+            {
+                tracing::info!("{actor} waits for an owner to admit them to {space}: {e}");
+            }
         }
     }
 }

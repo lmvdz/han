@@ -406,7 +406,7 @@ impl Shared {
         let effect = req.effect.as_object().cloned().unwrap_or_default();
         let branch = self.workspace.branch.clone();
         match req.kind.as_str() {
-            "git_push" => {
+            "git_push" | "queue_land" => {
                 let head = self
                     .vcs
                     .commit_all(
@@ -422,12 +422,6 @@ impl Shared {
                 if cs.files.is_empty() {
                     return Err("there is nothing to push: the branch has no changes".into());
                 }
-                let refname = format!("refs/heads/{branch}");
-                let from = self
-                    .vcs
-                    .remote_ref(&self.workspace.dir, &self.cfg.repo.source, &refname, None)
-                    .ok()
-                    .flatten();
                 let bundle = self
                     .vcs
                     .bundle(&self.workspace.dir, &self.workspace.base, &head)
@@ -438,6 +432,37 @@ impl Shared {
                         bundle.len()
                     ));
                 }
+                let blob = json!({
+                    "hash": han_core::ids::sha256_hex(&bundle),
+                    "size": bundle.len(),
+                    "type": han_vcs::BUNDLE_MEDIA_TYPE,
+                });
+                if req.kind == "queue_land" {
+                    let title = effect
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(req.summary.as_str());
+                    let plan = queue_land_plan(
+                        &self.cfg.repo.name,
+                        QueueLandChange {
+                            branch: &branch,
+                            base: &self.workspace.base,
+                            to: &head,
+                            changeset: &cs.digest,
+                            into: &self.cfg.repo.default_branch,
+                        },
+                        title,
+                        effect.get("body").and_then(Value::as_str),
+                        blob,
+                    );
+                    return Ok((plan, Some(bundle)));
+                }
+                let refname = format!("refs/heads/{branch}");
+                let from = self
+                    .vcs
+                    .remote_ref(&self.workspace.dir, &self.cfg.repo.source, &refname, None)
+                    .ok()
+                    .flatten();
                 let plan = json!({
                     "action": "git_push",
                     "target": self.cfg.repo.name,
@@ -449,11 +474,7 @@ impl Shared {
                         "changeset": cs.digest,
                         "changes": cs.summary(),
                     },
-                    "argsBlob": {
-                        "hash": han_core::ids::sha256_hex(&bundle),
-                        "size": bundle.len(),
-                        "type": han_vcs::BUNDLE_MEDIA_TYPE,
-                    }
+                    "argsBlob": blob,
                 });
                 Ok((plan, Some(bundle)))
             }
@@ -514,13 +535,46 @@ impl Shared {
                 ))
             }
             other => Err(format!(
-                "unknown kind {other}: use git_push, open_pr, http_request or land (land_try runs the checks)"
+                "unknown kind {other}: use git_push, open_pr, queue_land, http_request or land (land_try runs the checks)"
             )),
         }
     }
 }
 
-/// The largest bundle a `git_push` hands over: what the node API carries as one blob.
+/// The commits a `queue_land` hands to the merge queue.
+struct QueueLandChange<'a> {
+    branch: &'a str,
+    base: &'a str,
+    to: &'a str,
+    changeset: &'a str,
+    into: &'a str,
+}
+
+/// The plan of a `queue_land` (`docs/merge-queue.md`): the executor pushes the session's commits to `branch`,
+/// opens the pull request and lands it through HAN's merge queue on `into`. Only the members the executor's
+/// `queue.land` takes; the bundle is the `argsBlob`.
+fn queue_land_plan(
+    repo: &str,
+    change: QueueLandChange<'_>,
+    title: &str,
+    body: Option<&str>,
+    blob: Value,
+) -> Value {
+    let mut args = json!({
+        "branch": change.branch,
+        "base": change.base,
+        "to": change.to,
+        "changeset": change.changeset,
+        "title": crate::status::bound(title, 200),
+        "into": change.into,
+    });
+    if let Some(b) = body {
+        args["body"] = Value::String(crate::status::bound(b, 20_000));
+    }
+    json!({"action": "queue.land", "target": repo, "args": args, "argsBlob": blob})
+}
+
+/// The largest bundle a `git_push` or a `queue_land` hands over: what the node API carries as one blob.
 pub(crate) const MAX_BUNDLE: usize = 4 * 1024 * 1024;
 
 /// How often an upload of a `git_push`'s bundle is tried again while the home is away, and for how long.
@@ -1631,12 +1685,19 @@ async fn run_opened(
         state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
     }
 
-    // A front door's turns come from the person's `Talk` view: new or changed messages, by id only (R-24).
-    let mut talk = shared
-        .front_door
-        .as_ref()
-        .map(|f| f.api.view(crate::front_door::talk_query()));
+    // A front door's turns come from the person's `Talk` view: new or changed messages, by id only (R-24); the
+    // `Effects` view tells it how the work it started on a request goes.
+    let open_views = || {
+        shared.front_door.as_ref().map(|f| {
+            (
+                f.api.view(crate::front_door::talk_query()),
+                f.api.view(han_mcp::work_query()),
+            )
+        })
+    };
+    let (mut talk, mut work) = open_views().unzip();
     let mut talk_mirror = ViewMirror::new();
+    let mut work_mirror = ViewMirror::new();
     let mut attention = crate::front_door::Attention::default();
     let mut next_talk_turn = tokio::time::Instant::now();
     let mut reopen_talk = tokio::time::Instant::now();
@@ -1653,25 +1714,37 @@ async fn run_opened(
                 Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
                     talk_mirror.apply(ev);
                     if talk_mirror.needs_resync() {
-                        talk = None;
+                        (talk, work) = (None, None);
                         reopen_talk = tokio::time::Instant::now();
                     } else {
-                        attention.update(&talk_mirror.rows());
+                        attention.update(&talk_mirror.rows(), &han_mcp::work_by_task(&work_mirror.rows()));
                     }
                 }
-                // the view failed, lagged or ended: open it again shortly
+                // the view failed, lagged or ended: open both again shortly
                 _ => {
-                    talk = None;
-                    talk_mirror = ViewMirror::new();
+                    (talk, work) = (None, None);
+                    reopen_talk = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
+                }
+            },
+            ev = next_event(&mut work), if work.is_some() => match ev {
+                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
+                    work_mirror.apply(ev);
+                    if work_mirror.needs_resync() {
+                        (talk, work) = (None, None);
+                        reopen_talk = tokio::time::Instant::now();
+                    } else {
+                        attention.update(&talk_mirror.rows(), &han_mcp::work_by_task(&work_mirror.rows()));
+                    }
+                }
+                _ => {
+                    (talk, work) = (None, None);
                     reopen_talk = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
                 }
             },
             _ = tokio::time::sleep_until(reopen_talk), if talk.is_none() && shared.front_door.is_some() => {
                 talk_mirror = ViewMirror::new();
-                talk = shared
-                    .front_door
-                    .as_ref()
-                    .map(|f| f.api.view(crate::front_door::talk_query()));
+                work_mirror = ViewMirror::new();
+                (talk, work) = open_views().unzip();
             }
             _ = tokio::time::sleep_until(next_talk_turn), if attention.has_pending() => {
                 let driver = Driver {
@@ -2430,6 +2503,57 @@ mod tests {
             effect: json!({"method": "POST", "url": "http://x.example/"}),
         };
         let _ = req;
+    }
+
+    #[test]
+    fn a_queue_land_plan_carries_only_what_the_merge_queue_takes() {
+        let blob = json!({"hash": "ab", "size": 3, "type": han_vcs::BUNDLE_MEDIA_TYPE});
+        let plan = queue_land_plan(
+            "github:lmvdz/han-journey",
+            QueueLandChange {
+                branch: "han/1-sam-coder",
+                base: &"a".repeat(40),
+                to: &"b".repeat(40),
+                changeset: &"c".repeat(64),
+                into: "main",
+            },
+            &"t".repeat(300),
+            Some("adds sub"),
+            blob.clone(),
+        );
+        assert_eq!(plan["action"], "queue.land");
+        assert_eq!(plan["target"], "github:lmvdz/han-journey");
+        assert_eq!(plan["argsBlob"], blob);
+        let args = plan["args"].as_object().unwrap();
+        // han-exec's `queue.land` refuses any member it does not know
+        let known = [
+            "branch",
+            "base",
+            "to",
+            "changeset",
+            "title",
+            "body",
+            "into",
+            "source",
+        ];
+        assert!(args.keys().all(|k| known.contains(&k.as_str())), "{args:?}");
+        assert_eq!(args["into"], "main");
+        assert_eq!(args["body"], "adds sub");
+        assert!(args["title"].as_str().unwrap().len() <= 256);
+        let no_body = queue_land_plan(
+            "r",
+            QueueLandChange {
+                branch: "han/x",
+                base: "a",
+                to: "b",
+                changeset: "c",
+                into: "main",
+            },
+            "t",
+            None,
+            blob,
+        );
+        assert!(no_body["args"].get("body").is_none());
     }
 
     /// A node whose task view holds one task with this budget.

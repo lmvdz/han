@@ -27,9 +27,10 @@ async fn a_person_comes_up_on_agent37_and_goes_down() {
         region: "us".into(),
         budget_micros: None,
         credits_issuer: std::env::var("HAN_CREDITS_ISSUER").ok(),
+        team: false,
     };
     let code = format!("live-setup-{nanos:x}");
-    let up = person_up(&provider, &plan, &code)
+    let up = person_up(&provider, &plan, &code, None)
         .await
         .expect("the person comes up (a failed start deletes its instance)");
     println!("instance {}", up.instance);
