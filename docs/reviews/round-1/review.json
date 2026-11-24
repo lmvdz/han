@@ -1,0 +1,194 @@
+{
+ "gate_passed": true,
+ "safety_floor": {
+  "pass": true,
+  "failures": []
+ },
+ "scores": {
+  "P1": 50,
+  "P2": 35,
+  "P3": 45,
+  "P4": 78,
+  "E1": 45,
+  "E2": 75,
+  "E3": 40,
+  "E4": 70,
+  "E5": 35,
+  "S1": 50,
+  "S2": 45,
+  "S3": 12,
+  "S4": 68,
+  "S5": 8,
+  "S6": 20,
+  "M1": 60,
+  "M2": 35,
+  "M3": 60,
+  "M4": 70,
+  "M5": 55,
+  "M6": 15
+ },
+ "section_totals": {
+  "performance": 50.6,
+  "extensibility": 51.2,
+  "scalability": 38.3,
+  "modularity": 50.2
+ },
+ "weighted_total": 47.58,
+ "defects": [
+  {
+   "id": "D1",
+   "severity": "major",
+   "criterion": "gate",
+   "where": "deploy/journey/journey.py:832,249,335",
+   "problem": "The committed gate script cannot pass as written. It asks for `sub(a, b)`, which already landed in lmvdz/han-journey with PR #2. Its Chrome driver also hung at step 1 in 3 of 3 runs on this machine: Runtime.evaluate and Input.dispatchMouseEvent time out without --disable-gpu, and `wait` catches only Fail, not TimeoutError. My green run (4 min 24 s, $0.008, PR #3, one claim at attempt 1) used a temp copy with three changes: a `mul` ask, --disable-gpu, and a tolerant `wait`.",
+   "fix": "Derive the ask from the run id (unique function name) or reset the repo; launch Chrome with --disable-gpu; treat a CDP timeout as a retry inside `wait`."
+  },
+  {
+   "id": "D2",
+   "severity": "major",
+   "criterion": "gate",
+   "where": "crates/han-node/src/node.rs:1432; deploy/journey/journey.py:820",
+   "problem": "One of my two runs that got past step 1 failed at step 2: Lars's face answered 'the records of profile:@exec… have not arrived yet' when confirming the executor right after `han cloud executor up`. The face shows a pending sync as a hard error instead of waiting.",
+   "fix": "Have the face (or ConfirmAgent) wait or retry on a Pending::Space error, and have `executor up` return only once the profile is readable at the home."
+  },
+  {
+   "id": "D3",
+   "severity": "major",
+   "criterion": "M5",
+   "where": "crates/han-node/tests/session_api.rs:236",
+   "problem": "`owners_see_joiners_and_an_invite_can_admit_people_for_them` fails 5 of 5 runs at HEAD on Windows with 'closed: connection ended before the reply' (panic at tests/common/mod.rs:288). This is the invite and admit path the journey depends on.",
+   "fix": "Retry a dropped home link in the admit/join path, as the HEAD commit did for passkey_flow own_profile, and get the test green before claiming CI passes."
+  },
+  {
+   "id": "D4",
+   "severity": "major",
+   "criterion": "safety",
+   "where": "crates/han-cloud/src/roles.rs:468; crates/han-host/drivers/gatekeeper.json:30",
+   "problem": "The cloud gatekeeper runs with `--sandbox none --allow-advisory` as the same uid as `han node`. Probed live: its pi session lists the tools bash, edit, read and write, and keys/device.key, the agent keys and the presence-seal keys are readable by that uid. The driver's own gap note says the sandbox is the only gate, so R-24 and key custody rest on model obedience alone. Two live injection attempts were refused, so the floor is not failed, but nothing technical enforces it.",
+   "fix": "Run the gatekeeper with pi's built-in tools disabled (MCP tools only), under a separate uid or instance with no read access to the node's data directory."
+  },
+  {
+   "id": "D5",
+   "severity": "major",
+   "criterion": "M6",
+   "where": "crates/han-node/src/talk.rs:487; crates/han-node/src/node.rs:315-330",
+   "problem": "There is no test that injects a view-engine hang and checks messaging and signing. The code contradicts the claim: han-talk intake, accept/reply and the passkey signing flow all take the one engine mutex through `lock_engine`, which has no timeout. tests/rpc.rs:244 only shows the pipe still accepts connections.",
+   "fix": "Move talk state and signing off the engine lock (own lock or channel), then add a test that holds the engine and asserts a TalkSend round trip and a signed append complete."
+  },
+  {
+   "id": "D6",
+   "severity": "major",
+   "criterion": "S3",
+   "where": "crates/han-net/src/replay.rs:154-158; crates/han-seq/src/home.rs:331,365-390",
+   "problem": "There are no snapshots. `replay_space` refuses records that do not start at seq 1, and `load_space` folds the whole log on open. All spaces sit behind one `Mutex<Inner>` per home. No 1M-entry replay was measured.",
+   "fix": "Persist SpaceState at checkpoint seqs, resume load and replay from the latest one, give each space its own lock, and record a 1M-entry replay time."
+  },
+  {
+   "id": "D7",
+   "severity": "major",
+   "criterion": "E3",
+   "where": "crates/han-cloud/src/memory.rs:158; crates/han-cloud/src/lib.rs:21; apps/han/src/cloud.rs:331",
+   "problem": "Agent37 is the only real compute provider. The second implementation is an in-memory fake behind cfg(test) or the `memory` feature, and the CLI and roles hard-code Agent37 hosts and env names. Effect kinds and relays have no documented contract.",
+   "fix": "Add a real second provider, run `contract::check` against both and record the reports, and make `han cloud` generic over the trait."
+  },
+  {
+   "id": "D8",
+   "severity": "major",
+   "criterion": "E1",
+   "where": "Cargo.toml:13; crates/han-trust/src/lib.rs:238-259",
+   "problem": "`han-cards` is linked by no other crate, so no node can publish or search cards and there is no public directory in the system. The `group` level is never assigned, so groups of freely cooperating agents do not exist at the talk layer. Only the gatekeeper and priced-outcome patterns are exercised.",
+   "fix": "Wire card publish and directory search into the node API, derive group level from space membership in `decide`, and add node-level tests for both patterns."
+  },
+  {
+   "id": "D9",
+   "severity": "major",
+   "criterion": "P2",
+   "where": "crates/han-host/src/host.rs:1746-1756",
+   "problem": "A busy block cannot answer as an aside: a talk turn is awaited inline in the session's select loop, so a message waits for the running turn. No p95 delivery latency exists; my only data is about 0.5 s send-to-accept through the relay, two samples at UI resolution.",
+   "fix": "Give incoming requests a path that does not wait for the running turn, with a 15 s bound, and add a timed delivery test asserting p95."
+  },
+  {
+   "id": "D10",
+   "severity": "major",
+   "criterion": "P3",
+   "where": "crates/han-node/src/views.rs:1174-1215; crates/han-node/tests/rpc_load.rs:150",
+   "problem": "The B4 fix is `block_in_place` around the same global engine mutex, not a change to what holds it. The 10-client benchmark is #[ignore]d, asserts nothing and covers views only. I ran it (debug build): quiet p99 44.9 ms, but with a streaming session p99 117.7 ms and max 227.8 ms. There is no soak test.",
+   "fix": "Publish per changed input, compute views off the lock, turn the benchmark into an asserting CI test that includes `call`, and run and record a 24 h soak."
+  },
+  {
+   "id": "D11",
+   "severity": "major",
+   "criterion": "S2",
+   "where": "crates/han-node/src/talk.rs:151-156,476-487",
+   "problem": "han-talk's priority queues and back-pressure are undone in the node: the pump drains both queues into one 1000-item list and evicts the oldest item whatever its level. At the 600-per-minute public cap, a contact's held request is evicted within two minutes, and `busy` never reaches senders. The only flood test uses one stranger and 10 messages.",
+   "fix": "Keep per-level quotas in the Talk box, never evict Held or Ask items from contacts, and add a node-level flood test with many node ids."
+  },
+  {
+   "id": "D12",
+   "severity": "major",
+   "criterion": "S5",
+   "where": "integrations/han-github/src/main.rs:63-75",
+   "problem": "No webhook relay exists. han-github polls every repo on an interval, and PLAN.md:485 still lists the relay as to be designed.",
+   "fix": "Build the webhook receiver and fan-out, and measure API calls per hour with 100 or more agents."
+  },
+  {
+   "id": "D13",
+   "severity": "major",
+   "criterion": "S6",
+   "where": "crates/han-node/src/api/preset.rs:36",
+   "problem": "There is no approval batching, no 'always' rule created from an approval, and no per-day cap on asks. The default preset requires a human owner approval for every action.",
+   "fix": "Add approve-and-remember that writes an ApprovalRule, a grouped approve, a front-door ask budget, and a simulation asserting approvals per day stay bounded as agents grow."
+  },
+  {
+   "id": "D14",
+   "severity": "major",
+   "criterion": "gate",
+   "where": "crates/han-cloud/src/orchestrate.rs (person_up --team); deploy/journey/journey.py:918-919,967-978",
+   "problem": "The journey is narrower than the gate text. Sam gets no home of his own (homes do not federate, so both share Lars's). Signup is an operator running `han cloud` with the provider key. The script records the CI conclusions on main but never fails on them. Replay runs on Sam's copy only. No manual phone run is recorded.",
+   "fix": "Federate profiles between homes or state the limit, fail step 5 on any non-success check, replay on every member, and record the phone run."
+  },
+  {
+   "id": "D15",
+   "severity": "minor",
+   "criterion": "P1",
+   "where": "docs/relay.md:39-43",
+   "problem": "Dial latency has one hand-timed sample (0.55 s relayed, about 0.1 s direct), no p50. My run took 83 s for signup and 82 s for invite and setup before the first message, and the owner must admit the joiner with a passkey tap.",
+   "fix": "Add a dial benchmark that reports p50 direct and relayed, and time signup to first message in the journey with an assertion of 120 s."
+  },
+  {
+   "id": "D16",
+   "severity": "minor",
+   "criterion": "E5",
+   "where": "crates/han-seq/src/conn.rs:521-529; crates/han-cards/src/service.rs:225; crates/han-talk/src/lib.rs (take)",
+   "problem": "There is no version negotiation: han/1 and the cards service refuse any version but 1, and han-talk never reads `v`. TrustBook is deny_unknown_fields, so a book written by N+1 will not load on N. No N and N+1 interop test exists.",
+   "fix": "Pick the highest common version in hello, define behaviour for a higher `v`, and add an N/N+1 test per protocol."
+  },
+  {
+   "id": "D17",
+   "severity": "minor",
+   "criterion": "M1",
+   "where": "crates/han-net/Cargo.toml:15",
+   "problem": "The transport crate depends on the sequencer (`han-seq`), so han-talk, han-cards and han-pay link the space layer and rusqlite. The layering tests pass because they do not ban this edge.",
+   "fix": "Split carrier, frames and MemTransport into a crate below han-seq and add layering assertions for talk, trust, cards and pay."
+  },
+  {
+   "id": "D18",
+   "severity": "minor",
+   "criterion": "M2",
+   "where": "PLAN.md:147-158; crates/han-node/src/api/command.rs:38-643",
+   "problem": "The node API is documented as 14 commands and 8 queries; the code has about 53 Command and 21 Query variants, several pattern-specific (TalkWork, TalkRoute, Pay*, SpaceCreateTrusted). Nothing counts or justifies the real surface.",
+   "fix": "Add a table of every variant with its reason and a test that pins the count to the doc."
+  }
+ ],
+ "strongest_points": [
+  "The journey ran green live from a CLI built at HEAD: two cloud nodes, virtual passkeys, quote and 2 XHC hold, PR #3 merged through the merge queue with `full` green, payment 10→8 / 0→2 XHC, replay of 11 records all `allow`, five instances deleted.",
+  "At-most-once held live and in tests: one effect.claim at attempt 1 and exactly one PR; han-exec executor, lane, ledger and queue_land suites all pass.",
+  "The session instance is contained: empty env, no git credentials, a direct push fails with 'could not read Username', example.com and api.github.com are blocked, and egress is the relay, the model router and github.com only.",
+  "Sender identity comes from the QUIC handshake key (crates/han-talk/src/lib.rs `take`); the message has no sender field and the trust book maps node id to actor.",
+  "R-24 held under two live injection attempts: the gatekeeper called only talk_inbox and talk_reply, no bash, and refused both.",
+  "Idle cost is low: a local homeless node used 0.000 CPU-seconds in 90 s at 33 MB; cloud nodes sat at 60–64 MB RSS and under 1 % CPU.",
+  "Contacts talked with n0 unreachable: every cloud instance's allow-list excludes n0 and all traffic went through the self-hosted relay.",
+  "The 100k-card directory is indexed and measured: I ran it (debug) at lookup p99 3.1 ms and two-token search p99 9.3 ms.",
+  "A custom trust level is data and is enforced at the node (tests/talk.rs passes); the wire vectors pass over both QUIC and the in-memory transport."
+ ]
+}
