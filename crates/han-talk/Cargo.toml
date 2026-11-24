@@ -1,0 +1,20 @@
+[package]
+name = "han-talk"
+description = "Person-to-person messages between HAN nodes over `han-talk/1`: requests and replies addressed to a person's agents, judged by the receiver's trust book against the key the connection proved."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+han-core.workspace = true
+han-net.workspace = true
+han-trust = { path = "../han-trust", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true

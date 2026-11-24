@@ -1,0 +1,203 @@
+//! [Agent37](https://www.agent37.com/docs): gVisor sandboxes and KVM VMs, egress lists, fork, exec.
+//!
+//! Two planes take the same `sk_live_` key: `api.agent37.com` (instances) with `Authorization: Bearer`, and
+//! `sandbox.agent37.app` (exec) with `X-Agent37-Key`. The key is held in memory only; it is never written to an
+//! instance, a log or a file by this crate.
+
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+use crate::{
+    CloudError, ComputeProvider, ExecOptions, ExecResult, Instance, InstanceSpec, Isolation,
+    Network,
+};
+
+const API: &str = "https://api.agent37.com/v1/instances";
+const EXEC: &str = "https://sandbox.agent37.app/v1/instances";
+
+/// An Agent37 workspace.
+pub struct Agent37 {
+    key: String,
+    http: reqwest::Client,
+}
+
+impl std::fmt::Debug for Agent37 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Agent37 { key: <redacted> }")
+    }
+}
+
+fn io(e: impl std::fmt::Display) -> CloudError {
+    CloudError::Io(e.to_string())
+}
+
+impl Agent37 {
+    /// A workspace reached with `key`.
+    pub fn new(key: String) -> Result<Self, CloudError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(960)) // exec waits up to 15 minutes for its command
+            .tcp_keepalive(Duration::from_secs(30)) // a long exec is silent until it ends
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(io)?;
+        Ok(Agent37 { key, http })
+    }
+
+    /// A workspace whose key is in the environment variable `AGENT37_API_KEY`.
+    pub fn from_env() -> Result<Self, CloudError> {
+        let key = std::env::var("AGENT37_API_KEY")
+            .map_err(|_| CloudError::Io("AGENT37_API_KEY is not set".into()))?;
+        Self::new(key)
+    }
+
+    async fn api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CloudError> {
+        let mut req = self
+            .http
+            .request(method, format!("{API}{path}"))
+            .bearer_auth(&self.key);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        answer(req.send().await.map_err(io)?).await
+    }
+}
+
+async fn answer(resp: reqwest::Response) -> Result<Value, CloudError> {
+    let status = resp.status();
+    let text = resp.text().await.map_err(io)?;
+    if !status.is_success() {
+        let message = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .unwrap_or(text);
+        return Err(CloudError::Provider {
+            provider: "agent37",
+            status: status.as_u16().to_string(),
+            message,
+        });
+    }
+    if status == StatusCode::NO_CONTENT || text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text).map_err(io)
+}
+
+fn network_json(n: &Network) -> Value {
+    match n {
+        Network::AllowAll => json!("allow-all"),
+        Network::DenyAll => json!("deny-all"),
+        Network::Allow(list) => json!({ "allow": list }),
+    }
+}
+
+fn instance(v: &Value) -> Result<Instance, CloudError> {
+    match (v["id"].as_str(), v["status"].as_str()) {
+        (Some(id), Some(status)) => Ok(Instance {
+            id: id.to_owned(),
+            status: status.to_owned(),
+        }),
+        _ => Err(io(format!("not an instance: {v}"))),
+    }
+}
+
+impl ComputeProvider for Agent37 {
+    fn name(&self) -> &'static str {
+        "agent37"
+    }
+
+    async fn create(&self, spec: &InstanceSpec) -> Result<Instance, CloudError> {
+        let mut resources = json!({ "cpu": spec.cpu, "memory": spec.memory_gb });
+        if let Some(d) = spec.disk_gb {
+            resources["disk"] = json!(d);
+        }
+        let mut body = json!({
+            "name": spec.name,
+            "region": spec.region,
+            "resources": resources,
+            "env": spec.env,
+            "network": network_json(&spec.network),
+        });
+        if spec.isolation == Isolation::Vm {
+            body["type"] = json!("vm");
+        }
+        if let Some(t) = &spec.image {
+            body["template"] = json!(t);
+        }
+        instance(&self.api(Method::POST, "", Some(body)).await?)
+    }
+
+    async fn get(&self, id: &str) -> Result<Instance, CloudError> {
+        instance(&self.api(Method::GET, &format!("/{id}"), None).await?)
+    }
+
+    async fn exec(
+        &self,
+        id: &str,
+        command: &str,
+        opts: &ExecOptions,
+    ) -> Result<ExecResult, CloudError> {
+        let mut body = json!({ "command": command });
+        if opts.root {
+            body["user"] = json!("root");
+        }
+        if opts.background {
+            body["background"] = json!(true);
+        }
+        let resp = self
+            .http
+            .post(format!("{EXEC}/{id}/exec"))
+            .header("X-Agent37-Key", &self.key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(io)?;
+        let v = answer(resp).await?;
+        if let Some(pid) = v["pid"].as_u64() {
+            return Ok(ExecResult::Started { pid });
+        }
+        Ok(ExecResult::Done {
+            exit_code: v["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+                .ok_or_else(|| io(format!("no exit code: {v}")))?,
+            stdout: v["stdout"].as_str().unwrap_or_default().to_owned(),
+            stderr: v["stderr"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
+    async fn set_network(&self, id: &str, network: &Network) -> Result<(), CloudError> {
+        self.api(
+            Method::PATCH,
+            &format!("/{id}"),
+            Some(json!({ "network": network_json(network) })),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn fork(&self, id: &str, name: &str) -> Result<Instance, CloudError> {
+        instance(
+            &self
+                .api(
+                    Method::POST,
+                    &format!("/{id}/fork"),
+                    Some(json!({ "name": name })),
+                )
+                .await?,
+        )
+    }
+
+    async fn delete(&self, id: &str) -> Result<(), CloudError> {
+        self.api(Method::DELETE, &format!("/{id}"), None)
+            .await
+            .map(|_| ())
+    }
+}

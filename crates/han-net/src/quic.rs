@@ -1,7 +1,8 @@
 //! The iroh implementation of [`Transport`]: QUIC with TLS 1.3, ALPN `han/1`, dialled by node id (G-07).
 //!
 //! The node id is the Ed25519 public key of the device's signing key (N-01), so one key both signs entries
-//! and authenticates the endpoint.
+//! and authenticates the endpoint. The same endpoint may also speak [`TALK_ALPN`], the person-to-person
+//! messages of `han-talk` (round 33, G3): [`IrohTransport::talk`] is a [`Transport`] for it.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -25,6 +26,9 @@ use crate::transport::{Connection, RecvStream, SendStream, Transport};
 
 /// The ALPN of the binding.
 pub const ALPN: &[u8] = b"han/1";
+
+/// The ALPN of person-to-person messages between nodes (`han-talk`).
+pub const TALK_ALPN: &[u8] = b"han-talk/1";
 
 /// Concurrent streams of each kind a peer may open: one unidirectional stream per live call, at most
 /// `maxFollows` of them, and some for the control stream.
@@ -54,6 +58,8 @@ pub struct IrohOptions {
     pub relay: RelayChoice,
     /// An extra check on every incoming connection before its handshake (N-02, G-08), run first.
     pub incoming_filter: Option<IncomingFilter>,
+    /// Also accept [`TALK_ALPN`] connections, for [`IrohTransport::talk`].
+    pub talk: bool,
 }
 
 impl IrohOptions {
@@ -64,15 +70,18 @@ impl IrohOptions {
             bind: None,
             relay: RelayChoice::N0,
             incoming_filter: None,
+            talk: false,
         }
     }
 }
 
-/// A QUIC endpoint speaking `han/1`.
+/// A QUIC endpoint speaking `han/1` (or, from [`IrohTransport::talk`], `han-talk/1`).
 #[derive(Clone)]
 pub struct IrohTransport {
     endpoint: Endpoint,
+    alpn: &'static [u8],
     incoming: Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>,
+    talk: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
 }
 
 fn dial_err(e: impl std::fmt::Display) -> NetError {
@@ -100,17 +109,41 @@ impl IrohTransport {
             }
         }
         .secret_key(SecretKey::from_bytes(&opts.secret))
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(if opts.talk {
+            vec![ALPN.to_vec(), TALK_ALPN.to_vec()]
+        } else {
+            vec![ALPN.to_vec()]
+        })
         .transport_config(config);
         if let Some(addr) = opts.bind {
             builder = builder.bind_addr(addr).map_err(dial_err)?;
         }
         let endpoint = builder.bind().await.map_err(dial_err)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(pump(endpoint.clone(), opts.incoming_filter, tx));
+        let (talk_tx, talk_rx) = if opts.talk {
+            let (t, r) = mpsc::unbounded_channel();
+            (Some(t), Some(Arc::new(Mutex::new(r))))
+        } else {
+            (None, None)
+        };
+        tokio::spawn(pump(endpoint.clone(), opts.incoming_filter, tx, talk_tx));
         Ok(IrohTransport {
             endpoint,
+            alpn: ALPN,
             incoming: Arc::new(Mutex::new(rx)),
+            talk: talk_rx,
+        })
+    }
+
+    /// The same endpoint as a [`Transport`] of `han-talk/1`: it dials with that ALPN and accepts the talk
+    /// connections. `None` unless bound with [`IrohOptions::talk`].
+    pub fn talk(&self) -> Option<IrohTransport> {
+        let talk = self.talk.clone()?;
+        Some(IrohTransport {
+            endpoint: self.endpoint.clone(),
+            alpn: TALK_ALPN,
+            incoming: Arc::clone(&talk),
+            talk: Some(talk),
         })
     }
 
@@ -143,11 +176,13 @@ impl IrohTransport {
     }
 }
 
-/// Accepts incoming connections: filters them before the handshake, and finishes handshakes concurrently.
+/// Accepts incoming connections: filters them before the handshake, finishes handshakes concurrently, and
+/// hands each to the queue of its ALPN.
 async fn pump(
     endpoint: Endpoint,
     filter: Option<IncomingFilter>,
     out: mpsc::UnboundedSender<IrohConnection>,
+    talk: Option<mpsc::UnboundedSender<IrohConnection>>,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     while let Some(incoming) = endpoint.accept().await {
@@ -181,14 +216,19 @@ async fn pump(
                 continue;
             }
         }
-        let (out, in_flight) = (out.clone(), Arc::clone(&in_flight));
+        let (out, talk, in_flight) = (out.clone(), talk.clone(), Arc::clone(&in_flight));
         in_flight.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             if let Ok(accepting) = incoming.accept()
                 && let Ok(conn) = accepting.await
-                && conn.alpn() == ALPN
             {
-                let _ = out.send(conn);
+                if conn.alpn() == ALPN {
+                    let _ = out.send(conn);
+                } else if conn.alpn() == TALK_ALPN
+                    && let Some(talk) = talk
+                {
+                    let _ = talk.send(conn);
+                }
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);
         });
@@ -243,7 +283,7 @@ impl Transport for IrohTransport {
         let target = to_endpoint_addr(addr)?;
         let conn = self
             .endpoint
-            .connect(target, ALPN)
+            .connect(target, self.alpn)
             .await
             .map_err(dial_err)?;
         Ok(IrohConn(conn))

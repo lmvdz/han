@@ -1,0 +1,11 @@
+# cargo run -p han-cloud --example contract -- us   (2026-11-24, Agent37 workspace, region us, gVisor 2 vCPU / 4 GB)
+PASS     1.2s  create and run  e30bmzrxmc
+PASS     0.7s  exec  Done { exit_code: 0, stdout: "ok\n", stderr: "" }
+PASS     0.2s  egress: allow-all reaches the internet  200
+PASS     0.2s  no link-local metadata service  000
+PASS     1.0s  egress: a list allows only what it lists  listed 200, other 000
+PASS     5.6s  egress: deny-all reaches nothing  000
+PASS    23.9s  fork keeps the disk  Done { exit_code: 0, stdout: "marker\n", stderr: "" }
+PASS     0.4s  delete  875cae3pqh: Ok(())
+PASS     0.3s  delete  e30bmzrxmc: Ok(())
+exit 0

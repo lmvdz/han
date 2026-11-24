@@ -34,7 +34,7 @@ pub use client::{CallStream, Client, Inbound, RawConn};
 pub use error::{NetError, Result};
 pub use mem::{MemNetwork, MemTransport};
 pub use profile::{ProfileDirectory, RemoteProfiles, verify_profile_chain};
-pub use quic::{ALPN, IrohOptions, IrohTransport, RelayChoice};
+pub use quic::{ALPN, IrohOptions, IrohTransport, RelayChoice, TALK_ALPN};
 pub use server::{ServeOptions, ServerHandle, serve};
 pub use ticket::{HomeTicket, InviteTicket};
 pub use transport::{Connection, Transport};

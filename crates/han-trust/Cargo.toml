@@ -1,0 +1,15 @@
+[package]
+name = "han-trust"
+description = "Trust levels as data: a person's contacts, groups and devices, each at a level that is a table of capabilities, and the pure decision a node takes for every incoming request."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
