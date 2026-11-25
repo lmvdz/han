@@ -1,0 +1,37 @@
+   Compiling iroh v1.3.0
+   Compiling han-seq v0.1.0 (H:\HAN\wt-goal\crates\han-seq)
+   Compiling han-net v0.1.0 (H:\HAN\wt-goal\crates\han-net)
+    Finished `release` profile [optimized] target(s) in 4m 00s
+     Running `target-s3\release\examples\s3_replay.exe`
+records: 1000000; snapshot after record 990000; 10000 records after it
+  stored through seq 50002
+  stored through seq 100002
+  stored through seq 150002
+  stored through seq 200002
+  stored through seq 250002
+  stored through seq 300002
+  stored through seq 350002
+  stored through seq 400002
+  stored through seq 450002
+  stored through seq 500002
+  stored through seq 550002
+  stored through seq 600002
+  stored through seq 650002
+  stored through seq 700002
+  stored through seq 750002
+  stored through seq 800002
+  stored through seq 850002
+  stored through seq 900002
+  stored through seq 950002
+  stored through seq 990000
+generate and store records 3..=990000: 234.806 s
+home open, 990000 records, no snapshot (verify + fold from seq 1, then snapshot at 990000): 72.237 s
+  stored through seq 1000000
+generate and store records 990001..=1000000: 18.235 s
+home reopen, 1000000 records, snapshot at 990000 (10000 records folded): 21.579 s
+append at seq 1000001..1000020 on the reopened home (fsync each): median 422.28 ms, max 905.65 ms
+home reopen, 1000020 records, snapshots hidden (verify + fold from seq 1): 70.261 s
+load 1000020 records from SQLite: 14.946 s
+replay_space, 1000020 records from seq 1 (chain, signatures, Policy, fold): 305.969 s
+snapshot at 990000 (118801061 bytes): verify 1.435 s; replay_space_from it, 10020 records: 5.065 s; total 6.501 s
+states equal: home reopened from seq 1 = replay from seq 1 = replay from the snapshot

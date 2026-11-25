@@ -1,0 +1,16 @@
+Command (from HAN worktree):
+HAN_SSH_HOST=omp-vps CARGO_INCREMENTAL=0 cargo run -p han-cloud --example contract --locked -j 1 -- ssh
+
+provider ssh region local (gVisor (runsc) container on omp-vps)
+PASS    20.8s  create and run  07fb7edecbb3
+PASS     2.0s  exec  Done { exit_code: 0, stdout: "ok\n", stderr: "" }
+PASS     2.1s  egress: allow-all reaches the internet  http 200 (curl exit 0)
+PASS     9.9s  no link-local metadata service  http 000 (curl exit 28)
+PASS     3.9s  allow-all still reaches none of the forbidden addresses  http://172.31.19.172:22/: http 000 (curl exit 7); http://100.122.138.37:22/: http 000 (curl exit 7)
+PASS    13.3s  egress: a list allows only what it lists  listed http 200 (curl exit 0), other http 000 (curl exit 6)
+PASS     8.7s  egress: deny-all reaches nothing  http 000 (curl exit 6)
+PASS    16.1s  fork keeps the disk  Done { exit_code: 0, stdout: "marker\n", stderr: "" }
+PASS     2.7s  delete  bb2f380fe72f: Ok(())
+PASS     2.7s  delete  07fb7edecbb3: Ok(())
+PASS     2.0s  a deleted instance reads as gone (404)  Err(Provider { provider: "ssh", status: "404", message: "no instance 07fb7edecbb3" })
+contract held

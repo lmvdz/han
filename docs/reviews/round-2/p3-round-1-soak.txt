@@ -1,0 +1,16 @@
+Baseline only: the run started before the round-2 node changes, from ~/han-src on omp-vps. It is not qualification evidence for round 2. Both benchmarks ran in the same test process at the same time.
+
+Command: HAN_BENCH_SECS=86400 cargo test -p han-node --release --test rpc_load -- --ignored --nocapture
+Source: omp-vps:~/soak-24h.log
+
+running 2 tests
+test views_with_ten_clients has been running for over 60 seconds
+test views_with_ten_clients_and_a_streaming_session has been running for over 60 seconds
+streaming session: 10 clients, 9618810 views in 86400 s: p50 273.7 ms, p99 1236.1 ms, max 5816.4 ms
+test views_with_ten_clients_and_a_streaming_session ... ok
+quiet node: 10 clients, 360534144 views in 86400 s: p50 5.6 ms, p99 34.7 ms, max 369.6 ms
+test views_with_ten_clients ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 86456.05s
+
+done 0
