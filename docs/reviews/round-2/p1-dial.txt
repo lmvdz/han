@@ -1,0 +1,9 @@
+   Compiling han-net v0.1.0 (H:\HAN\wt-goal\crates\han-net)
+    Finished `release` profile [optimized] target(s) in 47.34s
+     Running `target-s3\release\examples\dial_bench.exe --samples 50`
+{"at_unix":1795638921,"direct_addr":["99.147.129.253:55528"],"listener":"xBLJT5ZuLfvsA8kxan9vLcaP5rRSqOxcoNyn-J7TNLg","os":"windows","relay":"https://relay.3-16-206-80.sslip.io/","samples_each":50}
+
+thread 'main' (54360) panicked at crates\han-net\examples\dial_bench.rs:204:37:
+direct sample 0: dial timed out after 30 s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: process didn't exit successfully: `target-s3\release\examples\dial_bench.exe --samples 50` (exit code: 101)
