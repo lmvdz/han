@@ -372,18 +372,20 @@ async fn serve(data: &Path) -> Res<()> {
     {
         return Err("a standalone home or node is already using this setup; stop it before starting the managed setup".into());
     }
-    let crate::Cmd::Seq(args) =
-        crate::Cli::try_parse_from(["han", "seq", "--data", &data.join("home").to_string_lossy()])?
-            .command
-    else {
-        unreachable!()
-    };
+    // Parse only the role being started, not the entire application command tree.
+    #[derive(clap::Parser)]
+    struct ManagedSeq {
+        #[command(flatten)]
+        args: crate::seq::SeqArgs,
+    }
+    let ManagedSeq { args } =
+        ManagedSeq::try_parse_from(["han seq", "--data", &data.join("home").to_string_lossy()])?;
     eprintln!("setup: identity verified; starting production roles");
     // Both roles run in this process. Stopping or losing it cannot leave an untracked child daemon.
     // Each role owns an independent task: polling both inline adds the role call stacks to
     // the launcher's main-thread stack, which is particularly small on Windows.
     let mut home = tokio::spawn(async move {
-        Box::pin(crate::seq::run(*args))
+        Box::pin(crate::seq::run(args))
             .await
             .map_err(|e| e.to_string())
     });
