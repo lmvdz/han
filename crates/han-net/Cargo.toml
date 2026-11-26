@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "han-room-carrier"
+path = "src/bin/han-room-carrier.rs"
+
 [features]
 # The wire-vector runner (`wirevec`) and test-mode homes; see han-seq's `conformance`.
 conformance = ["han-seq/conformance"]
