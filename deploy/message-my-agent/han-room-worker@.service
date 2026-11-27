@@ -1,0 +1,21 @@
+# Install as a systemd USER service on the owner's dedicated rootless Linux host.
+# %i names an owner-provisioned role/room policy, not user input from HAN.
+[Unit]
+Description=HAN owner room controller (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/han/apps/message-my-agent
+ExecStart=/usr/bin/env node room-controller.mjs %h/.config/han/workers/%i.json %h/.config/han/owner.pub
+Environment=NODE_ENV=production
+UMask=0077
+Delegate=yes
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=35
+
+[Install]
+WantedBy=default.target

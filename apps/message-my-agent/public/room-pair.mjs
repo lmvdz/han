@@ -1,0 +1,6 @@
+const byId=id=>document.getElementById(id);
+async function api(path,method='GET',body){const r=await fetch('/api/room-devices'+path,{method,headers:body?{'Content-Type':'application/json'}:{},body:body&&JSON.stringify(body)});if(!r.ok)throw Error((await r.json()).error||'Request failed');return r.status===204?null:r.json();}
+async function refresh(){const {devices}=await api('');byId('keys').replaceChildren(...devices.map(({id})=>{const li=document.createElement('li'),button=document.createElement('button');li.append(id+' ');button.textContent='Revoke';button.onclick=()=>api('/'+encodeURIComponent(id),'DELETE').then(refresh).catch(show);li.append(button);return li;}));}
+const show=e=>{byId('status').textContent=e.message;};
+byId('pair').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{const options=await api('/pair/start','POST',{public_key:byId('key').value});const credential=await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(options)});await api('/pair','POST',{assertion:credential.toJSON()});byId('status').textContent='Security key paired.';byId('key').value='';await refresh();}catch(e){show(e);}finally{button.disabled=false;}};
+refresh().catch(show);

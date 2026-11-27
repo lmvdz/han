@@ -1,0 +1,17 @@
+User-agent: *
+Disallow: /
+Allow: /$
+Allow: /guide.html$
+Allow: /share-valley.png$
+Allow: /green-valley.svg$
+Allow: /factory-relay.svg$
+Allow: /mark.svg
+Allow: /site.css
+Allow: /site.mjs
+Allow: /relay.css
+Allow: /guide.css$
+Allow: /llms.txt$
+Allow: /agent-setup.txt$
+Allow: /sitemap.xml$
+
+Sitemap: https://messagemyagent.ai/sitemap.xml

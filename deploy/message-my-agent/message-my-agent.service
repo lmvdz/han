@@ -1,0 +1,23 @@
+[Unit]
+Description=Message My Agent account and provisioning service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=message-my-agent
+StateDirectoryMode=0700
+WorkingDirectory=/opt/han/apps/message-my-agent
+EnvironmentFile=/etc/message-my-agent/service.env
+ExecStart=/usr/bin/node server.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

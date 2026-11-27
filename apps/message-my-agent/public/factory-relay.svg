@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+  <title>Green Valley Works: the test lab and build shop</title>
+  <defs>
+    <radialGradient id="ground"><stop stop-color="#305447"/><stop offset=".66" stop-color="#203c30"/><stop offset="1" stop-color="#142a21"/></radialGradient>
+    <linearGradient id="metal" x2="1" y2="1"><stop stop-color="#e3e9c2"/><stop offset="1" stop-color="#809f89"/></linearGradient>
+    <pattern id="survey" width="48" height="24" patternUnits="userSpaceOnUse"><path d="m0 12 24-12 24 12-24 12z" fill="none" stroke="#87b596" stroke-width=".6"/></pattern>
+    <pattern id="tiles" width="36" height="18" patternUnits="userSpaceOnUse"><path d="m0 9 18-9 18 9-18 9z" fill="none" stroke="#6f8d76" stroke-width="1"/></pattern>
+    <g id="pine"><path d="M-2 5v-14h4V5z" fill="#10291e"/><path d="M0-40-12-14h5l-9 15L0 7 15 1 7-14h4z" fill="#54775c"/><path d="M0-40v47l15-6-8-15h4z" fill="#2e513d"/></g>
+    <g id="trees"><use href="#pine" x="-16" y="-6"/><use href="#pine" x="11"/><use href="#pine" y="8"/></g>
+    <g id="mast" stroke-linejoin="round"><path d="m-17-140 17-8 17 8-17 9z" fill="#c2ceac"/><path d="M-13-140-2-194h4l11 54M-11-148l18-13-13-12 9-10-6-7M11-148l-18-13 13-12-9-10 6-7" stroke="#b3cbb4" fill="none" stroke-width="2.7"/><path d="M0-193v-10m-10 11h20m-8-4H-3" stroke="#dcebd1" stroke-width="2.5"/><circle cy="-203" r="3" fill="currentColor"/></g>
+    <g id="shell">
+      <!-- Island edge, service slab, recessed workshop floor. -->
+      <path d="m-166 17 151-80 182 87-151 83z" fill="#14271f" opacity=".65" transform="translate(3 12)"/>
+      <path d="m-166 10 154-78 176 83-154 81z" fill="#728d70"/><path d="m-166 10 176 86v13l-176-85z" fill="#496650"/><path d="m10 96 154-81v13L10 109z" fill="#294a3c"/>
+      <path d="m-142 0 140-70 144 72L2 73z" fill="#a9bb9d"/><path d="m-142 0 140-70 144 72L2 73z" fill="url(#tiles)"/><path d="m-142 0 144 73v8l-144-72z" fill="#607a68"/><path d="m2 73 140-71v8L2 81z" fill="#395d4f"/>
+      <!-- Two rear walls left intact; both street-facing walls are cut away. -->
+      <path d="M-142 0v-83L-2-153v83z" fill="#577868"/><path d="M-2-153 142-81V2L-2-70z" fill="#385c50"/>
+      <g stroke="#769381" fill="none" stroke-width="2"><path d="M-134-9v-68L-6-141m-99 114v-63m42 43v-63m42 42v-64M7-136l126 63v63M37-124v66m49-42v66"/></g>
+      <g fill="currentColor"><path d="m-121-71 82-41v3l-82 41zM24-126l89 44v3l-89-44z"/></g>
+      <!-- Clerestory roof: a strip over the back wall exposes the production floor. -->
+      <path d="m-149-85 147-74 155 77-34 17L-2-126l-113 58z" fill="url(#metal)"/>
+      <path d="m-149-85 34 17v6l-34-17zm34 17L-2-126v6l-113 58z" fill="#637f6e"/><path d="m-2-126 121 61 34-17v6l-34 17L-2-120z" fill="#496957"/>
+      <g stroke="#839983" stroke-width="1.4"><path d="m-126-94 27 13m-5-25 27 13m-6-24 27 13m-6-24 27 13m-5-25 27 13M29-143l-23 12m49 1-23 12m48 1-23 12m49 0-23 12m48 1-23 12"/></g>
+      <use href="#mast"/>
+    </g>
+    <g id="bench"><path d="m-35-18 27-14 50 25-27 14z" fill="#b9cab1"/><path d="m-35-18 50 25v5l-50-25z" fill="#749282"/><path d="m15 7 27-14v5L15 12z" fill="#456854"/><path d="M-31-12v17l4 2v-17m38 21v17l4 2V13m21-14v17l4-2V-3" fill="#385749"/></g>
+    <g id="display"><path d="m-9-4 8-4 14 7-8 4z" fill="#658474"/><path d="M-1-4v-8l4 2v8z" fill="#496654"/><path d="m-18-39 40 20v24l-40-20z" fill="#c0cdb5"/><path d="m-16-36 36 18v19l-36-18z" fill="#173d33"/><path d="m-12-29 6 3 3-3 6 12 6-5 7 4" stroke="currentColor" stroke-width="2" fill="none"/></g>
+    <g id="robot"><ellipse cy="1" rx="19" ry="7" fill="#335643" opacity=".6"/><g stroke="#263f35" stroke-width="2" stroke-linejoin="round"><path d="m-12-12 7-3 4 2v12l-9 3-7-4zM4-7l6-3 5 2v11L7 6 1 3z" fill="#6f8c7c"/><path d="m-13-30 13-6 15 7v19L1-4l-14-7z" fill="#aabca4"/><path d="m1-24 14-5v19L1-4z" fill="#6f9080"/><path d="m-16-48 14-7 19 9v18L3-21l-19-9z" fill="#e0e6cd"/><path d="m3-39 14-7v18L3-21z" fill="#799b87"/><path d="m-13-44 14 7v9l-14-7z" fill="#1f4336"/></g><path d="m-10-40 3 2v3l-3-2zm6 3 3 2v3l-3-2z" fill="currentColor"/><path d="m-2-54 1-6" stroke="#c6d8bd" stroke-width="2"/><circle cx="-1" cy="-60" r="2.5" fill="currentColor"/><path d="m-12-24-5 8-9-4" fill="none" stroke="#435f50" stroke-width="7" stroke-linejoin="round"/><circle cx="-26" cy="-20" r="3.6" fill="currentColor"/></g>
+    <g id="press"><path d="m-26-4 26-13 28 14L2 12z" fill="#93ab97"/><path d="m-26-4 28 16v8l-28-15zm28 16 26-15v8L2 20z" fill="#58776a"/><path d="M-21-7v-44l8-4 7 4v45l-7 4z" fill="#537767"/><path d="m-24-52 17-9 36 18-17 9z" fill="#e1c888"/><path d="m-24-52 36 18v10l-36-18z" fill="#a88f62"/><path d="m12-34 17-9v10l-17 9z" fill="#776e52"/><path d="M9-28v12l5 3 6-3v-15z" fill="#b0c1ad"/></g>
+    <g id="rack"><path d="m-17-51 14-7 23 11-15 8z" fill="#b0c0a8"/><path d="m-17-51 22 12v42l-22-11z" fill="#375b50"/><path d="m5-39 15-8v42L5 3z" fill="#75947e"/><g stroke="#85a793" stroke-width="2"><path d="m-13-42 14 7m-14 1 14 7m-14 1 14 7m-14 1 14 7"/></g><path d="m-12-44 3 1.5m-3 14 3 1.5" stroke="currentColor" stroke-width="2"/></g>
+    <g id="belt"><path d="m-37-8 20-10 58 29-20 10z" fill="#c7c7a4"/><path d="m-37-8 58 29v7l-58-29z" fill="#638271"/><path d="m21 21 20-10v7L21 28z" fill="#446956"/><path d="m-30-7 15-7m-4 13 15-7m-4 13 15-7m-4 13 15-7m-4 13 15-7" stroke="#536956" stroke-width="4"/></g>
+    <g id="front"><path d="m-143 1 4 2v-37l-4-2zM138 4l4-2v-36l-4 2zM1 73l4-2V57l-4 2z" fill="#d5dfbd"/><path d="m-143-36 5-3 4 2-5 3zm281 4 4-2 4 2-4 2z" fill="currentColor"/><path d="m-93 38 49 24v4l-49-24zm134 30 38-20v4L41 72z" fill="currentColor"/></g>
+  </defs>
+  <g id="campus">
+    <rect x="-500" y="-400" width="1800" height="1250" fill="url(#ground)"/><rect x="-100" y="-50" width="1000" height="610" fill="url(#survey)" opacity=".2"/>
+    <g opacity=".55"><use href="#trees" x="75" y="157"/><use href="#trees" x="370" y="110"/><use href="#trees" x="699" y="158"/><use href="#trees" x="740" y="355"/><use href="#trees" x="318" y="440"/></g>
+    <path d="m328 0 108 54-62 31 68 34-59 30 47 24-55 29 47 24-40 21 43 22-60 30 40 20-44 23 54 27-56 29 58 29-45 23 34 17" fill="none" stroke="#456957" stroke-width="11"/><path d="m328 0 108 54-62 31 68 34-59 30 47 24-55 29 47 24-40 21 43 22-60 30 40 20-44 23 54 27-56 29 58 29-45 23 34 17" fill="none" stroke="#75917a" stroke-width="1.5"/>
+    <g transform="translate(585 302)" color="#ffe39e"><use href="#shell"/><use href="#press" x="-58" y="-26"/><use href="#rack" x="59" y="-49"/><use href="#belt" x="18" y="0"/><use href="#robot" x="-24" y="22"/><use href="#front"/></g>
+    <g transform="translate(205 326)" color="#bdf8b0"><use href="#shell"/><use href="#rack" x="-87" y="-41"/><use href="#bench" x="19" y="-19"/><use href="#display" x="22" y="-41"/><use href="#bench" x="-50" y="8"/><use href="#display" x="-54" y="-17"/><use href="#robot" x="17" y="33"/><use href="#front"/></g>
+    <g fill="#add2b3" font-family="monospace" font-size="13" letter-spacing="2"><text x="203" y="463" text-anchor="middle">01 / TEST LAB</text><text x="585" y="439" text-anchor="middle">02 / BUILD SHOP</text></g>
+  </g>
+  <g id="sample"><path d="m-6-2 8-4 7 4-8 4z" fill="#e2ffae"/><path d="m-6-2 7 4v3l-7-4z" fill="#8cbb7c"/></g>
+  <g id="part"><path d="m-8-7 8-4 10 5-8 4z" fill="#ffe1a0"/><path d="m-8-7 10 5v7l-10-5z" fill="#c0a173"/><path d="m2-2 8-4v7L2 5z" fill="#9b885e"/></g>
+  <use href="#campus"/>
+</svg>

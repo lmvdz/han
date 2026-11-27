@@ -1,0 +1,27 @@
+{
+  "name": "message-my-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "worker": "node room-controller.mjs",
+    "worker:policy": "node room-worker-policy.mjs",
+    "peer": "node peer-room.mjs",
+    "peer:harness": "node peer-room-harness.mjs",
+    "peer:bench": "node peer-room-bench.mjs",
+    "peer:grade": "node peer-room-grade.mjs",
+    "worker:grade": "node sandbox-grade.mjs",
+    "test": "node --test test.mjs rooms.test.mjs room-world.test.mjs room-controller.test.mjs room-workflow.test.mjs room-provider.test.mjs room-sandbox.test.mjs sandbox-grade.test.mjs peer-room-*.test.mjs ../han-web/tests/js/lib.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@simplewebauthn/server": "^13.2.2",
+    "express": "^5.1.0",
+    "stripe": "^20.0.0",
+    "zod": "^4.6.7"
+  }
+}
