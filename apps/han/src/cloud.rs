@@ -197,7 +197,14 @@ enum SessionsCmd {
         /// sessions wait for the next month and running ones are stopped. Unbounded when absent.
         #[arg(long, requires = "usage_file")]
         hours_per_month: Option<u64>,
-        /// Where the month's use is kept (one small JSON file per person).
+        /// Sessions this person may start per calendar month (UTC). Unbounded when absent.
+        #[arg(long, requires = "usage_file")]
+        starts_per_month: Option<u32>,
+        /// Sessions running at once.
+        #[arg(long, default_value_t = 4)]
+        max_running: usize,
+        /// The broker's ledger: the instances it started (it acts on no other) and the month's use. Without
+        /// it the broker remembers its instances only while it runs.
         #[arg(long)]
         usage_file: Option<std::path::PathBuf>,
     },
@@ -556,6 +563,8 @@ async fn sessions(provider_name: &str, cmd: SessionsCmd) -> Res<()> {
         every_secs,
         once,
         hours_per_month,
+        starts_per_month,
+        max_running,
         usage_file,
     } = cmd;
     broker::check_relay(&relay)?;
@@ -571,13 +580,14 @@ async fn sessions(provider_name: &str, cmd: SessionsCmd) -> Res<()> {
         model,
         budget_micros: cents_to_micros(budget_cents),
         extra_hosts: allow_hosts,
-        allowance: hours_per_month
-            .zip(usage_file)
-            .map(|(h, ledger)| broker::Allowance {
-                secs_per_month: h.saturating_mul(3600),
-                ledger,
-                now: broker::Allowance::system_now,
-            }),
+        limits: broker::Limits {
+            secs_per_month: hours_per_month.map(|h| h.saturating_mul(3600)),
+            starts_per_month,
+            max_running: max_running.max(1),
+        },
+        ledger: usage_file,
+        now: broker::system_now,
+        memory: Default::default(),
     };
     let every = Duration::from_secs(every_secs.clamp(2, 600));
     loop {

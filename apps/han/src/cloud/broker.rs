@@ -31,29 +31,51 @@ pub struct Broker {
     pub budget_micros: u64,
     /// Hosts every session may reach on top of its own.
     pub extra_hosts: Vec<String>,
-    /// The person's monthly compute allowance, when the operator bounds it.
-    pub allowance: Option<Allowance>,
-}
-
-/// A monthly bound on the seconds session instances run (each costs the operator while it runs). The
-/// broker meters every running session at every pass into `ledger`, so time it was down is counted at its
-/// next pass. Once the month's seconds are used, queued sessions wait for the next month and running ones
-/// are stopped.
-#[derive(Clone, Debug)]
-pub struct Allowance {
-    /// Seconds of session instances per calendar month (UTC).
-    pub secs_per_month: u64,
-    /// Where the month's use is kept.
-    pub ledger: PathBuf,
+    /// What the operator bounds per person.
+    pub limits: Limits,
+    /// Where the broker keeps what it started and the month's use; in memory only when absent.
+    pub ledger: Option<PathBuf>,
     /// The clock, in Unix seconds.
     pub now: fn() -> u64,
+    /// The ledger when it is kept in memory.
+    pub memory: std::sync::Arc<std::sync::Mutex<Usage>>,
 }
 
-/// What the ledger holds: the month, its seconds used, and when each running instance was last counted.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Usage {
+/// Per-person bounds on what sessions cost the operator. Each session instance costs while it runs, and each
+/// has its own model budget, so the month's instance seconds, the month's starts and the sessions running at
+/// once are all bounded. Past a monthly bound, queued sessions wait for the next UTC month and running ones are
+/// stopped (time) or left to finish (starts).
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Seconds of session instances per calendar month (UTC).
+    pub secs_per_month: Option<u64>,
+    /// Sessions started per calendar month (UTC).
+    pub starts_per_month: Option<u32>,
+    /// Sessions running at once.
+    pub max_running: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            secs_per_month: None,
+            starts_per_month: None,
+            max_running: 4,
+        }
+    }
+}
+
+/// What the ledger holds: the instances this broker started (instance -> queue entry; it acts on no other
+/// instance, whatever the person's queue says), the month, its seconds and starts, and when each running
+/// instance was last counted.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    owned: BTreeMap<String, String>,
     month: String,
     used_secs: u64,
+    #[serde(default)]
+    starts: u32,
     counted: BTreeMap<String, u64>,
 }
 
@@ -71,46 +93,30 @@ fn month_of(secs: u64) -> String {
     format!("{y:04}-{m:02}")
 }
 
-impl Allowance {
-    /// Unix seconds now.
-    pub fn system_now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
+/// Unix seconds now.
+pub fn system_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
-    fn load(&self) -> Usage {
-        std::fs::read(&self.ledger)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn save(&self, usage: &Usage) -> Result<(), CloudError> {
-        let io = |e: std::io::Error| CloudError::Io(format!("the allowance ledger: {e}"));
-        let tmp = self.ledger.with_extension("tmp");
-        let bytes = serde_json::to_vec(usage).map_err(|e| CloudError::Io(e.to_string()))?;
-        std::fs::write(&tmp, bytes).map_err(io)?;
-        std::fs::rename(&tmp, &self.ledger).map_err(io)
-    }
-
-    /// Counts the seconds each of `running` ran since it was last counted; returns whether the month's
-    /// allowance is used.
-    fn meter(&self, usage: &mut Usage, running: &[String]) -> bool {
-        let now = (self.now)();
+impl Usage {
+    /// A new month resets its seconds and starts; then each of `running` is charged the seconds since it was
+    /// last counted.
+    fn meter(&mut self, now: u64, running: &[String]) {
         let month = month_of(now);
-        if usage.month != month {
-            usage.month = month;
-            usage.used_secs = 0;
+        if self.month != month {
+            self.month = month;
+            self.used_secs = 0;
+            self.starts = 0;
         }
         let mut counted = BTreeMap::new();
         for id in running {
-            let last = usage.counted.get(id).copied().unwrap_or(now).min(now);
-            usage.used_secs = usage.used_secs.saturating_add(now - last);
+            let last = self.counted.get(id).copied().unwrap_or(now).min(now);
+            self.used_secs = self.used_secs.saturating_add(now - last);
             counted.insert(id.clone(), now);
         }
-        usage.counted = counted;
-        usage.used_secs >= self.secs_per_month
+        self.counted = counted;
     }
 }
 
@@ -225,23 +231,53 @@ impl Broker {
         })
     }
 
+    fn load(&self) -> Usage {
+        match &self.ledger {
+            Some(path) => std::fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default(),
+            None => self
+                .memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    fn store(&self, usage: &Usage) -> Result<(), CloudError> {
+        let Some(path) = &self.ledger else {
+            *self
+                .memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = usage.clone();
+            return Ok(());
+        };
+        let io = |e: std::io::Error| CloudError::Io(format!("the broker ledger: {e}"));
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(usage).map_err(|e| CloudError::Io(e.to_string()))?;
+        std::fs::write(&tmp, bytes).map_err(io)?;
+        std::fs::rename(&tmp, path).map_err(io)
+    }
+
     /// One pass over the queue; returns a line for each thing it did.
     pub async fn once<P: ComputeProvider>(&self, p: &P) -> Result<Vec<String>, CloudError> {
         let mut did = Vec::new();
         let entries = self.entries(p).await?;
-        let mut usage = self.allowance.as_ref().map(|a| (a, a.load()));
-        let spent = usage.as_mut().is_some_and(|(a, u)| {
-            let running: Vec<String> = entries
-                .iter()
-                .filter_map(|e| e.progress.as_ref())
-                .filter(|p| p.phase == Phase::Running)
-                .filter_map(|p| p.instance.clone())
-                .collect();
-            a.meter(u, &running)
-        });
-        if let Some((a, u)) = &usage {
-            a.save(u)?;
-        }
+        let mut u = self.load();
+        // only instances this broker started count, and only for the entry it started them for
+        let mine = |u: &Usage, e: &Entry, id: &str| u.owned.get(id) == Some(&e.entry);
+        let running: Vec<String> = entries
+            .iter()
+            .filter_map(|e| {
+                let p = e.progress.as_ref().filter(|p| p.phase == Phase::Running)?;
+                p.instance.clone().filter(|id| mine(&u, e, id))
+            })
+            .collect();
+        u.meter((self.now)(), &running);
+        let mut active = running.len();
+        let out_of_time = self.limits.secs_per_month.is_some_and(|s| u.used_secs >= s);
+        self.store(&u)?;
         for e in entries {
             let name = &e.request.name;
             let running = e.progress.as_ref().filter(|p| p.phase == Phase::Running);
@@ -253,38 +289,57 @@ impl Broker {
                     exit_code: None,
                     detail: "stopped before it started".into(),
                 }),
-                (None, false, false) if spent => {
-                    did.push(format!(
-                        "{name}: waiting (the monthly compute allowance is used)"
-                    ));
-                    continue;
-                }
-                (None, false, false) => Some(match self.start(p, &e).await {
-                    Ok(progress) => {
-                        // charged from now: the next pass counts the time since
-                        if let (Some((a, u)), Some(id)) = (usage.as_mut(), &progress.instance) {
-                            u.counted.insert(id.clone(), (a.now)());
-                            a.save(u)?;
-                        }
-                        progress
+                (None, false, false) => {
+                    let wait = if out_of_time {
+                        Some("the monthly compute allowance is used".to_owned())
+                    } else if self.limits.starts_per_month.is_some_and(|n| u.starts >= n) {
+                        Some("the monthly session starts are used".to_owned())
+                    } else if active >= self.limits.max_running {
+                        Some(format!("{active} sessions are running"))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = wait {
+                        did.push(format!("{name}: waiting ({why})"));
+                        continue;
                     }
-                    Err(why) => Progress {
-                        phase: Phase::Failed,
-                        instance: None,
-                        exit_code: None,
-                        detail: why,
-                    },
-                }),
+                    Some(match self.start(p, &e).await {
+                        Ok(progress) => {
+                            if let Some(id) = &progress.instance {
+                                // owned and charged from now: the next pass counts the time since
+                                u.owned.insert(id.clone(), e.entry.clone());
+                                u.counted.insert(id.clone(), (self.now)());
+                                u.starts = u.starts.saturating_add(1);
+                                active += 1;
+                                self.store(&u)?;
+                            }
+                            progress
+                        }
+                        Err(why) => Progress {
+                            phase: Phase::Failed,
+                            instance: None,
+                            exit_code: None,
+                            detail: why,
+                        },
+                    })
+                }
                 (Some(r), _, stop) => {
                     let Some(id) = r.instance.clone() else {
                         continue;
                     };
-                    if stop || spent {
+                    if !mine(&u, &e, &id) {
+                        // the queue lives on the person's box: an instance id there is a claim, not a fact
+                        did.push(format!(
+                            "{name}: left alone (instance {id} was not started by this broker)"
+                        ));
+                        continue;
+                    }
+                    let next = if stop || out_of_time {
                         let code =
                             orchestrate::session_stop(p, &id, orchestrate::STOP_GRACE).await?;
                         Some(Progress {
                             phase: Phase::Ended,
-                            instance: Some(id),
+                            instance: Some(id.clone()),
                             exit_code: code,
                             detail: if stop {
                                 "stopped".into()
@@ -299,19 +354,26 @@ impl Broker {
                                 p.delete(&id).await?;
                                 Some(Progress {
                                     phase: Phase::Ended,
-                                    instance: Some(id),
+                                    instance: Some(id.clone()),
                                     exit_code: Some(code),
                                     detail: String::new(),
                                 })
                             }
                             SessionState::Gone(why) => Some(Progress {
                                 phase: Phase::Failed,
-                                instance: Some(id),
+                                instance: Some(id.clone()),
                                 exit_code: None,
                                 detail: format!("its instance is {why}"),
                             }),
                         }
+                    };
+                    if next.is_some() {
+                        u.owned.remove(&id);
+                        u.counted.remove(&id);
+                        active = active.saturating_sub(1);
+                        self.store(&u)?;
                     }
+                    next
                 }
             };
             if let Some(progress) = next {
@@ -386,7 +448,10 @@ mod tests {
             model: "default".into(),
             budget_micros: 2_000_000,
             extra_hosts: vec![],
-            allowance: None,
+            limits: Limits::default(),
+            ledger: None,
+            now: system_now,
+            memory: Default::default(),
         }
     }
 
@@ -573,11 +638,9 @@ mod tests {
             .unwrap()
             .id;
         let mut b = broker(&person);
-        b.allowance = Some(Allowance {
-            secs_per_month: 3600,
-            ledger: dir.join("usage.json"),
-            now: clock,
-        });
+        b.limits.secs_per_month = Some(3600);
+        b.ledger = Some(dir.join("usage.json"));
+        b.now = clock;
         b.once(&m).await.unwrap();
         let first = queue.lock().unwrap()[0].progress.clone().unwrap();
         assert_eq!(first.phase, Phase::Running);
@@ -612,6 +675,80 @@ mod tests {
         assert_eq!(
             queue.lock().unwrap()[1].progress.as_ref().unwrap().phase,
             Phase::Running
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_instance_id_in_the_queue_is_acted_on_only_if_this_broker_started_it() {
+        // the person's box writes a stopped, running entry naming an instance the broker never started
+        let mut forged = queued("host-@coder:lars-1.han.home.arpa#t9");
+        forged.stop = true;
+        let queue = Arc::new(Mutex::new(vec![forged]));
+        let exit = Arc::new(Mutex::new(Some(0)));
+        let m = person_double(queue.clone(), exit.clone());
+        let spec = |n| han_cloud::InstanceSpec::sandbox(n, han_cloud::Network::AllowAll);
+        let person = m.create(&spec("person")).await.unwrap().id;
+        let victim = m.create(&spec("victim")).await.unwrap().id;
+        queue.lock().unwrap()[0].progress = Some(Progress {
+            phase: Phase::Running,
+            instance: Some(victim.clone()),
+            exit_code: None,
+            detail: String::new(),
+        });
+        let did = broker(&person).once(&m).await.unwrap();
+        assert!(did.iter().any(|l| l.contains("left alone")), "{did:?}");
+        assert!(
+            m.deleted().is_empty(),
+            "the broker deleted an instance it never started"
+        );
+        assert!(m.ids().contains(&victim));
+    }
+
+    #[tokio::test]
+    async fn sessions_running_at_once_and_starts_per_month_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("han-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = Arc::new(Mutex::new(
+            (1..=4)
+                .map(|i| queued(&format!("host-@coder:lars-1.han.home.arpa#t{i}")))
+                .collect::<Vec<_>>(),
+        ));
+        let exit = Arc::new(Mutex::new(None));
+        let m = person_double(queue.clone(), exit.clone());
+        let spec = han_cloud::InstanceSpec::sandbox("person", han_cloud::Network::AllowAll);
+        let person = m.create(&spec).await.unwrap().id;
+        let mut b = broker(&person);
+        b.limits = Limits {
+            secs_per_month: None,
+            starts_per_month: Some(3),
+            max_running: 2,
+        };
+        b.ledger = Some(dir.join("usage.json"));
+        let running = |q: &[Entry]| {
+            q.iter()
+                .filter(|e| {
+                    e.progress
+                        .as_ref()
+                        .is_some_and(|p| p.phase == Phase::Running)
+                })
+                .count()
+        };
+        let did = b.once(&m).await.unwrap();
+        assert_eq!(running(&queue.lock().unwrap()), 2, "{did:?}");
+        assert!(
+            did.iter().any(|l| l.contains("2 sessions are running")),
+            "{did:?}"
+        );
+        // both end: one more may start (3 a month), then the month's starts are used
+        *exit.lock().unwrap() = Some(0);
+        b.once(&m).await.unwrap();
+        *exit.lock().unwrap() = None;
+        let did = b.once(&m).await.unwrap();
+        assert_eq!(running(&queue.lock().unwrap()), 1, "{did:?}");
+        assert!(
+            did.iter().any(|l| l.contains("session starts are used")),
+            "{did:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

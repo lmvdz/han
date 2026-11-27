@@ -432,6 +432,9 @@ test('each running paid mailbox gets one allowance-bounded broker, stopped when 
     const { args, env } = launched[0];
     assert.deepEqual(args.slice(0, 7), ['cloud', '--provider', 'agent37', 'sessions', 'serve', '--person', 'i-a']);
     assert.equal(args[args.indexOf('--hours-per-month') + 1], '20');
+    for (const [flag, value] of [['--max-running', '2'], ['--starts-per-month', '60'], ['--budget-cents', '100']]) {
+      assert.equal(args[args.indexOf(flag) + 1], value, flag);
+    }
     assert.match(args[args.indexOf('--usage-file') + 1], /a\.json$/);
     assert.equal(env.AGENT37_API_KEY, 'agent-key');
     for (const k of ['STRIPE_SECRET_KEY', 'GITHUB_CLIENT_SECRET']) assert.equal(env[k], undefined);

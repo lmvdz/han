@@ -21,7 +21,9 @@ export function brokers(config, store, report = console.error, launch = spawn) {
 
   function startOne(id, instance) {
     const args = ['cloud', '--provider', 'agent37', 'sessions', 'serve', '--person', instance, '--relay', config.relay,
-      '--hours-per-month', String(config.sessionHours), '--usage-file', join(config.usageDir, `${id}.json`)];
+      '--hours-per-month', String(config.sessionHours), '--starts-per-month', String(config.sessionStarts ?? 60),
+      '--max-running', String(config.sessionsAtOnce ?? 2), '--budget-cents', String(config.sessionBudgetCents ?? 100),
+      '--usage-file', join(config.usageDir, `${id}.json`)];
     const child = launch(config.han, args, { env: env(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     children.set(id, { child, instance });
     const relay = (stream) => stream?.on('data', (b) => {
