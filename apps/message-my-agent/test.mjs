@@ -490,7 +490,7 @@ test('an executor gets a one-repository token only for its own account’s insta
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const node = publicKey.export({ format: 'jwk' }).x;
   const other = generateKeyPairSync('ed25519');
-  store.run('INSERT INTO github_executors VALUES (?, ?, NULL)', node, 'a');
+  store.run("INSERT INTO github_executors VALUES ('a', ?, 'x-1', '[\"acme/app\"]', 'running')", node);
   const ask = (fields, key = privateKey) => {
     const body = JSON.stringify({ v: 1, node, at: Math.floor(Date.now() / 1000), repo: 'acme/app', nonce: randomBytes(16).toString('base64url'), ...fields });
     return fetch(`${base}/github/token`, { method: 'POST', body,
@@ -514,4 +514,45 @@ test('an executor gets a one-repository token only for its own account’s insta
   // a lapsed account's executor gets nothing
   store.run("UPDATE accounts SET entitled=0 WHERE id='a'");
   assert.equal((await ask({})).status, 403);
+});
+
+test('a paid mailbox with a GitHub installation gets one executor for exactly its repositories', async () => {
+  const { executors } = await import('./executors.mjs');
+  const store = openStore(':memory:');
+  try {
+    store.run("INSERT INTO accounts (id, handle, entitled, box_state, instance) VALUES ('a', 'ada', 1, 'running', 'i-a')");
+    store.run("INSERT INTO github_installations VALUES ('a', 7, 'acme')");
+    let repos = ['acme/app'];
+    const gh = { repositories: async (i) => { assert.equal(i, 7); return repos; } };
+    const calls = [];
+    const node = 'N'.repeat(42) + 'A';
+    const launcher = {
+      async up(account, r) { calls.push(['up', account.handle, r]); return { instance: `x-${calls.length}`, node: calls.length === 1 ? node : 'M'.repeat(43) }; },
+      async down(instance) { calls.push(['down', instance]); },
+    };
+    const ex = executors(store, gh, launcher, () => {});
+    await ex.reconcileOne();
+    assert.deepEqual(calls, [['up', 'ada', ['acme/app']]]);
+    assert.deepEqual({ ...store.get('SELECT node, state FROM github_executors') }, { node, state: 'running' });
+    assert.equal(await ex.reconcileOne(), false, 'nothing changed');
+    // the person adds a repository on GitHub: the executor is replaced, serving both
+    repos = ['acme/app', 'acme/web'];
+    await ex.reconcileOne();
+    assert.deepEqual(calls.slice(1), [['down', 'x-1'], ['up', 'ada', ['acme/app', 'acme/web']]]);
+    // payment lapses: the executor goes
+    store.run("UPDATE accounts SET entitled=0 WHERE id='a'");
+    await ex.reconcileOne();
+    assert.deepEqual(calls.at(-1), ['down', 'x-3']);
+    assert.equal(store.get('SELECT count(*) AS n FROM github_executors').n, 0);
+    // a failed create is never retried on its own
+    store.run("UPDATE accounts SET entitled=1 WHERE id='a'");
+    launcher.up = async () => { throw new Error('timeout'); };
+    await ex.reconcileOne();
+    assert.equal(store.get('SELECT state FROM github_executors').state, 'uncertain');
+    const before = calls.length;
+    await ex.reconcileOne();
+    assert.equal(calls.length, before);
+  } finally {
+    store.db.close();
+  }
 });

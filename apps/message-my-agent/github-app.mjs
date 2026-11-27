@@ -37,6 +37,23 @@ export function githubApp(cfg, fetchFn = fetch) {
       }
       return null;
     },
+    // The installation's repositories (`owner/name`), read with a metadata-only token.
+    async repositories(installation) {
+      const res = await call(`${api}/app/installations/${installation}/access_tokens`, { method: 'POST',
+        headers: { ...headers, Authorization: `Bearer ${jwt()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ permissions: { metadata: 'read' } }) });
+      if (res.status !== 201) throw new Error(`GitHub token request failed (${res.status})`);
+      const { token: t } = await res.json();
+      const names = [];
+      for (let page = 1; page <= 10; page++) {
+        const list = await call(`${api}/installation/repositories?per_page=100&page=${page}`, { headers: { ...headers, Authorization: `Bearer ${t}` } });
+        if (!list.ok) throw new Error('GitHub repositories unavailable');
+        const { repositories = [] } = await list.json();
+        names.push(...repositories.map((r) => r.full_name).filter((n) => typeof n === 'string'));
+        if (repositories.length < 100) break;
+      }
+      return names.sort();
+    },
     // A token for one repository of the installation, or null when GitHub refuses it (not installed there).
     async mint(installation, repo) {
       const res = await call(`${api}/app/installations/${installation}/access_tokens`, { method: 'POST',
@@ -115,7 +132,7 @@ export function installGithub(app, { store, owner, session, origin, gh, now = ()
     try { run('INSERT INTO mint_nonces VALUES (?, ?)', m.nonce, t + 120_000); }
     catch { return refuse(401, 'nonce already used'); }
     const row = get(`SELECT i.installation, i.login FROM github_executors e JOIN github_installations i ON i.account=e.account
-      JOIN accounts a ON a.id=e.account WHERE e.node=? AND a.entitled=1`, m.node);
+      JOIN accounts a ON a.id=e.account WHERE e.node=? AND e.state='running' AND a.entitled=1`, m.node);
     if (!row || row.login.toLowerCase() !== repo[1].toLowerCase()) return refuse(403, 'repository not allowed');
     let minted;
     try { minted = await gh.mint(row.installation, repo[2]); } catch { return refuse(503, 'GitHub unavailable'); }

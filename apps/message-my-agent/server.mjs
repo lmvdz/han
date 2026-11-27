@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { brokers } from './brokers.mjs';
 import { githubApp, installGithub } from './github-app.mjs';
+import { executorLauncher, executors } from './executors.mjs';
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { digest, handlePattern, openStore, token } from './store.mjs';
 import { billing, compute, networks } from './providers.mjs';
@@ -336,5 +337,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   jobs.start();
   mkdirSync(config.usageDir, { recursive: true, mode: 0o700 });
   brokers(config, store).start();
+  if (github) executors(store, github, executorLauncher(config)).start();
   app.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? '127.0.0.1', () => console.log('Message My Agent is listening'));
 }
