@@ -1,8 +1,9 @@
 import express from 'express';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { brokers } from './brokers.mjs';
+import { githubApp, installGithub } from './github-app.mjs';
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { digest, handlePattern, openStore, token } from './store.mjs';
 import { billing, compute, networks } from './providers.mjs';
@@ -16,6 +17,17 @@ import { installWorkflow, managedRoom } from './room-workflow.mjs';
 import { memberWorldBriefing } from './room-world.mjs';
 import { installWorkerMcp } from './room-worker-mcp.mjs';
 
+// The GitHub App, when it is configured: its id and slug, the OAuth client that proves who installed it, and
+// its private key (a systemd credential, readable by this service alone).
+function githubConfig(env) {
+  const names = ['GITHUB_APP_ID', 'GITHUB_APP_SLUG', 'GITHUB_APP_CLIENT_ID', 'GITHUB_APP_CLIENT_SECRET'];
+  const keyFile = env.MMA_GITHUB_APP_KEY ?? (env.CREDENTIALS_DIRECTORY && join(env.CREDENTIALS_DIRECTORY, 'github-app.pem'));
+  if (!names.every((n) => env[n]) || !keyFile) return null;
+  if (!/^\d+$/.test(env.GITHUB_APP_ID)) throw new Error('GITHUB_APP_ID must be the numeric App ID');
+  return { appId: Number(env.GITHUB_APP_ID), slug: env.GITHUB_APP_SLUG, clientId: env.GITHUB_APP_CLIENT_ID,
+    clientSecret: env.GITHUB_APP_CLIENT_SECRET, privateKey: readFileSync(keyFile, 'utf8') };
+}
+
 const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
 const sessionLifetime = 7 * 24 * 60 * 60_000;
 const requestKey = /^[A-Za-z0-9_-]{43}$/;
@@ -25,7 +37,7 @@ class RequestError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-export function appFor(config, store, stripe, boxes, oauth, broker = {}, mail = mailbox(config.agentKey)) {
+export function appFor(config, store, stripe, boxes, oauth, broker = {}, mail = mailbox(config.agentKey), github = null) {
   const app = express();
   const { get, run, all, setChallenge, takeChallenge } = store;
   const jobs = lifecycle(store, stripe, boxes, console.error, config.maxBoxes ?? Infinity);
@@ -96,6 +108,7 @@ export function appFor(config, store, stripe, boxes, oauth, broker = {}, mail = 
   app.get('/api/rooms/:id/briefing',(req,res)=>res.set('Cache-Control','no-store').json(memberWorldBriefing(store,rooms,owner(req).account.id,req.params.id)));
   app.post('/api/rooms/:id/work', (req,res)=>res.json(workflow.start(owner(req).account.id,req.params.id)));
   installMailbox(app, { origin: config.origin, store, owner, ready, mailbox: mail, rooms, workflow });
+  installGithub(app, { store, owner, session, origin: config.origin, gh: github });
 
   app.post('/api/passkey/register/start', async (req, res) => {
     const handle = asHandle(req.body?.handle);
@@ -310,7 +323,7 @@ function configuration(env) {
   const broker = nangoFor(env);
   if (!Object.keys(social).length && !Object.keys(broker).length) throw new Error('Configure a social OAuth provider');
   return { origin: origin.origin, relay: relay.href, budgetCents, maxBoxes, sessionHours, social, broker, workerKeysFile:env.HAN_ROOM_WORKER_KEYS,
-    usageDir: env.MMA_USAGE_DIR ?? join(dirname(need('MMA_DATABASE')), 'usage'),
+    usageDir: env.MMA_USAGE_DIR ?? join(dirname(need('MMA_DATABASE')), 'usage'), github: githubConfig(env),
     han: need('MMA_HAN_BIN'), database: need('MMA_DATABASE'), agentKey: need('AGENT37_API_KEY'),
     stripeKey: need('STRIPE_SECRET_KEY'), stripeWebhook: need('STRIPE_WEBHOOK_SECRET'), stripePrice: need('STRIPE_PRICE_ID') };
 }
@@ -318,7 +331,8 @@ function configuration(env) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const config = configuration(process.env);
   const store = openStore(config.database);
-  const { app, jobs } = appFor(config, store, billing(config), compute(config), networks(config), config.broker);
+  const github = config.github && githubApp(config.github);
+  const { app, jobs } = appFor(config, store, billing(config), compute(config), networks(config), config.broker, undefined, github);
   jobs.start();
   mkdirSync(config.usageDir, { recursive: true, mode: 0o700 });
   brokers(config, store).start();

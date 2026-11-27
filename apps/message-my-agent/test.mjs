@@ -452,3 +452,66 @@ test('each running paid mailbox gets one allowance-bounded broker, stopped when 
     store.db.close();
   }
 });
+
+test('an executor gets a one-repository token only for its own account’s installation, once per signed request', async (t) => {
+  const { default: express } = await import('express');
+  const { installGithub } = await import('./github-app.mjs');
+  const store = openStore(':memory:');
+  const minted = [];
+  const gh = {
+    installUrl: (state) => `https://github.example/install?state=${state}`,
+    installer: async (code, installation) => (code === 'good' && installation === 7 ? 'acme' : null),
+    mint: async (installation, repo) => { minted.push([installation, repo]); return repo === 'gone' ? null : { token: 'ghs_x', expires_at: '2026-11-27T12:00:00Z' }; },
+  };
+  const app = express();
+  const sessions = { a: { id: 'sa', account: 'a' }, b: { id: 'sb', account: 'b' } };
+  const session = (req) => sessions[req.get('x-who')];
+  const owner = (req) => ({ s: session(req), account: store.get('SELECT * FROM accounts WHERE id=?', session(req).account) });
+  installGithub(app, { store, owner, session, origin: 'https://mma.example', gh });
+  const listener = createServer(app).listen(0);
+  await once(listener, 'listening');
+  t.after(() => { listener.close(); store.db.close(); });
+  const base = `http://127.0.0.1:${listener.address().port}`;
+  store.run("INSERT INTO accounts (id, handle, entitled) VALUES ('a', 'ada', 1), ('b', 'bob', 1)");
+  store.run("INSERT INTO sessions VALUES ('sa', 'a', 9e15), ('sb', 'b', 9e15)");
+
+  // claiming an installation needs this session's state and the installer's own GitHub proof
+  const start = await (await fetch(`${base}/api/github/install`, { method: 'POST', headers: { 'x-who': 'a' } })).json();
+  const state = new URL(start.url).searchParams.get('state');
+  const forged = await fetch(`${base}/github/installed?code=good&installation_id=7&state=${state}`, { headers: { 'x-who': 'b' }, redirect: 'manual' });
+  assert.match(forged.headers.get('location'), /github=failed/);
+  const denied = await fetch(`${base}/github/installed?code=bad&installation_id=7&state=${state}`, { headers: { 'x-who': 'a' }, redirect: 'manual' });
+  assert.match(denied.headers.get('location'), /github=failed/);
+  const { url } = await (await fetch(`${base}/api/github/install`, { method: 'POST', headers: { 'x-who': 'a' } })).json();
+  const ok = await fetch(`${base}/github/installed?code=good&installation_id=7&state=${new URL(url).searchParams.get('state')}`, { headers: { 'x-who': 'a' }, redirect: 'manual' });
+  assert.match(ok.headers.get('location'), /github=installed/);
+  assert.deepEqual(await (await fetch(`${base}/api/github`, { headers: { 'x-who': 'a' } })).json(), { available: true, installed: 'acme' });
+
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const node = publicKey.export({ format: 'jwk' }).x;
+  const other = generateKeyPairSync('ed25519');
+  store.run('INSERT INTO github_executors VALUES (?, ?, NULL)', node, 'a');
+  const ask = (fields, key = privateKey) => {
+    const body = JSON.stringify({ v: 1, node, at: Math.floor(Date.now() / 1000), repo: 'acme/app', nonce: randomBytes(16).toString('base64url'), ...fields });
+    return fetch(`${base}/github/token`, { method: 'POST', body,
+      headers: { 'content-type': 'application/json', 'han-signature': sign(null, Buffer.from(body), key).toString('base64url') } });
+  };
+  const good = await ask({});
+  assert.equal(good.status, 200);
+  assert.deepEqual(await good.json(), { token: 'ghs_x', expires_at: '2026-11-27T12:00:00Z' });
+  assert.deepEqual(minted, [[7, 'app']]);
+  // replay, wrong key, stale clock, another owner's repository, an uninstalled repository
+  const body = JSON.stringify({ v: 1, node, at: Math.floor(Date.now() / 1000), repo: 'acme/app', nonce: 'A'.repeat(22) });
+  const sig = sign(null, Buffer.from(body), privateKey).toString('base64url');
+  const send = () => fetch(`${base}/github/token`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'han-signature': sig } });
+  assert.equal((await send()).status, 200);
+  assert.equal((await send()).status, 401, 'a nonce is used once');
+  assert.equal((await ask({}, other.privateKey)).status, 401);
+  assert.equal((await ask({ at: Math.floor(Date.now() / 1000) - 600 })).status, 401);
+  assert.equal((await ask({ repo: 'evil/app' })).status, 403);
+  assert.equal((await ask({ repo: 'acme/gone' })).status, 403);
+  assert.equal((await ask({ extra: 1 })).status, 400);
+  // a lapsed account's executor gets nothing
+  store.run("UPDATE accounts SET entitled=0 WHERE id='a'");
+  assert.equal((await ask({})).status, 403);
+});

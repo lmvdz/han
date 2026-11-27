@@ -52,6 +52,13 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS mcp_limits (
       account TEXT PRIMARY KEY REFERENCES accounts(id), count INTEGER NOT NULL, expires INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS github_installations (
+      account TEXT PRIMARY KEY REFERENCES accounts(id), installation INTEGER NOT NULL UNIQUE, login TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS github_executors (
+      node TEXT PRIMARY KEY, account TEXT NOT NULL UNIQUE REFERENCES accounts(id), instance TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS mint_nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;
     CREATE INDEX IF NOT EXISTS mcp_grants_by_account ON mcp_grants(account);
     CREATE INDEX IF NOT EXISTS mcp_codes_by_account ON mcp_codes(account);
     CREATE INDEX IF NOT EXISTS accounts_billing_due ON accounts(billing_due) WHERE customer IS NOT NULL;

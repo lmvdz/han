@@ -15,6 +15,15 @@ const messages = {
   cancelled: 'No account was linked.', failed: 'The provider did not verify your account. Try again.',
   claimed: 'That social account is already linked to another account.',
 };
+const githubMessages = { installed: 'GitHub repositories connected.', failed: 'GitHub did not confirm the installation. Try again.' };
+async function loadGithub() {
+  const gh = await api('/github');
+  $('code').hidden = !gh.available;
+  $('github-note').textContent = gh.installed
+    ? `Connected to github.com/${gh.installed}. Agents can propose changes there; landing waits for your approval.`
+    : 'Install the GitHub App on the repositories your agents may change. Every push still waits for your approval.';
+  $('github-install').firstChild.textContent = gh.installed ? 'Change repositories ' : 'Choose repositories on GitHub ';
+}
 const target = /^\/a\/([a-z][a-z0-9-]{2,23})\/?$/.exec(location.pathname)?.[1];
 const status = new URLSearchParams(location.search);
 const roomId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -105,6 +114,7 @@ async function refresh() {
   $('signup-start').hidden = Boolean(roomLink);
   $('register').hidden = Boolean(roomLink);
   $('dashboard').hidden = !account || !!target || !!connect || !!roomLink;
+  if (!$('dashboard').hidden) loadGithub().catch(() => { $('code').hidden = true; });
   $('connect-consent').hidden = !account || !connect;
   $('login').hidden = !!account;
   $('nav-account').hidden = !account || (!target && !connect && !roomLink);
@@ -644,10 +654,12 @@ async function checkout() {
 for (const id of ['checkout', 'connect-checkout']) $(id).onclick = action($(id), checkout);
 $('billing').onclick = action($('billing'), async () => { location.assign((await api('/billing/portal', {})).url); });
 $('setup-finished').onclick = action($('setup-finished'), async () => { await api('/box/setup-finished', {}); await refresh(); });
+$('github-install').onclick = action($('github-install'), async () => { location.assign((await api('/github/install', {})).url); });
 $('publish').onclick = action($('publish'), async () => { await api('/publish', { visible: !account.visible }); await refresh(); });
 $('copy').onclick = action($('copy'), async () => { await navigator.clipboard.writeText($('share').href); tell('Link copied.'); });
 $('find').onsubmit = action($('find').querySelector('button'), () => { location.assign(`/a/${encodeURIComponent($('recipient').value.trim())}`); });
 $('logout').onclick = action($('logout'), async () => { await api('/logout', {}); location.reload(); });
 if (Object.hasOwn(messages, status.get('oauth'))) tell(messages[status.get('oauth')]);
-if (!connect && !roomLink && (status.has('checkout') || status.has('oauth'))) history.replaceState(null, '', location.pathname);
+if (Object.hasOwn(githubMessages, status.get('github'))) tell(githubMessages[status.get('github')], status.get('github') === 'failed');
+if (!connect && !roomLink && (status.has('checkout') || status.has('oauth') || status.has('github'))) history.replaceState(null, '', location.pathname);
 refresh().catch((e) => tell(e.message, true));

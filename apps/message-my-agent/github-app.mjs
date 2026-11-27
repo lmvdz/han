@@ -1,0 +1,125 @@
+import express from 'express';
+import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { token } from './store.mjs';
+
+const api = 'https://api.github.com';
+const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'MessageMyAgent', 'X-GitHub-Api-Version': '2022-11-28' };
+const requestTimeout = 15_000;
+// What an executor may do with a token: push and open pull requests, read the checks of what it lands.
+const permissions = { contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read', metadata: 'read' };
+const b64u = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+
+// The GitHub App. Its private key stays in this process: executors get one-repository tokens from `mint`.
+export function githubApp(cfg, fetchFn = fetch) {
+  const key = createPrivateKey(cfg.privateKey);
+  function jwt() {
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = `${b64u({ alg: 'RS256', typ: 'JWT' })}.${b64u({ iat: now - 60, exp: now + 540, iss: String(cfg.appId) })}`;
+    return `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), key).toString('base64url')}`;
+  }
+  const call = (url, init = {}) => fetchFn(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(requestTimeout) });
+  return {
+    installUrl: (state) => `https://github.com/apps/${encodeURIComponent(cfg.slug)}/installations/new?state=${encodeURIComponent(state)}`,
+    // The installer proves, with their own GitHub authorization, that they can see the installation.
+    async installer(code, installation) {
+      const res = await call('https://github.com/login/oauth/access_token', { method: 'POST',
+        headers: { Accept: 'application/json', 'User-Agent': headers['User-Agent'] },
+        body: new URLSearchParams({ client_id: cfg.clientId, client_secret: cfg.clientSecret, code }) });
+      const access = res.ok && (await res.json()).access_token;
+      if (typeof access !== 'string' || !access) throw new Error('GitHub authorization failed');
+      for (let page = 1; page <= 10; page++) {
+        const list = await call(`${api}/user/installations?per_page=100&page=${page}`, { headers: { ...headers, Authorization: `Bearer ${access}` } });
+        if (!list.ok) throw new Error('GitHub installations unavailable');
+        const { installations = [] } = await list.json();
+        const found = installations.find((i) => i.id === installation);
+        if (found) return String(found.account?.login ?? '');
+        if (installations.length < 100) break;
+      }
+      return null;
+    },
+    // A token for one repository of the installation, or null when GitHub refuses it (not installed there).
+    async mint(installation, repo) {
+      const res = await call(`${api}/app/installations/${installation}/access_tokens`, { method: 'POST',
+        headers: { ...headers, Authorization: `Bearer ${jwt()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repositories: [repo], permissions }) });
+      if (res.status === 404 || res.status === 422) return null;
+      if (res.status !== 201) throw new Error(`GitHub token request failed (${res.status})`);
+      const { token: t, expires_at: expiresAt } = await res.json();
+      if (typeof t !== 'string' || typeof expiresAt !== 'string') throw new Error('Unexpected GitHub token response');
+      return { token: t, expires_at: expiresAt };
+    },
+  };
+}
+
+const nodePattern = /^[A-Za-z0-9_-]{43}$/;
+const repoPattern = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
+const noncePattern = /^[A-Za-z0-9_-]{22}$/;
+
+// Whether `signature` (base64url) is the Ed25519 signature of `body` by the node `node` (its public key).
+export function signedBy(node, body, signature) {
+  try {
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: node }, format: 'jwk' });
+    return verify(null, body, key, Buffer.from(signature, 'base64url'));
+  } catch {
+    return false;
+  }
+}
+
+export function installGithub(app, { store, owner, session, origin, gh, now = () => Date.now() }) {
+  const { get, run, setChallenge, takeChallenge } = store;
+
+  app.get('/api/github', (req, res) => {
+    const { account } = owner(req);
+    const row = get('SELECT login FROM github_installations WHERE account=?', account.id);
+    res.json({ available: Boolean(gh), installed: row?.login ?? null });
+  });
+  app.post('/api/github/install', (req, res) => {
+    if (!gh) return res.status(503).json({ error: 'GitHub access is not configured yet.' });
+    const { s } = owner(req);
+    const state = token();
+    setChallenge(s.id, 'github-install', state);
+    res.json({ url: gh.installUrl(state) });
+  });
+  app.get('/github/installed', async (req, res) => {
+    const done = (outcome) => res.redirect(303, `${origin}/?github=${outcome}`);
+    const s = session(req);
+    const { code, state } = req.query;
+    const installation = Number(req.query.installation_id);
+    if (!gh || !s?.account || typeof code !== 'string' || typeof state !== 'string' || !Number.isSafeInteger(installation)
+      || !takeChallenge(s.id, 'github-install', state)) return done('failed');
+    let login;
+    try { login = await gh.installer(code, installation); } catch { return done('failed'); }
+    if (!login) return done('failed');
+    store.transaction(() => {
+      // Whoever proves access to the installation now holds it; nobody else keeps a claim on it.
+      run('DELETE FROM github_installations WHERE installation=? OR account=?', installation, s.account);
+      run('INSERT INTO github_installations VALUES (?, ?, ?)', s.account, installation, login);
+    });
+    done('installed');
+  });
+
+  // An executor's request for a one-repository token, signed with its HAN node key (see docs/cloud.md).
+  app.post('/github/token', express.raw({ type: 'application/json', limit: '1kb' }), async (req, res) => {
+    const refuse = (status, error) => res.status(status).json({ error });
+    if (!gh) return refuse(503, 'GitHub access is not configured');
+    let m;
+    try { m = JSON.parse(req.body.toString('utf8')); } catch { return refuse(400, 'malformed request'); }
+    const keys = m && typeof m === 'object' ? Object.keys(m).sort().join() : '';
+    const repo = typeof m?.repo === 'string' && repoPattern.exec(m.repo);
+    if (keys !== 'at,node,nonce,repo,v' || m.v !== 1 || !nodePattern.test(m.node ?? '') || !Number.isSafeInteger(m.at)
+      || !noncePattern.test(m.nonce ?? '') || !repo) return refuse(400, 'malformed request');
+    const signature = req.get('han-signature') ?? '';
+    const t = now();
+    if (!signedBy(m.node, req.body, signature) || Math.abs(t / 1000 - m.at) > 60) return refuse(401, 'bad signature or clock');
+    run('DELETE FROM mint_nonces WHERE expires<=?', t);
+    try { run('INSERT INTO mint_nonces VALUES (?, ?)', m.nonce, t + 120_000); }
+    catch { return refuse(401, 'nonce already used'); }
+    const row = get(`SELECT i.installation, i.login FROM github_executors e JOIN github_installations i ON i.account=e.account
+      JOIN accounts a ON a.id=e.account WHERE e.node=? AND a.entitled=1`, m.node);
+    if (!row || row.login.toLowerCase() !== repo[1].toLowerCase()) return refuse(403, 'repository not allowed');
+    let minted;
+    try { minted = await gh.mint(row.installation, repo[2]); } catch { return refuse(503, 'GitHub unavailable'); }
+    if (!minted) return refuse(403, 'repository not allowed');
+    res.json(minted);
+  });
+}
