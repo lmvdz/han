@@ -460,7 +460,9 @@ test('an executor gets a one-repository token only for its own account’s insta
   const minted = [];
   const gh = {
     installUrl: (state) => `https://github.example/install?state=${state}`,
-    installer: async (code, installation) => (code === 'good' && installation === 7 ? 'acme' : null),
+    authorizeUrl: (state, redirect) => `https://github.example/authorize?state=${state}&redirect=${encodeURIComponent(redirect)}`,
+    installations: async (code) => (code === 'good' ? { user: 'ada-gh', installations: [{ id: 7, login: 'acme' }] }
+      : code === 'none' ? { user: 'ada-gh', installations: [] } : Promise.reject(new Error('bad code'))),
     mint: async (installation, repo) => { minted.push([installation, repo]); return repo === 'gone' ? null : { token: 'ghs_x', expires_at: '2026-11-27T12:00:00Z' }; },
   };
   const app = express();
@@ -475,15 +477,24 @@ test('an executor gets a one-repository token only for its own account’s insta
   store.run("INSERT INTO accounts (id, handle, entitled) VALUES ('a', 'ada', 1), ('b', 'bob', 1)");
   store.run("INSERT INTO sessions VALUES ('sa', 'a', 9e15), ('sb', 'b', 9e15)");
 
-  // claiming an installation needs this session's state and the installer's own GitHub proof
+  // claiming an installation needs this session's state and the user's own GitHub authorization
+  const stateOf = (r) => new URL(r.headers?.get ? r.headers.get('location') : r.url).searchParams.get('state');
+  const visit = (who, query) => fetch(`${base}/github/installed?${query}`, { headers: { 'x-who': who }, redirect: 'manual' });
   const start = await (await fetch(`${base}/api/github/install`, { method: 'POST', headers: { 'x-who': 'a' } })).json();
-  const state = new URL(start.url).searchParams.get('state');
-  const forged = await fetch(`${base}/github/installed?code=good&installation_id=7&state=${state}`, { headers: { 'x-who': 'b' }, redirect: 'manual' });
-  assert.match(forged.headers.get('location'), /github=failed/);
-  const denied = await fetch(`${base}/github/installed?code=bad&installation_id=7&state=${state}`, { headers: { 'x-who': 'a' }, redirect: 'manual' });
-  assert.match(denied.headers.get('location'), /github=failed/);
-  const { url } = await (await fetch(`${base}/api/github/install`, { method: 'POST', headers: { 'x-who': 'a' } })).json();
-  const ok = await fetch(`${base}/github/installed?code=good&installation_id=7&state=${new URL(url).searchParams.get('state')}`, { headers: { 'x-who': 'a' }, redirect: 'manual' });
+  assert.match(start.url, /^https:\/\/github\.example\/authorize\?.*redirect=https%3A%2F%2Fmma\.example%2Fgithub%2Finstalled/);
+  const forged = await visit('b', `code=good&state=${stateOf(start)}`);
+  assert.match(forged.headers.get('location'), /github=failed/, 'another session cannot use this state');
+  // back from GitHub's install or settings page, without proof: ask GitHub to authorize the user
+  const back = await visit('a', 'installation_id=7&setup_action=update');
+  assert.match(back.headers.get('location'), /^https:\/\/github\.example\/authorize\?/);
+  // authorized, but nothing installed yet: on to GitHub's install page
+  const none = await visit('a', `code=none&state=${stateOf(back)}`);
+  assert.match(none.headers.get('location'), /^https:\/\/github\.example\/install\?/);
+  assert.match((await visit('a', `code=good&state=${stateOf(back)}`)).headers.get('location'), /github=failed/, 'a state is used once');
+  const bad = await visit('a', `code=bad&state=${stateOf(none)}`);
+  assert.match(bad.headers.get('location'), /github=failed/);
+  const again = await visit('a', 'setup_action=install');
+  const ok = await visit('a', `code=good&installation_id=7&state=${stateOf(again)}`);
   assert.match(ok.headers.get('location'), /github=installed/);
   assert.deepEqual(await (await fetch(`${base}/api/github`, { headers: { 'x-who': 'a' } })).json(), { available: true, installed: 'acme' });
 

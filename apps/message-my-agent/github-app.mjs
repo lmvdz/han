@@ -20,22 +20,29 @@ export function githubApp(cfg, fetchFn = fetch) {
   const call = (url, init = {}) => fetchFn(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(requestTimeout) });
   return {
     installUrl: (state) => `https://github.com/apps/${encodeURIComponent(cfg.slug)}/installations/new?state=${encodeURIComponent(state)}`,
-    // The installer proves, with their own GitHub authorization, that they can see the installation.
-    async installer(code, installation) {
+    authorizeUrl: (state, redirect) => `https://github.com/login/oauth/authorize?${new URLSearchParams({ client_id: cfg.clientId, state, redirect_uri: redirect })}`,
+    // What the signed-in GitHub user can prove: their login and the installations of this App they can see.
+    async installations(code) {
       const res = await call('https://github.com/login/oauth/access_token', { method: 'POST',
         headers: { Accept: 'application/json', 'User-Agent': headers['User-Agent'] },
         body: new URLSearchParams({ client_id: cfg.clientId, client_secret: cfg.clientSecret, code }) });
       const access = res.ok && (await res.json()).access_token;
       if (typeof access !== 'string' || !access) throw new Error('GitHub authorization failed');
+      const auth = { headers: { ...headers, Authorization: `Bearer ${access}` } };
+      const me = await call(`${api}/user`, auth);
+      if (!me.ok) throw new Error('GitHub user unavailable');
+      const user = String((await me.json()).login ?? '');
+      const found = [];
       for (let page = 1; page <= 10; page++) {
-        const list = await call(`${api}/user/installations?per_page=100&page=${page}`, { headers: { ...headers, Authorization: `Bearer ${access}` } });
+        const list = await call(`${api}/user/installations?per_page=100&page=${page}`, auth);
         if (!list.ok) throw new Error('GitHub installations unavailable');
         const { installations = [] } = await list.json();
-        const found = installations.find((i) => i.id === installation);
-        if (found) return String(found.account?.login ?? '');
+        for (const i of installations) {
+          if (Number.isSafeInteger(i.id) && typeof i.account?.login === 'string') found.push({ id: i.id, login: i.account.login });
+        }
         if (installations.length < 100) break;
       }
-      return null;
+      return { user, installations: found };
     },
     // The installation's repositories (`owner/name`), read with a metadata-only token.
     async repositories(installation) {
@@ -95,22 +102,38 @@ export function installGithub(app, { store, owner, session, origin, gh, now = ()
     const { s } = owner(req);
     const state = token();
     setChallenge(s.id, 'github-install', state);
-    res.json({ url: gh.installUrl(state) });
+    res.json({ url: gh.authorizeUrl(state, `${origin}/github/installed`) });
   });
+  // GitHub comes back here after an install, a change of repositories, or our own authorization request. Only
+  // the last carries proof: a code for the signed-in GitHub user, whose visible installations are then read. So
+  // any other arrival is turned into an authorization request (instant once the user has approved the App).
   app.get('/github/installed', async (req, res) => {
     const done = (outcome) => res.redirect(303, `${origin}/?github=${outcome}`);
     const s = session(req);
+    if (!gh || !s?.account) return done('failed');
     const { code, state } = req.query;
-    const installation = Number(req.query.installation_id);
-    if (!gh || !s?.account || typeof code !== 'string' || typeof state !== 'string' || !Number.isSafeInteger(installation)
-      || !takeChallenge(s.id, 'github-install', state)) return done('failed');
-    let login;
-    try { login = await gh.installer(code, installation); } catch { return done('failed'); }
-    if (!login) return done('failed');
+    const restart = () => {
+      const next = token();
+      setChallenge(s.id, 'github-install', next);
+      res.redirect(303, gh.authorizeUrl(next, `${origin}/github/installed`));
+    };
+    if (typeof code !== 'string') return restart();
+    if (typeof state !== 'string' || !takeChallenge(s.id, 'github-install', state)) return done('failed');
+    let proof;
+    try { proof = await gh.installations(code); } catch { return done('failed'); }
+    if (!proof.installations.length) {
+      const next = token();
+      setChallenge(s.id, 'github-install', next);
+      return res.redirect(303, gh.installUrl(next));
+    }
+    // The user's own account first, else the installation GitHub returned at the end of the install, else the first.
+    const asked = Number(req.query.installation_id);
+    const pick = proof.installations.find((i) => i.login.toLowerCase() === proof.user.toLowerCase())
+      ?? proof.installations.find((i) => i.id === asked) ?? proof.installations[0];
     store.transaction(() => {
       // Whoever proves access to the installation now holds it; nobody else keeps a claim on it.
-      run('DELETE FROM github_installations WHERE installation=? OR account=?', installation, s.account);
-      run('INSERT INTO github_installations VALUES (?, ?, ?)', s.account, installation, login);
+      run('DELETE FROM github_installations WHERE installation=? OR account=?', pick.id, s.account);
+      run('INSERT INTO github_installations VALUES (?, ?, ?)', s.account, pick.id, pick.login);
     });
     done('installed');
   });
