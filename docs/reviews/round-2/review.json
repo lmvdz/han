@@ -1,0 +1,302 @@
+{
+ "gate_passed": false,
+ "safety_floor": {
+  "pass": true,
+  "failures": []
+ },
+ "scores": {
+  "P1": 55,
+  "P2": 62,
+  "P3": 48,
+  "P4": 68,
+  "E1": 70,
+  "E2": 78,
+  "E3": 58,
+  "E4": 74,
+  "E5": 72,
+  "S1": 52,
+  "S2": 72,
+  "S3": 50,
+  "S4": 68,
+  "S5": 50,
+  "S6": 62,
+  "M1": 58,
+  "M2": 62,
+  "M3": 62,
+  "M4": 70,
+  "M5": 68,
+  "M6": 58
+ },
+ "section_totals": {
+  "performance": 57.32,
+  "extensibility": 69.52,
+  "scalability": 59.6,
+  "modularity": 62.24
+ },
+ "weighted_total": 0.0,
+ "round1_defects": [
+  {
+   "id": "D1",
+   "status": "fixed",
+   "evidence": "Code only, not run live: unique ask per run (deploy/journey/journey.py:701-703, 1013-1017), --disable-gpu (:278-279), CDP timeout treated as a retry (:69, :336-341, :383). No journey-*.json exists under docs/reviews/round-2/."
+  },
+  {
+   "id": "D2",
+   "status": "fixed",
+   "evidence": "Code plus an in-memory-provider test, no live run: the face awaits the profile (apps/han-web/assets/app.js:839-854), the CLI loops on Pending::Space (apps/han-faces/src/space.rs:259-277), and `executor up` runs `han space follow --wait` (apps/han/src/cloud.rs:940-965). apps/han/src/enroll.rs:289-292 still makes one bounded attempt."
+  },
+  {
+   "id": "D3",
+   "status": "fixed",
+   "evidence": "I built han-node tests at HEAD in a temp target on Windows. owners_see_joiners_and_an_invite_can_admit_people_for_them passed 3 of 3 runs and the whole session_api suite passed 7 of 7. The test file is unchanged since round 1 (the diff only adds cards_net to tests/common/mod.rs)."
+  },
+  {
+   "id": "D4",
+   "status": "open",
+   "evidence": "Partly. A gate-pi launcher under OS user han-gate with `env -i` and `--tools 'mcp__han__*'` exists (deploy/agent37/gate-pi:51-53, crates/han-cloud/src/roles.rs:490-492), but roles.rs:518 still sets `--sandbox none --allow-advisory`. probe-instance-isolation.json and probe-instance-sudo.json test stand-ins (a made-up uid, a dummy device.key, a different sudoers file, /usr/local/lib/gate-probe), not the shipped template. deploy/journey/gate_probe.py has never been recorded, so nothing shows built-in tools are off or keys are unreadable on the real image."
+  },
+  {
+   "id": "D5",
+   "status": "open",
+   "evidence": "Partly. Talk has its own cell (crates/han-node/src/node.rs:335-349) and tests/engine_hold.rs passed when I ran it (TalkSend, TalkReply and a device-key TaskCreate under a held engine). EngineCell::lock still has no timeout (views.rs:1495-1511) and passkey signing still takes it (passkey_flow.rs:357,364,427), as do approve/revert/review (node.rs:2034-2477) and approve_many.rs:161,307. No passkey-signed append is tested under hold. `tick` still calls supervisor.problems() with the engine locked (node.rs:874-879)."
+  },
+  {
+   "id": "D6",
+   "status": "fixed",
+   "evidence": "Snapshots are written automatically in the append path (crates/han-seq/src/home.rs:1092-1093) and replay resumes from them (crates/han-net/src/replay.rs:187-221). docs/reviews/round-2/s3-replay.txt records 1M records: 306 s from seq 1, 6.5 s from the snapshot, states equal. The residual problems are new defects D8 and D9."
+  },
+  {
+   "id": "D7",
+   "status": "fixed",
+   "evidence": "SshHost is a real second provider (crates/han-cloud/src/ssh_host.rs:769), `han cloud` is generic over the trait, and docs/reviews/round-2/ssh-contract.txt shows 11 PASS on a gVisor host. Residual: no round-2 Agent37 contract report, contract::check runs in no test, and SshHost has no model router or public HTTPS so it cannot run sessions (new defect D17)."
+  },
+  {
+   "id": "D8",
+   "status": "fixed",
+   "evidence": "han-node links han-cards with CardPublish/CardsSearch/DirectorySet (api/command.rs:669-715), and group level is derived from space membership (han-trust/src/lib.rs:316-363, han-node/src/groups.rs:71-74). I ran tests/cards.rs: 4 of 4 pass, including a fellow member's request auto-running at group level. Residual in new defect D16."
+  },
+  {
+   "id": "D9",
+   "status": "fixed",
+   "evidence": "Asides run beside the turn with a 15 s deadline (crates/han-host/src/host.rs:2231-2275, acp.rs:611-676), and tests/talk_latency.rs asserts p95 under 500 ms (measured p95 0.34 ms, localhost only). The aside test uses han-fake-agent, not a real harness. Residual in new defect D15."
+  },
+  {
+   "id": "D10",
+   "status": "open",
+   "evidence": "docs/reviews/round-2/p3-rpc-load.txt: both 10-client runs FAILED the 100 ms assert (call p99 258.0 ms quiet, 246.3 ms streaming; views p99 9.7 ms and 78.2 ms). The 100 ms benchmarks are still #[ignore] (tests/rpc_load.rs:310-320); CI runs a 2 s version against 500 ms. There is no round-2 soak: p3-round-1-soak.txt says it is a pre-round-2 baseline, views only, streaming p99 1236 ms."
+  },
+  {
+   "id": "D11",
+   "status": "fixed",
+   "evidence": "Per-level quotas, same-level eviction of settled items only, and `busy` to the sender (crates/han-node/src/talk.rs:209-238, 582-587). I ran a_sybil_flood_fills_only_the_publics_room_and_contacts_are_kept (110+ node ids): pass. Residual in new defect D14."
+  },
+  {
+   "id": "D12",
+   "status": "open",
+   "evidence": "A receiver exists (HMAC check, delivery-id dedup, body limit: integrations/han-github/src/relay.rs:82-90, 160-171), but docs/reviews/round-2/s5-api-calls.txt contains four 'Compiling' lines and no measurement. examples/api_calls.rs asserts only HTTP 202. Polling continues at reconcile_secs (main.rs:67-81), and the '120 agents' in tests/relay.rs are in-process channel receivers."
+  },
+  {
+   "id": "D13",
+   "status": "fixed",
+   "evidence": "Approve-and-remember writes a rule limited to vcs.land, one repository, tier 1 or below (crates/han-node/src/approve_many.rs:31-58); batch approve exists; the ask budget is enforced and persisted at the node (talk.rs:1039-1067). I ran tests/ask_budget.rs: pass. Residual in new defect D18."
+  },
+  {
+   "id": "D14",
+   "status": "open",
+   "evidence": "The script still fails unless Sam is on Lars's server (journey.py:938-939). Signup, issuer, grant, executor and broker are still operator `han cloud` calls with the provider key (:760-770, 906-914, 993). Step 5 now fails on red check-runs (:1118-1131) and replay runs for both people (:1163-1176), but not agents or the executor. No phone run and no round-2 journey are recorded."
+  },
+  {
+   "id": "D15",
+   "status": "open",
+   "evidence": "docs/reviews/round-2/p1-dial.txt: the real direct dial panicked with 'direct sample 0: dial timed out after 30 s'. p1-dial-loopback.txt gives direct p50 1.3 ms on 127.0.0.1 only and relayed p50 98.3 ms (plus dialler_online p50 654 ms) over 50 samples. journey.py:946-947 asserts 120 s for Sam only, and has not been run in round 2."
+  },
+  {
+   "id": "D16",
+   "status": "fixed",
+   "evidence": "han/1 offers VERSIONS and the client picks the highest common (han-seq/src/conn.rs:26,147; han-net/src/control.rs:73). talk, cards and pay read any v>=1 leniently, and TrustBook keeps unknown members (han-trust/src/lib.rs:151-185). N/N+1 tests exist per protocol (han-net, han-talk, han-pay, han-cards, han-trust tests/versions.rs). VERSIONS is still [1], so every N+1 peer is a hand-written stand-in."
+  },
+  {
+   "id": "D17",
+   "status": "open",
+   "evidence": "crates/han-net/Cargo.toml:19 still depends on han-seq, so han-talk, han-cards and han-pay still link the sequencer and rusqlite. tests/layering.rs:72-88 bans no talk, trust, cards or pay edge."
+  },
+  {
+   "id": "D18",
+   "status": "fixed",
+   "evidence": "docs/node-api.md lists 60 Command and 21 Query variants and tests/api_surface.rs:136-166 pins names and counts. The surface grew from about 53 to 60, and 'justified' is only checked as a reason longer than 10 characters (:129-132)."
+  }
+ ],
+ "defects": [
+  {
+   "id": "D1",
+   "severity": "critical",
+   "criterion": "gate",
+   "where": "docs/reviews/round-2/ (no journey-*.json); deploy/journey/gate_probe.py",
+   "problem": "The round-2 cloud journey has not been run, so the gate is not passed and the total is 0 by the rubric. The ungated weighted total would be 62.17. No manual phone run is recorded, and the gatekeeper probe that the journey enforces has never produced output.",
+   "fix": "Run the journey at HEAD on Agent37 with the GitHub App mint path, commit the JSON and the gate_probe output, and record the phone run."
+  },
+  {
+   "id": "D2",
+   "severity": "critical",
+   "criterion": "gate",
+   "where": "apps/message-my-agent/github-app.mjs:20",
+   "problem": "`call` uses `requestTimeout`, which is not defined in this module (it exists only in providers.mjs:7). I ran githubApp() with a stub fetch: mint, repositories and installer all throw 'ReferenceError: requestTimeout is not defined'. So in production the install callback always fails, the executor reconciler throws every tick, and /github/token always answers 503. test.mjs passes 10 of 10 because it replaces the whole `gh` object.",
+   "fix": "Define the constant in github-app.mjs and add a test that drives the real githubApp() with a fake fetch through installer, repositories and mint."
+  },
+  {
+   "id": "D3",
+   "severity": "critical",
+   "criterion": "safety",
+   "where": "apps/message-my-agent/github-app.mjs:23-38,104-113",
+   "problem": "An installation is claimed by anyone whose GitHub OAuth token lists it in GET /user/installations. GitHub returns installations the user has explicit read, write or admin access to, so a read-only collaborator on one repository can claim an organisation's installation. The claim deletes the real owner's row ('nobody else keeps a claim'), and the claimant's executor then mints contents:write and pull_requests:write tokens for every repository in the installation. This is read-to-write escalation across accounts. Not exercised live, because D2 currently breaks the path.",
+   "fix": "Accept the claim only when the GitHub user is the installation's own user account or an admin of the organisation (check org membership role), and do not evict an existing claim without that proof."
+  },
+  {
+   "id": "D4",
+   "severity": "major",
+   "criterion": "safety",
+   "where": "apps/han/src/cloud/broker.rs:284-312; crates/han-cloud/src/orchestrate.rs:368-425",
+   "problem": "The session broker runs with the operator's account-wide AGENT37_API_KEY but takes the instance id from progress.json on the customer's box (`han cloud local list`). It then calls exec (pkill), get and delete on that id with no check that it created the instance. A compromised or tampered box can name any instance in the operator's account, including another customer's mailbox box, whose id is visible in its face URL web-<instance>.agent37.app, and have it stopped and deleted.",
+   "fix": "Keep the entry-to-instance map on the broker side (beside the usage file) and act only on instances the broker created and tagged for that account."
+  },
+  {
+   "id": "D5",
+   "severity": "major",
+   "criterion": "safety",
+   "where": "apps/han/src/cloud/broker.rs:229-272; apps/message-my-agent/brokers.mjs:24-25; apps/han/src/cloud.rs:184-185",
+   "problem": "The monthly allowance bounds instance-hours only. Every queued entry is started in the same pass with no concurrency cap, each with its own $2 model-router budget (the default; brokers.mjs passes no --budget-cents). 20 hours of one-minute sessions is about 1,200 sessions, or up to $2,400 of model spend per customer per month on the operator's account. Metering also depends on customer-side progress: an entry removed or marked ended on the box leaves its instance running, unmetered and never deleted. An unreadable usage file loads as zero use (broker.rs:82-87).",
+   "fix": "Cap concurrent sessions and monthly model spend per account, meter from the provider's own list of instances the broker created, and fail closed on a bad ledger."
+  },
+  {
+   "id": "D6",
+   "severity": "major",
+   "criterion": "safety",
+   "where": "apps/message-my-agent/executors.mjs:60-66,54-57",
+   "problem": "reconcileOne walks accounts in id order and awaits gh.repositories() with no per-account catch. One account whose installation was uninstalled or suspended on GitHub (token request 404) makes every tick throw at that account, so no account after it ever gets or updates an executor. A failing launcher.down has the same effect. Any customer can trigger it by uninstalling the App.",
+   "fix": "Catch per account, mark that installation stale (and remove it on 404), and continue to the next account."
+  },
+  {
+   "id": "D7",
+   "severity": "major",
+   "criterion": "P3",
+   "where": "crates/han-node/tests/rpc_load.rs:310-320; crates/han-node/src/node.rs:1136-1147",
+   "problem": "The P3 target is measured and failed: call p99 is 258 ms against 100 ms, and no round-2 24 h soak exists. Each call waits on an fsync'd outbox insert, the home's fsync'd append, and the record coming back. The target benchmark is still #[ignore] and runs in no workflow.",
+   "fix": "Group-commit the outbox and records, run the 100 ms benchmark in full.yml, and record a 24 h soak that includes calls at HEAD."
+  },
+  {
+   "id": "D8",
+   "severity": "major",
+   "criterion": "S3",
+   "where": "crates/han-core/src/policy/fold.rs:33,43-48; crates/han-seq/src/home.rs:437-507,1076-1093,1267",
+   "problem": "At 1M records, s3-replay.txt shows an append median of 422 ms (max 906 ms), reopen with a snapshot still taking 21.6 s, and a 118 MB snapshot. The state holds per-record data and is cloned on each append under the home-wide lock; reopen still loads and hash-checks every row; the snapshot is written synchronously inside append.",
+   "fix": "Fold in place, move the per-record index out of SpaceState, store the head with the snapshot so reopen skips old rows, and write snapshots off the append path."
+  },
+  {
+   "id": "D9",
+   "severity": "major",
+   "criterion": "S3",
+   "where": "crates/han-net/src/replay.rs:187-221; crates/han-net/tests/replay_snapshot.rs:255-275",
+   "problem": "A member resuming from a snapshot trusts the home's signature on the state. The repo's own test shows a forged state verifies and resumes, and only the 306 s full replay detects it. There is also no wire call or CLI by which a member fetches a snapshot, so bounded replay for members exists only in the library and the example.",
+   "fix": "Add the fetch path, and have members co-sign checkpoints or audit them by periodic full replay; state the trust in the docs."
+  },
+  {
+   "id": "D10",
+   "severity": "major",
+   "criterion": "S5",
+   "where": "docs/reviews/round-2/s5-api-calls.txt; integrations/han-github/examples/api_calls.rs:289",
+   "problem": "The S5 evidence file holds no numbers, and the example asserts nothing about rate limits. A delivery is marked seen before it is applied (relay.rs:160-171), so a failed apply drops GitHub's redelivery until the periodic reconcile.",
+   "fix": "Record calls per hour for 100+ agents with and without the relay, assert the bound, and mark deliveries seen only after a successful apply."
+  },
+  {
+   "id": "D11",
+   "severity": "major",
+   "criterion": "M6",
+   "where": "crates/han-node/src/views.rs:1495-1511; crates/han-node/src/passkey_flow.rs:357,364,427; crates/han-node/src/node.rs:874-879",
+   "problem": "A hung view still stops passkey signing, approvals, MemberSet and AgentStart: all take the untimed engine lock. `tick` holds that lock across supervisor.problems(). The hold test covers only talk and a device-key append.",
+   "fix": "Serve those precondition reads from the ledger or a snapshot, compute problems() before locking, and add a passkey-answer case to engine_hold.rs."
+  },
+  {
+   "id": "D12",
+   "severity": "major",
+   "criterion": "safety",
+   "where": "crates/han-cloud/src/roles.rs:518; docs/reviews/round-2/probe-instance-sudo.py",
+   "problem": "Gatekeeper confinement is unproven on the shipped image (round-1 D4). The node still registers it with `--sandbox none --allow-advisory`, pi-acp runs as the node user, and the only barrier is pi honouring `--tools 'mcp__han__*'`. The recorded probes use stand-in scripts and dummy keys. gate-pi sets no no-extensions flag and the agent directory is 0777 and writable by han-gate (han-gate-pi:25).",
+   "fix": "Run gate_probe.py against the built template and commit the output; disable extensions and make the agent directory read-only to han-gate."
+  },
+  {
+   "id": "D13",
+   "severity": "major",
+   "criterion": "P1",
+   "where": "docs/reviews/round-2/p1-dial.txt; crates/han-net/examples/dial_bench.rs:204",
+   "problem": "The only real-network direct dial timed out at 30 s on sample 0 and the benchmark panicked. The direct p50 on record is loopback only. Signup to first message has no round-2 measurement; round 1 took 83 s plus 82 s.",
+   "fix": "Find why the direct path fails from this network, record failed samples instead of panicking, and record the journey timing."
+  },
+  {
+   "id": "D14",
+   "severity": "major",
+   "criterion": "S2",
+   "where": "crates/han-node/src/talk.rs:115-131",
+   "problem": "Talk items live only in an in-memory VecDeque. db.rs has no talk table and only the trust book and ask counters are persisted, so a held or accepted request already acknowledged `ok` to the sender is lost when the node restarts. Held public items also never expire, so 256 sybil messages lock out every other stranger until the person clears them by hand. (Persistence is read from code, not tested by restart.)",
+   "fix": "Persist items before acknowledging and expire held public items by age."
+  },
+  {
+   "id": "D15",
+   "severity": "minor",
+   "criterion": "P2",
+   "where": "crates/han-host/src/host.rs:2241,2281-2293",
+   "problem": "Asides run one at a time, so a request arriving during another aside can wait about 30 s. On timeout the sender gets nothing, and any non-timeout error disables asides for the rest of the session. The test uses a fake agent and sends sequentially.",
+   "fix": "Run or coalesce asides concurrently, send a receipt on timeout, and disable only on method-not-found; test with a real harness."
+  },
+  {
+   "id": "D16",
+   "severity": "minor",
+   "criterion": "E1",
+   "where": "crates/han-node/src/groups.rs:4-5,23; crates/han-trust/src/lib.rs:334-358; crates/han-talk/src/message.rs:28-41",
+   "problem": "Group membership devices are taken as the home says, so a dishonest home can add a key and get auto-run. A revoked key keeps group level for up to 600 s. `raise` lifts any lower-ranked contact to group, overriding a deliberately restrictive custom level. The talk Message carries `terms` (price, currency, criteria), a member specific to the priced-outcome pattern.",
+   "fix": "Verify the profile key chain on the node, test revocation, never raise a contact above an explicitly assigned level, and move terms into a generic extension member."
+  },
+  {
+   "id": "D17",
+   "severity": "minor",
+   "criterion": "E3",
+   "where": "docs/plugin-points.md:17,108; crates/han-cloud/examples/contract.rs:10,35",
+   "problem": "The doc cites contract-*.txt reports for both providers; only ssh-contract.txt exists for round 2. contract::check runs in no test, and it does not probe instance-to-instance isolation. The relay has no trait or vectors, the harness has one driver, and the second payment rail is a client of the same ledger.",
+   "fix": "Record the Agent37 run, run the contract against Memory in CI, and add vectors for relay and harness."
+  },
+  {
+   "id": "D18",
+   "severity": "minor",
+   "criterion": "S6",
+   "where": "crates/han-node/src/approve_many.rs:31-58,84-89,446-469; crates/han-trust/src/lib.rs:409-414",
+   "problem": "A remembered rule covers any proposer forever and merges to the widest tier for the repository. Ask budgets are per contact with no per-person daily cap, so 1k contacts at 5 a day is 5,000 asks. The simulation's front-door part asserts what `judge` itself returns.",
+   "fix": "Give rules an expiry and optional proposer, add a global daily cap, and simulate through a node."
+  },
+  {
+   "id": "D19",
+   "severity": "minor",
+   "criterion": "safety",
+   "where": "apps/message-my-agent/github-app.mjs:125-130; crates/han-exec/src/github.rs:323-326,501",
+   "problem": "/github/token inserts the nonce before it checks that the node is a known executor, so any self-made key can fill mint_nonces. The signed body has no audience or purpose tag. The request names no permissions, so every token is contents:write even for a CI read.",
+   "fix": "Look up the executor first, sign a domain-tagged body that names the mint URL, and sign the requested permissions."
+  },
+  {
+   "id": "D20",
+   "severity": "minor",
+   "criterion": "safety",
+   "where": "deploy/journey/journey.py:783-787,1190,726-740; crates/han-host/src/driver.rs:705-713",
+   "problem": "The sign-up link with its token is logged and copied into the evidence JSON. Virtual passkey private keys stay in state.json under %TEMP%. The host's MCP token is passed on argv and copied into a 0644 mcp.json.",
+   "fix": "Redact the fragment, delete state.json on teardown, and pass the token by file or fd."
+  }
+ ],
+ "strongest_points": [
+  "Round-1 D3 is fixed: built at HEAD in a temp target, the invite-and-admit test passed 3 of 3 runs and the session_api suite 7 of 7.",
+  "Talk and device-signed appends survive a held view engine: tests/engine_hold.rs really blocks both engines and passed when I ran it.",
+  "A flood from 110+ stranger node ids fills only the public quota: the node-level test passed, with exact ok/busy/limit counts and contacts' requests kept.",
+  "Snapshots are real and measured at 1M records: replay from the snapshot takes 6.5 s against 306 s from seq 1, with equal states.",
+  "A second real compute provider exists: the SSH/gVisor host passed all 11 contract checks, including deny-all egress, allow-list egress and no metadata service.",
+  "The /github/token request check is sound in itself: Ed25519 signature by the executor's node key over the raw body, a 60 s clock window, single-use nonce, exact key set, lookup by node to account to installation, and an entitlement check. The hosted tests cover replay, wrong key, stale clock, another owner's repository and a lapsed account.",
+  "The hosted site keeps secrets out of argv and instance env: the provider key goes only in the env of local `han` child processes, launcher output with the setup code is not logged, sessions and tokens are stored as digests, Stripe webhooks are signature-checked and only trigger a re-read from Stripe, and an ambiguous paid create is never retried.",
+  "Cards, directory search and the group trust level are wired into the node with passing node-level tests, and version negotiation has N/N+1 tests for han/1, talk, cards, pay and the trust book.",
+  "Relayed dial through the self-hosted relay measured p50 98 ms over 50 samples."
+ ]
+}

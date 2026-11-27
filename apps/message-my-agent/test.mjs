@@ -567,3 +567,38 @@ test('a paid mailbox with a GitHub installation gets one executor for exactly it
     store.db.close();
   }
 });
+
+test('the real GitHub client proves only the user’s own installations and isolates one account’s failure', async () => {
+  const { githubApp } = await import('./github-app.mjs');
+  const { executors } = await import('./executors.mjs');
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const json = (status, body) => ({ ok: status < 300, status, json: async () => body });
+  const fetchFn = async (url, init) => {
+    assert.ok(init.signal, 'every GitHub call has a timeout');
+    const u = String(url);
+    if (u.endsWith('/login/oauth/access_token')) return json(200, { access_token: 'gho_x' });
+    if (u.endsWith('/user')) return json(200, { login: 'Ada' });
+    if (u.includes('/user/installations')) return json(200, { installations: [
+      { id: 1, account: { login: 'someone-else', type: 'User' } }, // ada only collaborates there
+      { id: 2, account: { login: 'acme-org', type: 'Organization' } },
+      { id: 3, account: { login: 'ada', type: 'User' } },
+    ] });
+    if (u.includes('/installations/9/access_tokens')) return json(404, {});
+    if (u.includes('/access_tokens')) return json(201, { token: 'ghs_meta', expires_at: 'x' });
+    if (u.includes('/installation/repositories')) return json(200, { repositories: [{ full_name: 'ada/app' }] });
+    throw new Error(`unexpected ${u}`);
+  };
+  const gh = githubApp({ appId: 1, slug: 's', clientId: 'c', clientSecret: 'x', privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }) }, fetchFn);
+  assert.deepEqual(await gh.installations('code'), { user: 'Ada', installations: [{ id: 3, login: 'ada' }] });
+  const store = openStore(':memory:');
+  try {
+    store.run("INSERT INTO accounts (id, handle, entitled, box_state, instance) VALUES ('a', 'ana', 1, 'running', 'i-a'), ('b', 'bea', 1, 'running', 'i-b')");
+    store.run("INSERT INTO github_installations VALUES ('a', 9, 'gone'), ('b', 3, 'ada')");
+    const ups = [];
+    const ex = executors(store, gh, { async up(acc, r) { ups.push([acc.id, r]); return { instance: 'x1', node: 'N'.repeat(43) }; }, async down() {} }, () => {});
+    await ex.reconcileOne();
+    assert.deepEqual(ups, [['b', ['ada/app']]], 'an uninstalled account does not block the next one');
+  } finally {
+    store.db.close();
+  }
+});

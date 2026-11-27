@@ -7,6 +7,7 @@ const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'MessageM
 // What an executor may do with a token: push and open pull requests, read the CI results of what it lands
 // (Actions runs and commit statuses). Exactly the App's repository permissions, or GitHub refuses the token.
 const permissions = { contents: 'write', pull_requests: 'write', actions: 'read', statuses: 'read', metadata: 'read' };
+const requestTimeout = 15_000;
 const b64u = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
 
 // The GitHub App. Its private key stays in this process: executors get one-repository tokens from `mint`.
@@ -21,7 +22,9 @@ export function githubApp(cfg, fetchFn = fetch) {
   return {
     installUrl: (state) => `https://github.com/apps/${encodeURIComponent(cfg.slug)}/installations/new?state=${encodeURIComponent(state)}`,
     authorizeUrl: (state, redirect) => `https://github.com/login/oauth/authorize?${new URLSearchParams({ client_id: cfg.clientId, state, redirect_uri: redirect })}`,
-    // What the signed-in GitHub user can prove: their login and the installations of this App they can see.
+    // What the signed-in GitHub user can prove: their login and the installations of this App on their own
+    // account. GitHub also lists installations a user merely collaborates on (read access is enough), so those
+    // are not proof of control; organization installations would need an org-admin check the App cannot make.
     async installations(code) {
       const res = await call('https://github.com/login/oauth/access_token', { method: 'POST',
         headers: { Accept: 'application/json', 'User-Agent': headers['User-Agent'] },
@@ -38,7 +41,8 @@ export function githubApp(cfg, fetchFn = fetch) {
         if (!list.ok) throw new Error('GitHub installations unavailable');
         const { installations = [] } = await list.json();
         for (const i of installations) {
-          if (Number.isSafeInteger(i.id) && typeof i.account?.login === 'string') found.push({ id: i.id, login: i.account.login });
+          if (Number.isSafeInteger(i.id) && i.account?.type === 'User' && typeof i.account.login === 'string'
+            && i.account.login.toLowerCase() === user.toLowerCase()) found.push({ id: i.id, login: i.account.login });
         }
         if (installations.length < 100) break;
       }
@@ -126,10 +130,8 @@ export function installGithub(app, { store, owner, session, origin, gh, now = ()
       setChallenge(s.id, 'github-install', next);
       return res.redirect(303, gh.installUrl(next));
     }
-    // The user's own account first, else the installation GitHub returned at the end of the install, else the first.
-    const asked = Number(req.query.installation_id);
-    const pick = proof.installations.find((i) => i.login.toLowerCase() === proof.user.toLowerCase())
-      ?? proof.installations.find((i) => i.id === asked) ?? proof.installations[0];
+    // Only the user's own account can be in the list (see `installations`).
+    const pick = proof.installations[0];
     store.transaction(() => {
       // Whoever proves access to the installation now holds it; nobody else keeps a claim on it.
       run('DELETE FROM github_installations WHERE installation=? OR account=?', pick.id, s.account);
@@ -151,12 +153,13 @@ export function installGithub(app, { store, owner, session, origin, gh, now = ()
     const signature = req.get('han-signature') ?? '';
     const t = now();
     if (!signedBy(m.node, req.body, signature) || Math.abs(t / 1000 - m.at) > 60) return refuse(401, 'bad signature or clock');
-    run('DELETE FROM mint_nonces WHERE expires<=?', t);
-    try { run('INSERT INTO mint_nonces VALUES (?, ?)', m.nonce, t + 120_000); }
-    catch { return refuse(401, 'nonce already used'); }
+    // Only a known executor's request may leave a nonce behind, so unknown keys cannot fill the table.
     const row = get(`SELECT i.installation, i.login FROM github_executors e JOIN github_installations i ON i.account=e.account
       JOIN accounts a ON a.id=e.account WHERE e.node=? AND e.state='running' AND a.entitled=1`, m.node);
     if (!row || row.login.toLowerCase() !== repo[1].toLowerCase()) return refuse(403, 'repository not allowed');
+    run('DELETE FROM mint_nonces WHERE expires<=?', t);
+    try { run('INSERT INTO mint_nonces VALUES (?, ?)', m.nonce, t + 120_000); }
+    catch { return refuse(401, 'nonce already used'); }
     let minted;
     try { minted = await gh.mint(row.installation, repo[2]); } catch { return refuse(503, 'GitHub unavailable'); }
     if (!minted) return refuse(403, 'repository not allowed');

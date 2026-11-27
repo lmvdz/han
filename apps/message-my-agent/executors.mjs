@@ -61,7 +61,12 @@ export function executors(store, gh, launcher, report = console.error) {
           WHERE a.entitled=1 AND a.box_state='running' AND a.instance IS NOT NULL ORDER BY a.id`)) {
         const row = get('SELECT * FROM github_executors WHERE account=?', a.id);
         if (row && row.state !== 'running') continue;
-        const repos = await gh.repositories(a.installation);
+        let repos;
+        try { repos = await gh.repositories(a.installation); } catch {
+          // uninstalled, suspended or GitHub down for this one account: the others go on
+          report(`GitHub repositories unavailable for account ${a.id}`);
+          continue;
+        }
         const key = JSON.stringify(repos);
         if (row?.repos === key || !repos.length) continue;
         if (row) {
