@@ -1,6 +1,8 @@
 import express from 'express';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { brokers } from './brokers.mjs';
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { digest, handlePattern, openStore, token } from './store.mjs';
 import { billing, compute, networks } from './providers.mjs';
@@ -296,6 +298,8 @@ function configuration(env) {
   if (!Number.isSafeInteger(budgetCents) || budgetCents < 1 || budgetCents > 100_000) throw new Error('Set a positive capped model budget in cents');
   const maxBoxes = Number(env.MMA_MAX_BOXES ?? 25);
   if (!Number.isSafeInteger(maxBoxes) || maxBoxes < 1) throw new Error('MMA_MAX_BOXES must be a positive integer');
+  const sessionHours = Number(env.MMA_SESSION_HOURS ?? 20);
+  if (!Number.isSafeInteger(sessionHours) || sessionHours < 0) throw new Error('MMA_SESSION_HOURS must be a whole number of hours');
   const social = {};
   for (const provider of directProviders) {
     const name = provider.toUpperCase();
@@ -305,14 +309,18 @@ function configuration(env) {
   }
   const broker = nangoFor(env);
   if (!Object.keys(social).length && !Object.keys(broker).length) throw new Error('Configure a social OAuth provider');
-  return { origin: origin.origin, relay: relay.href, budgetCents, maxBoxes, social, broker, workerKeysFile:env.HAN_ROOM_WORKER_KEYS,
+  return { origin: origin.origin, relay: relay.href, budgetCents, maxBoxes, sessionHours, social, broker, workerKeysFile:env.HAN_ROOM_WORKER_KEYS,
+    usageDir: env.MMA_USAGE_DIR ?? join(dirname(need('MMA_DATABASE')), 'usage'),
     han: need('MMA_HAN_BIN'), database: need('MMA_DATABASE'), agentKey: need('AGENT37_API_KEY'),
     stripeKey: need('STRIPE_SECRET_KEY'), stripeWebhook: need('STRIPE_WEBHOOK_SECRET'), stripePrice: need('STRIPE_PRICE_ID') };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const config = configuration(process.env);
-  const { app, jobs } = appFor(config, openStore(config.database), billing(config), compute(config), networks(config), config.broker);
+  const store = openStore(config.database);
+  const { app, jobs } = appFor(config, store, billing(config), compute(config), networks(config), config.broker);
   jobs.start();
+  mkdirSync(config.usageDir, { recursive: true, mode: 0o700 });
+  brokers(config, store).start();
   app.listen(Number(process.env.PORT ?? 8787), process.env.HOST ?? '127.0.0.1', () => console.log('Message My Agent is listening'));
 }

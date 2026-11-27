@@ -411,3 +411,44 @@ test('paid signups past the box cap wait queued until a box is released', async 
     store.db.close();
   }
 });
+
+test('each running paid mailbox gets one allowance-bounded broker, stopped when the box stops', async () => {
+  const { brokers } = await import('./brokers.mjs');
+  const { EventEmitter } = await import('node:events');
+  const store = openStore(':memory:');
+  try {
+    store.run("INSERT INTO accounts (id, handle, entitled, box_state, instance) VALUES ('a', 'ada', 1, 'running', 'i-a')");
+    store.run("INSERT INTO accounts (id, handle, entitled, box_state, instance) VALUES ('b', 'bob', 0, 'stopped', 'i-b')");
+    const launched = [];
+    const launch = (bin, args, opts) => {
+      const child = Object.assign(new EventEmitter(), { killed: false, kill() { this.killed = true; this.emit('exit', null); } });
+      launched.push({ bin, args, env: opts.env, child });
+      return child;
+    };
+    const config = { han: 'han', relay: 'https://relay.example/', agentKey: 'agent-key', sessionHours: 20, usageDir: '/var/usage' };
+    const b = brokers(config, store, () => {}, launch);
+    b.reconcile(0);
+    assert.equal(launched.length, 1);
+    const { args, env } = launched[0];
+    assert.deepEqual(args.slice(0, 7), ['cloud', '--provider', 'agent37', 'sessions', 'serve', '--person', 'i-a']);
+    assert.equal(args[args.indexOf('--hours-per-month') + 1], '20');
+    assert.match(args[args.indexOf('--usage-file') + 1], /a\.json$/);
+    assert.equal(env.AGENT37_API_KEY, 'agent-key');
+    for (const k of ['STRIPE_SECRET_KEY', 'GITHUB_CLIENT_SECRET']) assert.equal(env[k], undefined);
+    b.reconcile(1);
+    assert.equal(launched.length, 1, 'one broker per mailbox');
+    // a crash is retried after a pause, not in a loop
+    launched[0].child.emit('exit', 1);
+    b.reconcile(Date.now());
+    assert.equal(launched.length, 1);
+    b.reconcile(Date.now() + 31_000);
+    assert.equal(launched.length, 2);
+    // the box stops (payment lapsed): its broker goes
+    store.run("UPDATE accounts SET entitled=0, box_state='stopped' WHERE id='a'");
+    b.reconcile(Date.now() + 62_000);
+    assert.equal(launched[1].child.killed, true);
+    assert.equal(b.running().size, 0);
+  } finally {
+    store.db.close();
+  }
+});

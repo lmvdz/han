@@ -191,6 +191,13 @@ enum SessionsCmd {
         /// One pass, then exit.
         #[arg(long)]
         once: bool,
+        /// Hours of session instances this person may run per calendar month (UTC); past them, queued
+        /// sessions wait for the next month and running ones are stopped. Unbounded when absent.
+        #[arg(long, requires = "usage_file")]
+        hours_per_month: Option<u64>,
+        /// Where the month's use is kept (one small JSON file per person).
+        #[arg(long)]
+        usage_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -537,6 +544,8 @@ async fn sessions(provider_name: &str, cmd: SessionsCmd) -> Res<()> {
         allow_hosts,
         every_secs,
         once,
+        hours_per_month,
+        usage_file,
     } = cmd;
     broker::check_relay(&relay)?;
     broker::check_model(&model)?;
