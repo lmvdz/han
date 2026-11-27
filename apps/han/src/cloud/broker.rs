@@ -548,6 +548,74 @@ mod tests {
         assert_eq!((p.phase, p.exit_code), (Phase::Ended, Some(130)));
     }
 
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn clock() -> u64 {
+        CLOCK.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_used_allowance_stops_running_sessions_and_holds_queued_ones_until_next_month() {
+        const JAN_1_2026: u64 = 1_767_225_600;
+        CLOCK.store(JAN_1_2026 + 86_400, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("han-allowance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = Arc::new(Mutex::new(vec![queued(
+            "host-@coder:lars-1.han.home.arpa#t1",
+        )]));
+        let exit = Arc::new(Mutex::new(None));
+        let m = person_double(queue.clone(), exit.clone());
+        let person = m
+            .create(&han_cloud::InstanceSpec::sandbox(
+                "person",
+                han_cloud::Network::AllowAll,
+            ))
+            .await
+            .unwrap()
+            .id;
+        let mut b = broker(&person);
+        b.allowance = Some(Allowance {
+            secs_per_month: 3600,
+            ledger: dir.join("usage.json"),
+            now: clock,
+        });
+        b.once(&m).await.unwrap();
+        let first = queue.lock().unwrap()[0].progress.clone().unwrap();
+        assert_eq!(first.phase, Phase::Running);
+        queue
+            .lock()
+            .unwrap()
+            .push(queued("host-@coder:lars-1.han.home.arpa#t2"));
+        // an hour later the month's allowance is used: the running one is stopped, the queued one waits
+        CLOCK.fetch_add(3600, std::sync::atomic::Ordering::SeqCst);
+        *exit.lock().unwrap() = Some(143);
+        let did = b.once(&m).await.unwrap();
+        let q = queue.lock().unwrap().clone();
+        assert_eq!(
+            q[0].progress.as_ref().unwrap().phase,
+            Phase::Ended,
+            "{did:?}"
+        );
+        assert!(q[0].progress.as_ref().unwrap().detail.contains("allowance"));
+        assert!(q[1].progress.is_none(), "{did:?}");
+        assert!(did.iter().any(|l| l.contains("waiting")), "{did:?}");
+        // a restart of the broker keeps the month's use
+        assert!(
+            b.once(&m)
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("waiting"))
+        );
+        // the next month, the queued one starts
+        CLOCK.fetch_add(40 * 86_400, std::sync::atomic::Ordering::SeqCst);
+        b.once(&m).await.unwrap();
+        assert_eq!(
+            queue.lock().unwrap()[1].progress.as_ref().unwrap().phase,
+            Phase::Running
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn months_are_utc_calendar_months() {
         assert_eq!(month_of(0), "1970-01");

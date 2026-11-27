@@ -560,6 +560,13 @@ async fn sessions(provider_name: &str, cmd: SessionsCmd) -> Res<()> {
         model,
         budget_micros: cents_to_micros(budget_cents),
         extra_hosts: allow_hosts,
+        allowance: hours_per_month
+            .zip(usage_file)
+            .map(|(h, ledger)| broker::Allowance {
+                secs_per_month: h.saturating_mul(3600),
+                ledger,
+                now: broker::Allowance::system_now,
+            }),
     };
     let every = Duration::from_secs(every_secs.clamp(2, 600));
     loop {
