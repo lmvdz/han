@@ -9,7 +9,7 @@ use std::time::Duration;
 use han_vcs::{LandOutcome, LandSpec, MergeOutcome, RemoteAuth, Vcs};
 use serde_json::{Value, json};
 
-use crate::forge::{Check, Forge, Verdict, verdict};
+use crate::forge::{Check, Credential, Forge, Verdict, verdict};
 use crate::journal::{
     Batch, BatchState, Entry, EntryState, Event, Journal, JournalError, MemberEnd, NewBatch,
 };
@@ -53,8 +53,9 @@ pub struct QueueParts {
     pub forge: Arc<dyn Forge>,
     /// The version-control backend (git): the queue's commits live in its repository for `remote`.
     pub vcs: Arc<dyn Vcs>,
-    /// The write credential for `remote` (none for a local remote).
-    pub auth: Option<RemoteAuth>,
+    /// The write credential for `remote` (none for a local remote), asked for afresh at each step so that a
+    /// minted token is renewed before it expires.
+    pub auth: Option<Arc<dyn Credential>>,
     /// The wall clock.
     pub clock: Arc<dyn Clock>,
 }
@@ -118,7 +119,9 @@ pub struct Queue {
     journal: Mutex<Journal>,
     forge: Arc<dyn Forge>,
     vcs: Arc<dyn Vcs>,
-    auth: Option<RemoteAuth>,
+    credential: Option<Arc<dyn Credential>>,
+    /// What `credential` gave at the start of the current step.
+    auth: Mutex<Option<RemoteAuth>>,
     clock: Arc<dyn Clock>,
     wake: tokio::sync::Notify,
     /// Pacing of failures outside a batch: (not before, current pause).
@@ -167,7 +170,8 @@ impl Queue {
             journal: Mutex::new(journal),
             forge: parts.forge,
             vcs: parts.vcs,
-            auth: parts.auth,
+            credential: parts.auth,
+            auth: Mutex::new(None),
             clock: parts.clock,
             wake: tokio::sync::Notify::new(),
             retry: Mutex::new((0, 0)),
@@ -187,6 +191,11 @@ impl Queue {
     /// The forge.
     pub fn forge(&self) -> &Arc<dyn Forge> {
         &self.forge
+    }
+
+    /// The write credential of the current step.
+    fn auth(&self) -> Option<RemoteAuth> {
+        lock(&self.auth).clone()
     }
 
     fn j<R>(&self, f: impl FnOnce(&Journal) -> Result<R, JournalError>) -> Result<R, QueueError> {
@@ -321,9 +330,20 @@ impl Queue {
     }
 
     /// Advances the queue as far as it can go now: tells pull requests how they ended, deletes the branches
-    /// of finished batches, then moves the live batch on (or builds one).
+    /// of finished batches, then moves the live batch on (or builds one). A step whose credential cannot be had
+    /// does nothing and is tried again after the failure pause.
     pub async fn step(&self) -> Result<Pass, QueueError> {
         let mut pass = Pass::default();
+        if let Some(c) = &self.credential {
+            match c.get().await {
+                Ok(a) => *lock(&self.auth) = Some(a),
+                Err(e) => {
+                    pass.log.push(format!("credential: {e}"));
+                    pass.wake(self.fail_later());
+                    return Ok(pass);
+                }
+            }
+        }
         self.notify_pulls(&mut pass).await?;
         self.clean_branches(&mut pass)?;
         for _ in 0..MAX_TRANSITIONS {
@@ -387,7 +407,7 @@ impl Queue {
             format!("refs/heads/{}", e.branch),
             format!("refs/pull/{}/head", e.pr),
         ] {
-            if let Ok(Some(_)) = self.vcs.fetch_ref(&self.remote, self.auth.as_ref(), &r)
+            if let Ok(Some(_)) = self.vcs.fetch_ref(&self.remote, self.auth().as_ref(), &r)
                 && self.has_commit(dir, &e.head)
             {
                 return true;
@@ -428,7 +448,7 @@ impl Queue {
         let base_ref = self.cfg.base_ref();
         let (dir, main) = match self
             .vcs
-            .fetch_ref(&self.remote, self.auth.as_ref(), &base_ref)
+            .fetch_ref(&self.remote, self.auth().as_ref(), &base_ref)
         {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -572,7 +592,7 @@ impl Queue {
         let refname = format!("refs/heads/{}", self.cfg.batch_branch(b.n));
         let current = match self
             .vcs
-            .remote_ref(&dir, &self.remote, &refname, self.auth.as_ref())
+            .remote_ref(&dir, &self.remote, &refname, self.auth().as_ref())
         {
             Ok(c) => c,
             Err(e) => {
@@ -587,7 +607,7 @@ impl Queue {
             expected: current,
             new: b.tip.clone(),
         };
-        match self.vcs.land(&dir, &spec, self.auth.as_ref()) {
+        match self.vcs.land(&dir, &spec, self.auth().as_ref()) {
             Ok(LandOutcome::Landed | LandOutcome::AlreadyThere) => {
                 let delay = self.cfg.poll_initial_secs as i64 * 1000;
                 self.j(|j| {
@@ -723,7 +743,7 @@ impl Queue {
         let base_ref = self.cfg.base_ref();
         let observed = self
             .vcs
-            .remote_ref(&dir, &self.remote, &base_ref, self.auth.as_ref());
+            .remote_ref(&dir, &self.remote, &base_ref, self.auth().as_ref());
         match observed {
             Ok(Some(x)) if x == b.tip => self.landed(b, "the base branch is at the tip", pass),
             Ok(Some(x)) if x == b.base => {
@@ -733,7 +753,7 @@ impl Queue {
                     expected: Some(b.base.clone()),
                     new: b.tip.clone(),
                 };
-                match self.vcs.land(&dir, &spec, self.auth.as_ref()) {
+                match self.vcs.land(&dir, &spec, self.auth().as_ref()) {
                     Ok(LandOutcome::Landed) => self.landed(
                         b,
                         &format!("moved {base_ref} from {} to {}", b.base, b.tip),
@@ -755,7 +775,7 @@ impl Queue {
                 // Elsewhere: landed only if what it holds now has the tip in its history.
                 match self
                     .vcs
-                    .fetch_ref(&self.remote, self.auth.as_ref(), &base_ref)
+                    .fetch_ref(&self.remote, self.auth().as_ref(), &base_ref)
                 {
                     Ok(Some((d, x))) => match self.vcs.is_ancestor(&d, &b.tip, &x) {
                         Ok(true) => {
@@ -962,7 +982,7 @@ impl Queue {
                 std::path::Path::new(&b.dir),
                 &self.remote,
                 &refname,
-                self.auth.as_ref(),
+                self.auth().as_ref(),
             ) {
                 Ok(()) => self.j(|j| j.cleaned(b.n))?,
                 Err(e) => {

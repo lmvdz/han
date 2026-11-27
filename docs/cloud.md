@@ -14,7 +14,7 @@ environment and start script of each instance, naming no provider) and the orche
 |---|---|---|---|---|
 | person | `han cloud person up` | `han seq` (the person's home), `han node --sessions cloud` (passkey presence, file keys), `han web` (the face, public port 8080) | the relay, `api.agent37.com` (model router), `github.com` | the person's device key, made in the instance and never leaving it; the face's one-time setup code |
 | session | `han cloud sessions serve` | one `han host`: the agent's own node, the pi harness through the host's proxy | the relay, `api.agent37.com`, `github.com` (anonymous clone, so read only), and any host the session's spec or the broker adds | the agent's key (copied from the person's node), the instance's own router token (budget-capped, dies with the instance). No GitHub token, no provider key, no model key of the person's |
-| executor | `han cloud executor up` | `han exec --queue` (the merge queue) | the relay, `github.com`, `api.github.com` | its own key (made in the instance) and `HAN_GITHUB_TOKEN`, given in the instance's environment at creation: the only instance with a GitHub credential |
+| executor | `han cloud executor up` | `han exec --queue` (the merge queue) | the relay, `github.com`, `api.github.com`, and with `--mint-url` the minting service's host (443) | its own key (made in the instance). With `--mint-url`: nothing else, it asks the minting service for short-lived tokens with that key. Otherwise `HAN_GITHUB_TOKEN`, given in the instance's environment at creation: the only instance with a GitHub credential |
 
 Instances never reach each other (the provider forbids it): all HAN traffic goes through the team relay
 (`https://relay.3-16-206-80.sslip.io/`, HTTPS on 443; docs/relay.md). n0's public relays and discovery are not on any
@@ -25,7 +25,8 @@ list. Each allow-list is `roles::Role::allowlist`, tested in `crates/han-cloud`.
 | Credential | Where | Who reads it |
 |---|---|---|
 | `AGENT37_API_KEY` (provider) | the environment of the `han cloud` process only (the operator's machine) | `han cloud` and `deploy/agent37/build.sh`; never written to a file, a log, an instance or an argument |
-| `HAN_GITHUB_TOKEN` | the environment of `han cloud executor up`, then the executor instance's environment (set at creation) | `han exec` in that instance, at runtime; never in a file there |
+| `HAN_GITHUB_TOKEN` | without `--mint-url`: the environment of `han cloud executor up`, then the executor instance's environment (set at creation) | `han exec` in that instance, at runtime; never in a file there |
+| GitHub App private key (`--mint-url` mode) | the minting service only (messagemyagent.ai's server) | the service, which mints a token for one repository at a time for an executor whose node key signed the request; the executor holds each token in memory until five minutes before it expires |
 | passkey | the person's phone or laptop | the face asks for an assertion; only the public key is in the person's profile |
 | person's device key | `~/.han/person/keys/device.key` in the person's instance | the person's node |
 | agent key | the person's node (`han agent add`), copied into the session instance for that session | the session's `han host` |
@@ -288,23 +289,46 @@ proposes the push and the pull request as a HAN effect; a person approves it wit
 ## The executor
 
 ```sh
+AGENT37_API_KEY=… han cloud executor up --actor @exec:<server> --person <person instance> \
+  --repo github:lmvdz/han-journey --operator @lars:<server> --mint-url https://messagemyagent.ai/github/token
+# or, with a fixed token instead of a minting service:
 AGENT37_API_KEY=… HAN_GITHUB_TOKEN=… han cloud executor up --actor @exec:<server> --space <space> \
   --repo github:lmvdz/han-journey --person <person instance> --operator @lars:<server>
 ```
 
-It creates the instance with `HAN_GITHUB_TOKEN` in its environment, writes `exec.json` (token mode: no GitHub App),
-`queue.json` (`base main`, `required full`) and the home ticket (read from the person's instance), makes the executor's
-key there and prints its public key, registers its profile at the person's home, and starts `han exec … --queue`. It
-returns once the person's node has read the new profile from the home (`han space follow profile:<actor> --wait`, up
-to three minutes), so the operator's face finds it at once. Left to the operator's face: confirm the executor as its
-operator and make it a member of the space (both need the passkey; a face still waits, saying so, for a profile on
-its way). `han cloud executor down --instance <id>` deletes it.
+It creates the instance, writes `exec.json` (no GitHub App), `queue.json` (`base main`, `required full`) and the home
+ticket (read from the person's instance), makes the executor's key there and prints its node id (`node …`, the public
+key) beside the instance id, registers its profile at the person's home, and starts `han exec … --queue`. It returns
+once the person's node has read the new profile from the home (`han space follow profile:<actor> --wait`, up to three
+minutes), so the operator's face finds it at once. Left to the operator's face: confirm the executor as its operator
+and make it a member of the space (both need the passkey; a face still waits, saying so, for a profile on its way).
+`han cloud executor down --instance <id>` deletes it.
+
+**Its GitHub credential.** With `--mint-url` (or `HAN_GITHUB_MINT_URL`; an `https://` URL on 443) the instance is
+created with no credential in its environment, its allow-list adds the service's host, and `han exec --mint-url` asks
+the service for each repository's token: a `POST` of exactly
+`{"v":1,"node":"<node id>","at":<unix seconds>,"repo":"<owner>/<name>","nonce":"<base64url of 16 random bytes>"}` with
+`Han-Signature: <base64url Ed25519 signature over those bytes by the executor's node key>`, answered
+`{"token": …, "expires_at": "<RFC 3339>"}` (`han_exec::github::GithubMinter::from_remote`). The service must know the
+printed node id as the account's executor and the repository as installed; a refusal (`403`) fails the effect that
+needed the token and is not asked again for a minute. Without `--mint-url`, `HAN_GITHUB_TOKEN` is read from the
+environment of `han cloud executor up` and put in the instance's environment at creation.
+
+**Which space.** A cloud person has no space until they make one: their face's Spaces drawer creates it (with the
+repository: a Trusted team space) or joins one by invite, and their node then follows it. The front door starts work
+only in a space the node follows (`TalkWork` refuses any other), so the gatekeeper's and the coder's sessions, and the
+coder's push and pull-request proposals, land in that space; the executor serves it. Without `--space`,
+`executor up --person <instance>` reads the spaces the person's node follows (`han space list` in that instance) and
+takes the one that is not a profile; it refuses when there is none yet or several, naming them.
 
 ## Tests
 
 - `cargo test -p han-cloud`: allow-lists per role, start scripts, the template helper, no credential in a person's or
-  a session's instance, the token only in the executor's environment (never in a file or a command), the Agent37
-  create body, all over the in-memory provider (`han_cloud::memory`, feature `memory`).
+  a session's instance, the token only in the executor's environment (never in a file or a command) or, with a
+  minting service, no credential at all and the service's host allowed, the Agent37 create body, all over the
+  in-memory provider (`han_cloud::memory`, feature `memory`).
+- `cargo test -p han-exec --test github_mint`: the minting-service minter against a local service: the exact signed
+  body, a token used again until five minutes before it expires, a refusal that fails the action once.
 - `cargo test -p han cloud`: the queue, the cloud supervisor, the broker end to end over the in-memory provider (a
   queued session runs on its own instance with no credential and is deleted when it ends or is stopped), the host
   spec rewrite and the router driver.

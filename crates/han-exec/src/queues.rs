@@ -1,16 +1,46 @@
 //! The executor's merge queues ([`han_queue`]): one per repository named in the queue file
 //! (`han exec --queue <file>`), each with its own journal in the executor's state directory, its forge
-//! ([`han_queue::GithubForge`]) and its git credential made from the one fixed GitHub token
-//! ([`crate::github::TOKEN_ENV`]). The `queue.land` action ([`crate::actions::QueueLand`]) feeds them.
+//! ([`han_queue::GithubForge`]) and its git credential, both from the executor's GitHub minter (a GitHub App, a
+//! minting service or the fixed token of [`crate::github::TOKEN_ENV`]): a token scoped to the queue's
+//! repository, renewed before it expires. The `queue.land` action ([`crate::actions::QueueLand`]) feeds them.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use han_queue::{Clock, GithubForge, Queue, QueueParts};
+use han_queue::{Clock, Credential, GithubForge, Queue, QueueParts};
 pub use han_queue::{QueueConfig, QueueFile, SystemClock};
 
-use crate::{ExecConfig, Secret};
+use crate::ExecConfig;
+use crate::github::GithubMinter;
+
+/// What a queue's token may do: push the queue's branches and the base branch, open, comment on and close pull
+/// requests, and read CI from the commit's Actions runs and commit statuses. No `checks` permission: the forge
+/// reads Actions jobs when check runs are forbidden (HAN's GitHub App has no `checks` permission).
+pub const QUEUE_PERMISSIONS: &[(&str, &str)] = &[
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("actions", "read"),
+    ("statuses", "read"),
+];
+
+/// A queue's credential: the minter's token for the queue's repository, used again until shortly before it
+/// expires ([`GithubMinter::cached_token`]).
+struct Minted {
+    minter: Arc<GithubMinter>,
+    repo: String,
+}
+
+#[async_trait::async_trait]
+impl Credential for Minted {
+    async fn get(&self) -> Result<han_vcs::RemoteAuth, String> {
+        let token = self
+            .minter
+            .cached_token(&self.repo, QUEUE_PERMISSIONS)
+            .await?;
+        Ok(han_vcs::RemoteAuth::new("x-access-token", token.expose()))
+    }
+}
 
 /// The queues, by the repository name plans use.
 #[derive(Default)]
@@ -40,14 +70,13 @@ impl Queues {
     }
 
     /// Opens the queues of `file` against GitHub: each queue's repository must be one of `config`'s, on GitHub
-    /// (`github: "owner/name"`), and `token` (the fixed token) reaches its API and its remote. A queue's
-    /// journal is `state_dir/queues/<first 16 hex of sha256(repository name)>.db`, so it follows its
-    /// repository whatever the order of the file.
+    /// (`github: "owner/name"`), and `minter`'s tokens for it reach its API (at the minter's API base) and its
+    /// remote. A queue's journal is `state_dir/queues/<first 16 hex of sha256(repository name)>.db`, so it
+    /// follows its repository whatever the order of the file.
     pub fn open_github(
         file: &QueueFile,
         config: &ExecConfig,
-        token: &Secret,
-        api_base: Option<&str>,
+        minter: &Arc<GithubMinter>,
         vcs: Arc<dyn han_vcs::Vcs>,
         clock: Arc<dyn Clock>,
         state_dir: &Path,
@@ -62,8 +91,13 @@ impl Queues {
                 .github
                 .as_deref()
                 .ok_or_else(|| format!("queue {}: the repository is not on GitHub", q.repo))?;
-            let forge = GithubForge::new(api_base, gh, token.expose())
-                .map_err(|e| format!("queue {}: {e}", q.repo))?;
+            let credential: Arc<dyn Credential> = Arc::new(Minted {
+                minter: minter.clone(),
+                repo: gh.to_owned(),
+            });
+            let forge =
+                GithubForge::with_credential(Some(minter.api_base()), gh, credential.clone())
+                    .map_err(|e| format!("queue {}: {e}", q.repo))?;
             let queue = Queue::open(QueueParts {
                 config: q.clone(),
                 remote: repo.remote.clone(),
@@ -73,7 +107,7 @@ impl Queues {
                 )),
                 forge: Arc::new(forge),
                 vcs: vcs.clone(),
-                auth: Some(han_vcs::RemoteAuth::new("x-access-token", token.expose())),
+                auth: Some(credential),
                 clock: clock.clone(),
             })
             .map_err(|e| format!("queue {}: {e}", q.repo))?;

@@ -240,12 +240,14 @@ pub struct ExecutorUp {
     pub public_key: String,
 }
 
-/// Makes the executor's instance with the GitHub token in its environment, writes its configuration, makes
-/// its key there and starts it. The token goes to the provider's create call only.
+/// Makes the executor's instance, writes its configuration, makes its key there and starts it. Its GitHub
+/// credential is either the fixed `github_token`, put in its environment at creation (it goes to the provider's
+/// create call only), or, with the plan's minting service, none at all: the executor asks the service for
+/// tokens with its own key.
 pub async fn executor_up<P: ComputeProvider>(
     p: &P,
     plan: &ExecutorPlan,
-    github_token: &str,
+    github_token: Option<&str>,
 ) -> Result<ExecutorUp, CloudError> {
     let spec = roles::executor_spec(plan, &p.platform(), github_token)?;
     let mut files = roles::executor_files(plan)?;
@@ -666,8 +668,9 @@ mod tests {
                 base: "main".into(),
                 required: vec!["full".into()],
             }],
+            mint_url: None,
         };
-        let up = executor_up(&m, &plan, "ghp_token").await.unwrap();
+        let up = executor_up(&m, &plan, Some("ghp_token")).await.unwrap();
         assert_eq!(up.public_key, "PUBKEY");
         assert_eq!(
             m.spec(&up.instance).unwrap().env["HAN_GITHUB_TOKEN"],
@@ -681,8 +684,53 @@ mod tests {
         }
         // a key that could not be made: the instance is deleted
         let none = Memory::new();
-        assert!(executor_up(&none, &plan, "ghp_token").await.is_err());
+        assert!(executor_up(&none, &plan, Some("ghp_token")).await.is_err());
         assert_eq!(none.deleted().len(), 1);
+        // neither a token nor a minting service: nothing is made
+        let empty = Memory::new();
+        assert!(executor_up(&empty, &plan, None).await.is_err());
+        assert!(empty.ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_executor_with_a_minting_service_is_made_with_no_credential() {
+        let m =
+            Memory::with_responder(|_, cmd| cmd.starts_with("han key ").then(|| ok("PUBKEY\n")));
+        let plan = ExecutorPlan {
+            name: "han-exec-sam".into(),
+            actor: "@exec:sam-1.han.home.arpa".into(),
+            space: "space-1".into(),
+            home_ticket: "han1home.t".into(),
+            relay: "https://relay.example/".into(),
+            region: "us".into(),
+            repos: vec![ExecRepo {
+                name: "github:lmvdz/han-journey".into(),
+                base: "main".into(),
+                required: vec!["full".into()],
+            }],
+            mint_url: Some("https://messagemyagent.ai/github/token".into()),
+        };
+        let up = executor_up(&m, &plan, None).await.unwrap();
+        assert_eq!(up.public_key, "PUBKEY");
+        let spec = m.spec(&up.instance).unwrap();
+        for name in CREDENTIAL_ENV {
+            assert!(!spec.env.contains_key(*name), "{name}");
+        }
+        assert!(spec.env.is_empty());
+        match &spec.network {
+            Network::Allow(hosts) => {
+                assert!(hosts.iter().any(|h| h == "messagemyagent.ai"), "{hosts:?}");
+                assert!(hosts.iter().any(|h| h == roles::GITHUB_API), "{hosts:?}");
+            }
+            other => panic!("not an allow-list: {other:?}"),
+        }
+        let start = String::from_utf8(m.file(&up.instance, START_FILE).unwrap().0).unwrap();
+        assert!(start.contains("--mint-url 'https://messagemyagent.ai/github/token'"));
+        // a token is never given beside a minting service
+        let other =
+            Memory::with_responder(|_, cmd| cmd.starts_with("han key ").then(|| ok("PUBKEY\n")));
+        assert!(executor_up(&other, &plan, Some("ghp_token")).await.is_err());
+        assert!(other.ids().is_empty());
     }
 
     #[tokio::test]

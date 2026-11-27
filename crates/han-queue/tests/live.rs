@@ -133,7 +133,7 @@ async fn a_trivial_change_is_queued_tested_and_landed_on_the_real_repository() {
         journal: tmp.path().join("queue.db"),
         forge: forge.clone(),
         vcs: vcs.clone(),
-        auth: Some(auth.clone()),
+        auth: Some(Arc::new(auth.clone())),
         clock: Arc::new(SystemClock),
     })
     .unwrap();

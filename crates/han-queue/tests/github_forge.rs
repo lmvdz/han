@@ -4,7 +4,11 @@
 
 #![allow(missing_docs)]
 
-use han_queue::{CheckState, Forge, ForgeError, GithubForge};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use han_queue::{CheckState, Credential, Forge, ForgeError, GithubForge};
+use han_vcs::RemoteAuth;
 use serde_json::json;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -128,6 +132,7 @@ async fn checks_fall_back_to_actions_jobs_when_check_runs_are_forbidden() {
                 json!({"message": "Resource not accessible by personal access token"}),
             ),
         )
+        .expect(1)
         .mount(&s)
         .await;
     Mock::given(method("GET"))
@@ -157,6 +162,8 @@ async fn checks_fall_back_to_actions_jobs_when_check_runs_are_forbidden() {
         (checks[0].name.as_str(), checks[0].state),
         ("full", CheckState::Pending)
     );
+    // a token without `checks` (HAN's GitHub App's) is not asked for check runs again
+    assert_eq!(f.checks(&sha).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -180,4 +187,48 @@ async fn errors_carry_the_status_and_message_never_the_token() {
     );
     assert!(!e.to_string().contains(TOKEN));
     assert!(GithubForge::new(None, "not-a-repo", TOKEN).is_err());
+}
+
+/// A credential that hands out a new token at each use, or fails once `fail` is set.
+struct Minted {
+    n: AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Credential for Minted {
+    async fn get(&self) -> Result<RemoteAuth, String> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("HTTP 403: repository not installed".into());
+        }
+        let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(RemoteAuth::new("x-access-token", format!("ghs_{n}")))
+    }
+}
+
+#[tokio::test]
+async fn each_call_asks_the_credential_and_a_failed_one_sends_nothing() {
+    let s = MockServer::start().await;
+    for n in 1..=2 {
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/4"))
+            .and(header("authorization", format!("Bearer ghs_{n}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr(4, "open", false)))
+            .expect(1)
+            .mount(&s)
+            .await;
+    }
+    let c = Arc::new(Minted {
+        n: AtomicUsize::new(0),
+        fail: false.into(),
+    });
+    let f = GithubForge::with_credential(Some(&s.uri()), "o/r", c.clone()).unwrap();
+    assert_eq!(f.pull(4).await.unwrap().number, 4);
+    assert_eq!(f.pull(4).await.unwrap().number, 4);
+    c.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        f.pull(4).await.unwrap_err(),
+        ForgeError::Credential("HTTP 403: repository not installed".into())
+    );
+    assert!(!format!("{f:?}").contains("ghs_"));
 }

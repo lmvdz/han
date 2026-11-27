@@ -30,7 +30,7 @@
 //! members end `unknown`: the queue never guesses.
 //!
 //! The pieces: [`Queue`] (the engine), [`journal::Journal`] (SQLite), [`Forge`] (the pull-request and CI
-//! side: [`GithubForge`] over GitHub's REST API with a token, or a double in tests).
+//! side: [`GithubForge`] over GitHub's REST API with a [`Credential`], or a double in tests).
 
 pub mod forge;
 pub mod journal;
@@ -38,7 +38,9 @@ mod queue;
 
 use serde::{Deserialize, Serialize};
 
-pub use forge::{Check, CheckState, Forge, ForgeError, GithubForge, Pull, Verdict, verdict};
+pub use forge::{
+    Check, CheckState, Credential, Forge, ForgeError, GithubForge, Pull, Verdict, verdict,
+};
 pub use journal::{Batch, BatchState, Entry, EntryState, Event, Journal, JournalError};
 pub use queue::{Enqueue, Pass, Queue, QueueError, QueueParts};
 

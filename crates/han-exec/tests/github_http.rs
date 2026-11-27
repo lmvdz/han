@@ -116,6 +116,20 @@ async fn mock_github(seen: Arc<Mutex<Seen>>) -> String {
                         )
                     } else if method == "GET" && path.starts_with("/repos/o/r/commits/abc/status") {
                         (200, json!({"statuses": []}))
+                    } else if method == "GET" && path.starts_with("/repos/o/r/actions/runs?") {
+                        (
+                            200,
+                            json!({"total_count": 1, "workflow_runs": [{"id": 55, "run_attempt": st.run_attempt}]}),
+                        )
+                    } else if method == "GET" && path.starts_with("/repos/o/r/actions/runs/55/jobs")
+                    {
+                        (
+                            200,
+                            json!({"total_count": 1, "jobs": [{"id": 99, "run_id": 55, "name": "full",
+                                "status": "completed", "conclusion": st.conclusion,
+                                "run_attempt": st.job_attempt,
+                                "html_url": "https://example/job/99"}]}),
+                        )
                     } else if method == "GET" && path == "/repos/o/r/actions/runs/55" {
                         (200, json!({"id": 55, "run_attempt": st.run_attempt}))
                     } else if method == "GET" && path == "/repos/o/r/actions/jobs/99" {
@@ -296,28 +310,56 @@ async fn a_rerun_runs_the_failed_jobs_with_an_actions_token_and_poll_reads_the_n
         "failure",
         "before a re-run the red is the answer"
     );
+    // an App's token reads the Actions jobs: it has no `checks` permission
+    assert_eq!(
+        token_bodies(&seen.lock().unwrap()).pop().unwrap(),
+        json!({"repositories": ["r"], "permissions": {"actions": "read", "statuses": "read"}})
+    );
     assert!(checks.rerun(&req, &["full".into()]).await.unwrap());
     {
         let st = seen.lock().unwrap();
-        // the endpoint, and a token with the one permission it needs (plus checks read to find the run)
+        // the endpoint, and a token with the one permission it needs
         assert!(st.requests.iter().any(|r| r.0 == "POST"
             && r.1 == "/repos/o/r/actions/runs/55/rerun-failed-jobs"
             && r.2.contains(CANARY)));
         let last = token_bodies(&st).pop().unwrap();
         assert_eq!(
             last,
-            json!({"repositories": ["r"], "permissions": {"checks": "read", "actions": "write"}})
+            json!({"repositories": ["r"], "permissions": {"actions": "write"}})
         );
         assert_eq!(st.run_attempt, 2);
     }
     // GitHub has not started the new attempt: the old red is not the answer
     let runs = checks.poll(&req).await.unwrap();
     assert_eq!(runs[0].conclusion, "pending");
-    assert_eq!(
-        token_bodies(&seen.lock().unwrap()).pop().unwrap(),
-        json!({"repositories": ["r"], "permissions": {"actions": "read"}})
-    );
     // the new attempt ran and passed
+    {
+        let mut st = seen.lock().unwrap();
+        st.job_attempt = 2;
+        st.conclusion = "success".into();
+    }
+    assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "success");
+    assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "success");
+    // nothing asked for check runs, which an App token without `checks` could not read
+    let st = seen.lock().unwrap();
+    assert!(!st.requests.iter().any(|r| r.1.contains("check-runs")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_token_reads_check_runs_and_the_job_of_a_rerun() {
+    let seen = Arc::new(Mutex::new(Seen {
+        run_attempt: 1,
+        job_attempt: 1,
+        conclusion: "failure".into(),
+        ..Seen::default()
+    }));
+    let api = mock_github(seen.clone()).await;
+    let minter = Arc::new(GithubMinter::from_token(Secret::new(CANARY), Some(&api)).unwrap());
+    let checks = GithubChecks::new(minter);
+    let req = full_request();
+    assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "failure");
+    assert!(checks.rerun(&req, &["full".into()]).await.unwrap());
+    assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "pending");
     {
         let mut st = seen.lock().unwrap();
         st.job_attempt = 2;
@@ -329,10 +371,16 @@ async fn a_rerun_runs_the_failed_jobs_with_an_actions_token_and_poll_reads_the_n
     assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "success");
     let st = seen.lock().unwrap();
     assert!(
+        st.requests
+            .iter()
+            .any(|r| r.1.starts_with("/repos/o/r/commits/abc/check-runs"))
+    );
+    assert!(
         !st.requests[before..]
             .iter()
             .any(|r| r.1.starts_with("/repos/o/r/actions/jobs"))
     );
+    assert!(token_bodies(&st).is_empty(), "a fixed token mints nothing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -52,7 +52,8 @@ pub struct ExecutorConfig {
     pub config: Arc<ExecConfig>,
     /// The version-control backend.
     pub vcs: Arc<dyn han_vcs::Vcs>,
-    /// The GitHub token minter, when a GitHub App or a fixed token (`HAN_GITHUB_TOKEN`) is configured.
+    /// The GitHub token minter, when a GitHub App, a minting service or a fixed token (`HAN_GITHUB_TOKEN`) is
+    /// configured.
     pub github: Option<Arc<crate::github::GithubMinter>>,
     /// The state directory (ledger, lock, scratch).
     pub state_dir: std::path::PathBuf,

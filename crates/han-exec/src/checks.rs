@@ -8,10 +8,13 @@
 //!
 //! * [`GithubChecks`]: GitHub Actions. It runs by itself once the lane has pushed the commit to its lane
 //!   branch (and, for the post-merge stage, once the commit is on the target ref), so [`Checks::start`] has
-//!   nothing to do; `poll` lists the commit's check runs and commit statuses with the App's installation
-//!   token (`checks: read`, `statuses: read`, one repository, SR-67). `rerun` runs the failed jobs of the
-//!   workflow runs behind the named check runs (`actions: write`, minted for that call alone) and remembers the
-//!   attempt it asked for, so `poll` does not answer with the attempt that was red (`actions: read` for that).
+//!   nothing to do. With an App's or a minting service's token (`actions: read`, `statuses: read`, one
+//!   repository, SR-67; HAN's App has no `checks` permission) `poll` lists the jobs of the latest attempt of
+//!   every Actions workflow run of the commit, and its commit statuses; with a fixed token it lists the commit's
+//!   check runs (which also shows other apps' checks) and commit statuses. `rerun` runs the failed jobs of the
+//!   workflow runs behind the named jobs (`actions: write`, minted for that call alone: an App or a minting
+//!   service without it cannot re-run, and the lane then counts the red) and remembers the attempt it asked for,
+//!   so `poll` does not answer with the attempt that was red.
 //! * A warm runner (PR 4) has to be told to run a commit, which is what [`Checks::start`] is for, and it can
 //!   answer `poll` from its own results. It does not need GitHub.
 //!
@@ -267,27 +270,80 @@ fn str_of(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
-#[async_trait::async_trait]
-impl Checks for GithubChecks {
-    fn name(&self) -> &'static str {
-        "github-actions"
+/// What a check run or an Actions job says now: its conclusion once it has completed, else its status.
+fn conclusion_of(c: &Value) -> String {
+    match (str_of(c, "status").as_deref(), str_of(c, "conclusion")) {
+        (Some("completed"), Some(done)) => done,
+        (Some(status), _) if status != "completed" => status.to_owned(),
+        (_, Some(done)) => done,
+        _ => "pending".to_owned(),
     }
+}
 
-    async fn poll(&self, req: &CheckRequest) -> Result<Vec<CheckRun>, CheckError> {
-        let gh = gh_of(req)?;
-        let octo = self
-            .minter
-            .client(gh, &[("checks", "read"), ("statuses", "read")])
+/// The jobs of the latest attempt of every Actions workflow run of `sha`, each with its run's id: what a token
+/// with `actions: read` and no `checks` permission can see of the commit's CI.
+async fn actions_jobs(
+    octo: &octocrab::Octocrab,
+    gh: &str,
+    sha: &str,
+) -> Result<Vec<(u64, Value)>, CheckError> {
+    let mut run_ids = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let list: Value = octo
+            .get(
+                format!("/repos/{gh}/actions/runs?head_sha={sha}&per_page=100&page={page}"),
+                None::<&()>,
+            )
             .await
-            .map_err(CheckError)?;
-        let sha = &req.commit;
-        let asked: Vec<Asked> = self
-            .asked
-            .lock()
-            .expect("asked lock")
-            .get(&(gh.to_owned(), sha.clone()))
-            .cloned()
-            .unwrap_or_default();
+            .map_err(|_| CheckError("listing workflow runs failed".into()))?;
+        let items = list
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        run_ids.extend(
+            items
+                .iter()
+                .filter_map(|r| r.get("id").and_then(Value::as_u64)),
+        );
+        if items.len() < 100 {
+            break;
+        }
+    }
+    let mut jobs = Vec::new();
+    for run in run_ids {
+        for page in 1..=MAX_PAGES {
+            let mut list: Value = octo
+                .get(
+                    format!(
+                        "/repos/{gh}/actions/runs/{run}/jobs?filter=latest&per_page=100&page={page}"
+                    ),
+                    None::<&()>,
+                )
+                .await
+                .map_err(|_| CheckError("listing a workflow run's jobs failed".into()))?;
+            let items = match list.get_mut("jobs").map(Value::take) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
+            let n = items.len();
+            jobs.extend(items.into_iter().map(|j| (run, j)));
+            if n < 100 {
+                break;
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+impl GithubChecks {
+    /// The commit's check runs (a fixed token, which may read them), with the re-runs whose new attempt is in.
+    async fn check_runs(
+        &self,
+        octo: &octocrab::Octocrab,
+        gh: &str,
+        sha: &str,
+        asked: &[Asked],
+    ) -> Result<(Vec<CheckRun>, Vec<(u64, String)>), CheckError> {
         let mut actions: Option<octocrab::Octocrab> = None;
         let mut seen_new: Vec<(u64, String)> = Vec::new();
         let mut runs = Vec::new();
@@ -311,14 +367,7 @@ impl Checks for GithubChecks {
                 let Some(name) = str_of(c, "name") else {
                     continue;
                 };
-                // A run that has not completed has no conclusion: its status says where it is.
-                let conclusion = match (str_of(c, "status").as_deref(), str_of(c, "conclusion")) {
-                    (Some("completed"), Some(done)) => done,
-                    (Some(status), _) if status != "completed" => status.to_owned(),
-                    (_, Some(done)) => done,
-                    _ => "pending".to_owned(),
-                };
-                let mut conclusion = conclusion;
+                let mut conclusion = conclusion_of(c);
                 if let Some(a) = asked
                     .iter()
                     .find(|a| a.name == name && run_id_of(c) == Some(a.run_id))
@@ -352,6 +401,71 @@ impl Checks for GithubChecks {
                 break;
             }
         }
+        Ok((runs, seen_new))
+    }
+
+    /// The jobs of the commit's Actions runs (an App's or a minting service's token: no `checks` permission),
+    /// with the re-runs whose new attempt is in. A job's `run_attempt` is its own attempt.
+    async fn job_runs(
+        octo: &octocrab::Octocrab,
+        gh: &str,
+        sha: &str,
+        asked: &[Asked],
+    ) -> Result<(Vec<CheckRun>, Vec<(u64, String)>), CheckError> {
+        let mut seen_new: Vec<(u64, String)> = Vec::new();
+        let mut runs = Vec::new();
+        for (run, job) in actions_jobs(octo, gh, sha).await? {
+            let Some(name) = str_of(&job, "name") else {
+                continue;
+            };
+            let mut conclusion = conclusion_of(&job);
+            if let Some(a) = asked.iter().find(|a| a.name == name && a.run_id == run) {
+                let attempt = job.get("run_attempt").and_then(Value::as_u64).unwrap_or(0);
+                if attempt < a.attempt {
+                    conclusion = "pending".to_owned();
+                } else {
+                    seen_new.push((a.run_id, a.name.clone()));
+                }
+            }
+            runs.push(CheckRun::new(&name, &conclusion, str_of(&job, "html_url")));
+        }
+        Ok((runs, seen_new))
+    }
+}
+
+#[async_trait::async_trait]
+impl Checks for GithubChecks {
+    fn name(&self) -> &'static str {
+        "github-actions"
+    }
+
+    async fn poll(&self, req: &CheckRequest) -> Result<Vec<CheckRun>, CheckError> {
+        let gh = gh_of(req)?;
+        let sha = &req.commit;
+        let asked: Vec<Asked> = self
+            .asked
+            .lock()
+            .expect("asked lock")
+            .get(&(gh.to_owned(), sha.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let (octo, (mut runs, seen_new)) = if self.minter.is_fixed() {
+            let octo = self
+                .minter
+                .client(gh, &[("checks", "read"), ("statuses", "read")])
+                .await
+                .map_err(CheckError)?;
+            let found = self.check_runs(&octo, gh, sha, &asked).await?;
+            (octo, found)
+        } else {
+            let octo = self
+                .minter
+                .client(gh, &[("actions", "read"), ("statuses", "read")])
+                .await
+                .map_err(CheckError)?;
+            let found = Self::job_runs(&octo, gh, sha, &asked).await?;
+            (octo, found)
+        };
         if !seen_new.is_empty() {
             // Every name asked about whose new attempt is in: the asking is over.
             let mut g = self.asked.lock().expect("asked lock");
@@ -388,44 +502,62 @@ impl Checks for GithubChecks {
         Ok(runs)
     }
 
-    /// Runs the failed jobs of the workflow runs behind the named check runs (`POST
-    /// /repos/{o}/{r}/actions/runs/{run}/rerun-failed-jobs`, which needs `actions: write`; the check runs are
-    /// listed with `checks: read`). The token is minted for this call and the one repository. A check run that
-    /// is not an Actions job (a commit status, another app's check) cannot be run again here and is skipped.
+    /// Runs the failed jobs of the workflow runs behind the named checks (`POST
+    /// /repos/{o}/{r}/actions/runs/{run}/rerun-failed-jobs`, which needs `actions: write`). With a fixed token the
+    /// runs are found through the commit's check runs; with an App's or a minting service's token through the
+    /// commit's Actions jobs (no `checks` permission needed). The token is minted for this call and the one
+    /// repository; an App or service whose tokens lack `actions: write` cannot re-run (an error). A check that is
+    /// not an Actions job (a commit status, another app's check) cannot be run again here and is skipped.
     async fn rerun(&self, req: &CheckRequest, names: &[String]) -> Result<bool, CheckError> {
         let gh = gh_of(req)?;
-        let octo = self
-            .minter
-            .client(gh, &[("checks", "read"), ("actions", "write")])
-            .await
-            .map_err(CheckError)?;
         let sha = &req.commit;
-        let list: Value = octo
-            .get(
-                format!("/repos/{gh}/commits/{sha}/check-runs?filter=latest&per_page=100"),
-                None::<&()>,
-            )
-            .await
-            .map_err(|_| CheckError("listing check runs failed".into()))?;
         // The runs to run again, with the names that sit in each.
         let mut by_run: Vec<(u64, Vec<String>)> = Vec::new();
-        for c in list
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let (Some(name), Some(run)) = (str_of(c, "name"), run_id_of(c)) else {
-                continue;
-            };
-            if !names.contains(&name) {
-                continue;
+        let mut add = |name: String, run: u64| {
+            if names.contains(&name) {
+                match by_run.iter_mut().find(|(r, _)| *r == run) {
+                    Some((_, ns)) => ns.push(name),
+                    None => by_run.push((run, vec![name])),
+                }
             }
-            match by_run.iter_mut().find(|(r, _)| *r == run) {
-                Some((_, ns)) => ns.push(name),
-                None => by_run.push((run, vec![name])),
+        };
+        let octo = if self.minter.is_fixed() {
+            let octo = self
+                .minter
+                .client(gh, &[("checks", "read"), ("actions", "write")])
+                .await
+                .map_err(CheckError)?;
+            let list: Value = octo
+                .get(
+                    format!("/repos/{gh}/commits/{sha}/check-runs?filter=latest&per_page=100"),
+                    None::<&()>,
+                )
+                .await
+                .map_err(|_| CheckError("listing check runs failed".into()))?;
+            for c in list
+                .get("check_runs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(name), Some(run)) = (str_of(c, "name"), run_id_of(c)) {
+                    add(name, run);
+                }
             }
-        }
+            octo
+        } else {
+            let octo = self
+                .minter
+                .client(gh, &[("actions", "write")])
+                .await
+                .map_err(CheckError)?;
+            for (run, job) in actions_jobs(&octo, gh, sha).await? {
+                if let Some(name) = str_of(&job, "name") {
+                    add(name, run);
+                }
+            }
+            octo
+        };
         let mut asked = Vec::new();
         for (run, ns) in by_run {
             let before: Value = octo

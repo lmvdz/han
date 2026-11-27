@@ -6,11 +6,13 @@
 //!   sessions sent to the cloud) and their face on a public URL.
 //! * `han cloud sessions serve`: the broker: each session the person's node queues runs on a fresh sandboxed
 //!   instance of its own, with no credential, and its instance is deleted when it ends.
-//! * `han cloud executor up|down`: the executor, the only instance with the GitHub token.
+//! * `han cloud executor up|down`: the executor, the only instance that writes to GitHub: with the GitHub token,
+//!   or with no credential at all when it asks a minting service for its tokens (`--mint-url`).
 //! * `han cloud local …` (hidden): what the broker runs inside the person's instance to read and answer the queue.
 //!
 //! The provider's credential is read from its environment and the GitHub token from `HAN_GITHUB_TOKEN`, in this
-//! process only; neither is written anywhere, and only the executor's instance is given the token.
+//! process only; neither is written anywhere, and only the executor's instance is given the token (none is, when
+//! the executor uses a minting service).
 
 mod broker;
 pub mod queue;
@@ -204,16 +206,25 @@ enum SessionsCmd {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum ExecutorCmd {
-    /// Creates the executor's instance with `HAN_GITHUB_TOKEN` in its environment, makes its key there and
-    /// starts `han exec` with the merge queue. With `--person` and `--operator`, registers its profile at the
-    /// person's home and returns once the person's node has read it (so the operator's face can confirm it).
+    /// Creates the executor's instance, makes its key there and starts `han exec` with the merge queue. Its
+    /// GitHub credential is `HAN_GITHUB_TOKEN`, put in the instance's environment, or with `--mint-url` none at
+    /// all: the executor asks the minting service for short-lived tokens with its own key. With `--person` and
+    /// `--operator`, registers its profile at the person's home and returns once the person's node has read it
+    /// (so the operator's face can confirm it).
     Up {
         /// The executor actor (`@exec:<server>`).
         #[arg(long)]
         actor: String,
-        /// The space it serves.
-        #[arg(long)]
-        space: String,
+        /// The space it serves: where the proposals it carries out land. Default with `--person`: the one space
+        /// the person's node follows (their gatekeeper and coder work there).
+        #[arg(long, required_unless_present = "person")]
+        space: Option<String>,
+        /// The GitHub token minting service (`https://…`, on 443), for example
+        /// `https://messagemyagent.ai/github/token`: the executor asks it for each repository's token, signing
+        /// with its own key (its node id, printed below, is what the service must know as the executor). The
+        /// instance then holds no GitHub credential and `HAN_GITHUB_TOKEN` is not read.
+        #[arg(long, env = "HAN_GITHUB_MINT_URL")]
+        mint_url: Option<String>,
         /// A repository it lands on, `github:owner/repo`. Repeatable.
         #[arg(long = "repo", required = true)]
         repos: Vec<String>,
@@ -632,6 +643,7 @@ async fn executor(provider_name: &str, cmd: ExecutorCmd) -> Res<()> {
         ExecutorCmd::Up {
             actor,
             space,
+            mint_url,
             repos,
             base,
             required,
@@ -642,8 +654,25 @@ async fn executor(provider_name: &str, cmd: ExecutorCmd) -> Res<()> {
             region,
         } => {
             let region = region_of(&p, region)?;
-            let token = std::env::var(GITHUB_TOKEN_ENV)
-                .map_err(|_| format!("{GITHUB_TOKEN_ENV} is not set"))?;
+            let mint_url = mint_url
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty());
+            if let Some(url) = &mint_url {
+                roles::mint_host(url)?;
+            }
+            // with a minting service the instance gets no GitHub credential, so none is read here
+            let token =
+                match &mint_url {
+                    Some(_) => None,
+                    None => Some(std::env::var(GITHUB_TOKEN_ENV).map_err(|_| {
+                        format!("{GITHUB_TOKEN_ENV} is not set (or give --mint-url)")
+                    })?),
+                };
+            let space = match (space, &person) {
+                (Some(s), _) => s,
+                (None, Some(id)) => person_space(&p, id).await?,
+                (None, None) => return Err("give --space or --person".into()),
+            };
             let home_ticket = match (&person, home_ticket) {
                 (_, Some(t)) => t,
                 (Some(id), None) => {
@@ -677,12 +706,21 @@ async fn executor(provider_name: &str, cmd: ExecutorCmd) -> Res<()> {
                         required: required.clone(),
                     })
                     .collect(),
+                mint_url: mint_url.clone(),
             };
-            let up = orchestrate::executor_up(&p, &plan, &token).await?;
+            let up = orchestrate::executor_up(&p, &plan, token.as_deref()).await?;
             drop(token);
             println!("instance {}", up.instance);
             println!("actor {actor}");
+            println!("node {}", up.public_key);
             println!("public key {}", up.public_key);
+            println!("space {space}");
+            if let Some(url) = &mint_url {
+                println!(
+                    "mint {url}: the service must know node {} as this account's executor",
+                    up.public_key
+                );
+            }
             match (&person, &operator) {
                 (Some(id), Some(op)) => {
                     register_executor(&p, id, &actor, &up.public_key, op).await?;
@@ -705,6 +743,41 @@ async fn executor(provider_name: &str, cmd: ExecutorCmd) -> Res<()> {
             println!("deleted {instance}");
             Ok(())
         }
+    }
+}
+
+/// The space a cloud person's work lands in, for the executor to serve: the one space, other than profiles, that
+/// the node on the person's instance `person` follows (`han space list`). The front door starts work only in a
+/// space the node follows (`TalkWork`), and the coder's proposals land there; a person who follows none or
+/// several must name it (`--space`).
+async fn person_space(p: &impl ComputeProvider, person: &str) -> Res<String> {
+    let list = orchestrate::run_ok(
+        p,
+        person,
+        &format!("han space list --data {}", sh(roles::PERSON_NODE)),
+    )
+    .await?;
+    work_space(&list)
+}
+
+/// The one work space in `han space list`'s output (`<space> <link> head …`, one line each).
+fn work_space(list: &str) -> Res<String> {
+    let spaces: Vec<&str> = list
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|s| !s.starts_with("profile:"))
+        .collect();
+    match spaces.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        [] => Err(
+            "the person's node follows no space yet: create one in their face (with the repository, for a Trusted team space), or give --space"
+                .into(),
+        ),
+        many => Err(format!(
+            "the person's node follows several spaces ({}): give --space",
+            many.join(", ")
+        )
+        .into()),
     }
 }
 
@@ -889,5 +962,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("have not arrived yet"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_executor_for_a_person_serves_the_one_space_their_node_follows() {
+        use han_cloud::ComputeProvider as _;
+        let m = han_cloud::memory::Memory::with_responder(|_, cmd| {
+            cmd.starts_with("han space list").then(|| {
+                han_cloud::memory::ok(
+                    "profile:@lars:h.example Live head 3 sessions 0 home h.example\nsp-work Live head 9 sessions 1 home h.example\nprofile:@lars-coder:h.example Live head 1 sessions 0 home h.example\n",
+                )
+            })
+        });
+        let id = m
+            .create(&han_cloud::InstanceSpec::sandbox(
+                "person",
+                han_cloud::Network::AllowAll,
+            ))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(person_space(&m, &id).await.unwrap(), "sp-work");
+        let ran: Vec<String> = m.execs(&id).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            ran,
+            [format!("han space list --data {}", sh(roles::PERSON_NODE))]
+        );
+        // none, or several: the operator names it
+        let e = work_space("profile:@lars:h.example Live head 3\n").unwrap_err();
+        assert!(e.to_string().contains("follows no space yet"), "{e}");
+        let e = work_space("a Live head 1\nb Live head 2\n").unwrap_err();
+        assert!(e.to_string().contains("several spaces (a, b)"), "{e}");
     }
 }

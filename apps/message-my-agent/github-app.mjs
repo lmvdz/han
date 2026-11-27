@@ -4,9 +4,9 @@ import { token } from './store.mjs';
 
 const api = 'https://api.github.com';
 const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'MessageMyAgent', 'X-GitHub-Api-Version': '2022-11-28' };
-const requestTimeout = 15_000;
-// What an executor may do with a token: push and open pull requests, read the checks of what it lands.
-const permissions = { contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read', metadata: 'read' };
+// What an executor may do with a token: push and open pull requests, read the CI results of what it lands
+// (Actions runs and commit statuses). Exactly the App's repository permissions, or GitHub refuses the token.
+const permissions = { contents: 'write', pull_requests: 'write', actions: 'read', statuses: 'read', metadata: 'read' };
 const b64u = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
 
 // The GitHub App. Its private key stays in this process: executors get one-repository tokens from `mint`.

@@ -2057,6 +2057,26 @@ async fn mock_github(seen: Arc<Mutex<Seen>>) -> String {
                     } else if method == "PATCH" && path == "/repos/o/r/pulls/5" {
                         st.pr_open = false;
                         (200, json!({"number": 5, "state": "closed"}))
+                    } else if method == "GET" && path.starts_with("/repos/o/r/actions/runs?") {
+                        // an App token has no `checks`: CI is read from the Actions runs' jobs
+                        if st.checks_ready {
+                            (
+                                200,
+                                json!({"total_count": 1, "workflow_runs": [{"id": 77}]}),
+                            )
+                        } else {
+                            (200, json!({"total_count": 0, "workflow_runs": []}))
+                        }
+                    } else if method == "GET" && path.starts_with("/repos/o/r/actions/runs/77/jobs")
+                    {
+                        (
+                            200,
+                            json!({"total_count": 2, "jobs": [
+                                {"id": 11, "run_id": 77, "name": "quick", "status": "completed",
+                                 "conclusion": "success", "html_url": "https://gh/run/11", "run_attempt": 1},
+                                {"id": 12, "run_id": 77, "name": "slow", "status": "in_progress",
+                                 "conclusion": null, "html_url": "https://gh/run/12", "run_attempt": 1}]}),
+                        )
                     } else if method == "GET"
                         && path.starts_with("/repos/o/r/commits/")
                         && path.contains("/check-runs")
@@ -2173,7 +2193,7 @@ async fn the_lane_opens_a_pull_request_and_reads_github_checks() {
         assert_eq!(
             perms,
             vec![
-                json!({"checks": "read", "statuses": "read"}),
+                json!({"actions": "read", "statuses": "read"}),
                 json!({"contents": "write"}),
                 json!({"pull_requests": "write"}),
             ]
@@ -2184,6 +2204,13 @@ async fn the_lane_opens_a_pull_request_and_reads_github_checks() {
                 .filter(|r| r.1.contains("/commits/"))
                 .all(|r| r.1.contains(&commit) && r.2.contains(CANARY))
         );
+        assert!(
+            st.requests
+                .iter()
+                .filter(|r| r.1.contains("/actions/runs?"))
+                .all(|r| r.1.contains(&format!("head_sha={commit}")) && r.2.contains(CANARY))
+        );
+        assert!(!st.requests.iter().any(|r| r.1.contains("/check-runs")));
     }
     assert_eq!(rig.node.claims(), 0);
 

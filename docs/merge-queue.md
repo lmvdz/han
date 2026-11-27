@@ -69,6 +69,15 @@ git only through its environment and to the API only in the `Authorization` head
 the journal, a log or an outcome. The executor reaches `github.com` (git) and `api.github.com` (REST) and nothing else
 for the queue.
 
+The queue works with any of the executor's GitHub credentials, in this order: a GitHub App in `exec.json` (`github`),
+a minting service (`--mint-url https://…` or `HAN_GITHUB_MINT_URL`), or the fixed token above. With an App or a minting
+service each queue asks for a token scoped to its repository (contents and pull requests write, actions and commit
+statuses read: HAN's App has no `checks` permission, so CI is read from the Actions runs' jobs once check runs answer
+403) and uses it until five minutes before it expires; a minting service holds the App's key itself and is
+asked with the executor's own node key (`docs/cloud.md`, "The executor"), so no GitHub credential is on the executor's
+machine at all. A token that cannot be had pauses the queue (the failure pause, doubling) and is not asked for again
+for a minute.
+
 | `queue.json` key | default | meaning |
 |---|---|---|
 | `repo` | (required) | the repository, by its name in `exec.json` |

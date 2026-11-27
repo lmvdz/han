@@ -12,9 +12,10 @@
 //!   after the commit it squash-rebased onto the target ref has passed the repository's [`Checks`].
 //! * [`Queues`]: the merge queues ([`han_queue`]) the deferred action `queue.land` ([`actions::QueueLand`]) feeds,
 //!   for a GitHub repository that has no merge queue of its own (`docs/merge-queue.md`).
-//! * [`github::GithubMinter`]: the single minter of GitHub App installation tokens (SR-49), each scoped to one
-//!   repository and the permissions of one action (SR-67), or the holder of one fixed token read from
-//!   `HAN_GITHUB_TOKEN` when no App is configured.
+//! * [`github::GithubMinter`]: the single minter of GitHub installation tokens (SR-49): with a GitHub App, each
+//!   scoped to one repository and the permissions of one action (SR-67); from a minting service that holds the
+//!   App's key (`han exec --mint-url`), one repository's token per signed request; or the holder of one fixed
+//!   token read from `HAN_GITHUB_TOKEN`.
 
 pub mod actions;
 pub mod checks;
@@ -135,7 +136,8 @@ pub struct ActionCtx {
     pub vcs: Arc<dyn han_vcs::Vcs>,
     /// Where the action may keep scratch state (a per-attempt directory under the executor's state).
     pub scratch: std::path::PathBuf,
-    /// The GitHub token minter, when a GitHub App or a fixed token (`HAN_GITHUB_TOKEN`) is configured.
+    /// The GitHub token minter, when a GitHub App, a minting service or a fixed token (`HAN_GITHUB_TOKEN`) is
+    /// configured.
     pub github: Option<Arc<github::GithubMinter>>,
     /// The bytes of the plan's `argsBlob`, fetched from the space and checked against its hash and size
     /// before the action sees them (`None` when the plan has none, or after a restart, where only `lookup`

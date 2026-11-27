@@ -8,7 +8,7 @@
 //! |---|---|---|---|
 //! | person | the person's home (`han seq`), node (`han node`, passkey presence, file keys) and face (`han web`) | the relay, the model router, `github.com` | the person's device key (made in the instance, never leaves it) |
 //! | session | one `han host`: the agent's own node and harness | the relay, the model router, `github.com`, what the session adds | the agent's key and the instance's own budget-capped router token; no GitHub or provider key |
-//! | executor | `han exec` (the merge queue) | the relay, `github.com`, `api.github.com` | its key, and the GitHub token, given at creation |
+//! | executor | `han exec` (the merge queue) | the relay, `github.com`, `api.github.com`, and the GitHub token minting service's host when it uses one | its key; the GitHub token, given at creation, only when it uses no minting service |
 //!
 //! Every instance comes from the one template [`Platform::template`] (`deploy/agent37/Dockerfile`), whose entry
 //! point runs [`START_FILE`] from the persistent volume at each start, so a restart or a wake runs the role again.
@@ -90,7 +90,8 @@ pub const ISOLATION_ENV: &str = "HAN_INSTANCE_ISOLATION";
 /// The environment variable the executor reads its GitHub token from.
 pub const GITHUB_TOKEN_ENV: &str = "HAN_GITHUB_TOKEN";
 /// Environment variables that hold a credential, beyond the provider's own ([`Platform::credential_env`]). Only
-/// the executor's instance gets one of them, and only [`GITHUB_TOKEN_ENV`].
+/// the executor's instance gets one of them, and only [`GITHUB_TOKEN_ENV`], and only when it uses no minting
+/// service.
 pub const CREDENTIAL_ENV: &[&str] = &[
     GITHUB_TOKEN_ENV,
     "GITHUB_TOKEN",
@@ -133,7 +134,8 @@ pub enum Role {
     Person,
     /// One agent session.
     Session,
-    /// The executor: the only instance with GitHub write credentials.
+    /// The executor: the only instance that writes to GitHub (with a fixed token, or tokens a minting service
+    /// gives it).
     Executor,
     /// The credits issuer: the ledger people's nodes pay on (`han credits serve`).
     Issuer,
@@ -167,11 +169,26 @@ impl Role {
 /// The host of a relay URL, for the allow-list. The relay must be one `https://` URL on port 443: an
 /// instance's domain entries reach HTTPS on 443 only, and n0's public relays are not on any list.
 pub fn relay_host(relay: &str) -> Result<String, CloudError> {
-    let bad = |why: &str| CloudError::Io(format!("relay {relay:?}: {why}"));
-    let rest = relay
+    https_host(relay, "relay", "give the team relay as one https:// URL")
+}
+
+/// The host of the GitHub token minting service the executor asks for its tokens (`han exec --mint-url`), for
+/// the executor's allow-list: one `https://` URL on port 443, like the relay.
+pub fn mint_host(url: &str) -> Result<String, CloudError> {
+    https_host(
+        url,
+        "mint URL",
+        "give the minting service as one https:// URL",
+    )
+}
+
+/// The host of an `https://` URL on port 443, lowercase.
+fn https_host(url: &str, what: &str, hint: &str) -> Result<String, CloudError> {
+    let bad = |why: &str| CloudError::Io(format!("{what} {url:?}: {why}"));
+    let rest = url
         .trim()
         .strip_prefix("https://")
-        .ok_or_else(|| bad("give the team relay as one https:// URL"))?;
+        .ok_or_else(|| bad(hint))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -670,29 +687,51 @@ pub struct ExecutorPlan {
     pub region: String,
     /// The repositories.
     pub repos: Vec<ExecRepo>,
+    /// The GitHub token minting service (`han exec --mint-url`, an `https://` URL on 443) that holds the GitHub
+    /// App's key and gives the executor short-lived tokens for one repository each, asked with the executor's
+    /// own key. With it the instance holds no GitHub credential; without it, the fixed token
+    /// ([`GITHUB_TOKEN_ENV`]) is given at creation.
+    pub mint_url: Option<String>,
 }
 
-/// The executor's instance: the only one created with a credential in its environment, the GitHub token.
+/// The executor's instance. With a minting service ([`ExecutorPlan::mint_url`]) its environment holds no
+/// credential and its allow-list adds the service's host; otherwise it is the only instance created with a
+/// credential in its environment, `github_token` (refused when given beside a minting service).
 pub fn executor_spec(
     plan: &ExecutorPlan,
     platform: &Platform,
-    github_token: &str,
+    github_token: Option<&str>,
 ) -> Result<InstanceSpec, CloudError> {
-    if github_token.trim().is_empty() {
-        return Err(CloudError::Io(format!("{GITHUB_TOKEN_ENV} is empty")));
-    }
     let relay = relay_host(&plan.relay)?;
+    let (extra, env) = match (&plan.mint_url, github_token) {
+        (Some(url), None) => (vec![mint_host(url)?], BTreeMap::new()),
+        (Some(_), Some(_)) => {
+            return Err(CloudError::Io(format!(
+                "an executor with a minting service gets no {GITHUB_TOKEN_ENV}"
+            )));
+        }
+        (None, Some(t)) if !t.trim().is_empty() => (
+            vec![],
+            BTreeMap::from([(GITHUB_TOKEN_ENV.to_owned(), t.to_owned())]),
+        ),
+        (None, _) => {
+            return Err(CloudError::Io(format!(
+                "{GITHUB_TOKEN_ENV} is empty and no minting service is given"
+            )));
+        }
+    };
     let mut spec = InstanceSpec::from_template(
         &plan.name,
         &platform.template,
-        Network::Allow(Role::Executor.allowlist(platform, &relay, &[])),
+        Network::Allow(Role::Executor.allowlist(platform, &relay, &extra)),
     );
     spec.region.clone_from(&plan.region);
-    spec.env = BTreeMap::from([(GITHUB_TOKEN_ENV.to_owned(), github_token.to_owned())]);
+    spec.env = env;
     Ok(spec)
 }
 
-/// The executor's files: `exec.json` (token mode: no GitHub App), `queue.json` and the home ticket.
+/// The executor's files: `exec.json` (no GitHub App: the fixed token or the minting service), `queue.json` and
+/// the home ticket.
 pub fn executor_files(plan: &ExecutorPlan) -> Result<Vec<FileSpec>, CloudError> {
     let mut repos = Vec::new();
     let mut queues = Vec::new();
@@ -735,27 +774,38 @@ pub fn executor_key_command(plan: &ExecutorPlan) -> String {
     )
 }
 
-/// The executor's start script.
+/// The executor's start script: `han exec` with the merge queue, asking the minting service for its tokens when
+/// the plan names one, else reading [`GITHUB_TOKEN_ENV`] (and refusing to start without it).
 pub fn executor_start(plan: &ExecutorPlan) -> Result<String, CloudError> {
     relay_host(&plan.relay)?;
+    let mint = match &plan.mint_url {
+        Some(url) => {
+            mint_host(url)?;
+            format!(" --mint-url {}", sh(url.trim()))
+        }
+        None => String::new(),
+    };
     let mut run = String::new();
     let _ = write!(
         run,
-        "exec han exec --actor {} --key-id k1 --space {} --home \"$(cat \"$E/home.ticket\")\" --data \"$E/state\" --keys \"$E\" --config \"$E/exec.json\" --queue \"$E/queue.json\" --relay {} >> \"$E/exec.log\" 2>&1",
+        "exec han exec --actor {} --key-id k1 --space {} --home \"$(cat \"$E/home.ticket\")\" --data \"$E/state\" --keys \"$E\" --config \"$E/exec.json\" --queue \"$E/queue.json\"{mint} --relay {} >> \"$E/exec.log\" 2>&1",
         sh(&plan.actor),
         sh(&plan.space),
         sh(&plan.relay)
     );
-    Ok(script(&[
+    let mut lines = vec![
         "# The executor, written by `han cloud executor up`; the template runs it at every start."
             .to_owned(),
         "set -u".to_owned(),
         format!("E={}", sh(EXEC_DIR)),
-        format!(
+    ];
+    if plan.mint_url.is_none() {
+        lines.push(format!(
             "if [ -z \"${{{GITHUB_TOKEN_ENV}:-}}\" ]; then echo '{GITHUB_TOKEN_ENV} is not set'; exit 1; fi"
-        ),
-        run,
-    ]))
+        ));
+    }
+    lines.push(run);
+    Ok(script(&lines))
 }
 
 /// The credits issuer's instance (`docs/payments.md`): a ledger on `han-pay/1`, reached through the relay only.
@@ -1101,9 +1151,11 @@ mod tests {
                 base: "main".into(),
                 required: vec!["full".into()],
             }],
+            mint_url: None,
         };
-        assert!(executor_spec(&plan, &hosted(), " ").is_err());
-        let spec = executor_spec(&plan, &hosted(), "ghp_secret").unwrap();
+        assert!(executor_spec(&plan, &hosted(), Some(" ")).is_err());
+        assert!(executor_spec(&plan, &hosted(), None).is_err());
+        let spec = executor_spec(&plan, &hosted(), Some("ghp_secret")).unwrap();
         assert_eq!(spec.image.as_deref(), Some("tmpl"));
         assert_eq!(spec.env[GITHUB_TOKEN_ENV], "ghp_secret");
         assert_eq!(spec.env.len(), 1);
@@ -1124,6 +1176,8 @@ mod tests {
         assert_eq!(files[2].contents, b"han1home.x");
         let start = executor_start(&plan).unwrap();
         assert!(start.contains("--queue \"$E/queue.json\""));
+        assert!(start.contains("if [ -z \"${HAN_GITHUB_TOKEN:-}\" ]"));
+        assert!(!start.contains("--mint-url"));
         assert!(!start.contains("ghp_secret"));
         for f in &files {
             assert!(!String::from_utf8_lossy(&f.contents).contains("ghp_secret"));
@@ -1135,6 +1189,55 @@ mod tests {
         let mut bad = plan.clone();
         bad.repos[0].name = "gitlab:o/r".into();
         assert!(executor_files(&bad).is_err());
+    }
+
+    #[test]
+    fn an_executor_with_a_minting_service_holds_no_credential_and_reaches_the_service() {
+        let plan = ExecutorPlan {
+            name: "han-exec".into(),
+            actor: "@exec:lars-1.han.home.arpa".into(),
+            space: "s1".into(),
+            home_ticket: "han1home.x".into(),
+            relay: "https://relay.example/".into(),
+            region: "us".into(),
+            repos: vec![ExecRepo {
+                name: "github:lmvdz/han-journey".into(),
+                base: "main".into(),
+                required: vec!["full".into()],
+            }],
+            mint_url: Some("https://MessageMyAgent.ai/github/token".into()),
+        };
+        let spec = executor_spec(&plan, &hosted(), None).unwrap();
+        assert!(spec.env.is_empty(), "{:?}", spec.env.keys());
+        assert_eq!(
+            spec.network,
+            Network::Allow(vec![
+                "relay.example".into(),
+                GITHUB.into(),
+                GITHUB_API.into(),
+                "messagemyagent.ai".into()
+            ])
+        );
+        // a token beside the service is refused: the instance would hold a credential it does not need
+        assert!(executor_spec(&plan, &hosted(), Some("ghp_secret")).is_err());
+        let start = executor_start(&plan).unwrap();
+        assert!(start.contains(" --mint-url 'https://MessageMyAgent.ai/github/token' "));
+        assert!(!start.contains(GITHUB_TOKEN_ENV), "{start}");
+        for bad in [
+            "http://messagemyagent.ai/github/token",
+            "https://messagemyagent.ai:8443/github/token",
+            "https://user@messagemyagent.ai/github/token",
+            "messagemyagent.ai",
+        ] {
+            let mut p = plan.clone();
+            p.mint_url = Some(bad.into());
+            assert!(executor_spec(&p, &hosted(), None).is_err(), "{bad}");
+            assert!(executor_start(&p).is_err(), "{bad}");
+        }
+        assert_eq!(
+            mint_host("https://messagemyagent.ai:443/github/token").unwrap(),
+            "messagemyagent.ai"
+        );
     }
 
     #[test]

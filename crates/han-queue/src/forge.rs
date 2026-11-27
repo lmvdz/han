@@ -1,9 +1,12 @@
 //! The forge: where pull requests live and CI reports. [`GithubForge`] talks to GitHub's REST API with a
-//! token (the executor reads it from [`crate::TOKEN_ENV`]); tests use a double.
+//! [`Credential`] (one fixed token, or the executor's minted installation tokens, renewed before they expire);
+//! tests use a double.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use han_vcs::RemoteAuth;
 use serde_json::{Value, json};
 
 /// A pull request as the queue needs it.
@@ -120,6 +123,9 @@ pub enum ForgeError {
     /// The request did not complete (connect, timeout, transport).
     #[error("transport: {0}")]
     Transport(String),
+    /// No credential could be had (the token could not be minted).
+    #[error("credential: {0}")]
+    Credential(String),
     /// The answer was not what the API documents.
     #[error("unexpected answer: {0}")]
     Shape(String),
@@ -151,35 +157,69 @@ pub trait Forge: Send + Sync + 'static {
     async fn close(&self, number: u64) -> Result<(), ForgeError>;
 }
 
-/// A token held in memory only: `Debug` never shows it.
-#[derive(Clone)]
-struct Token(String);
+/// Where the queue's GitHub credential comes from at each use: one fixed token, or a token minted for the
+/// repository (a GitHub App's installation token, or one a minting service hands out), so that a credential
+/// that expires is renewed. The same credential is the `Authorization` bearer of [`GithubForge`] and git's
+/// HTTPS credential for the queue's pushes.
+#[async_trait::async_trait]
+pub trait Credential: Send + Sync + 'static {
+    /// The credential to use now.
+    async fn get(&self) -> Result<RemoteAuth, String>;
+}
 
-impl std::fmt::Debug for Token {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Token(<redacted>)")
+/// One fixed credential.
+#[async_trait::async_trait]
+impl Credential for RemoteAuth {
+    async fn get(&self) -> Result<RemoteAuth, String> {
+        Ok(self.clone())
     }
 }
 
-/// GitHub's REST API, with a token (a fine-grained personal access token scoped to the one repository, or an
-/// installation token).
-#[derive(Debug)]
+/// GitHub's REST API, with a [`Credential`] (a fine-grained personal access token scoped to the one
+/// repository, or installation tokens).
 pub struct GithubForge {
     api: String,
     repo: String,
-    token: Token,
+    credential: Arc<dyn Credential>,
     http: reqwest::Client,
+    /// The check-runs API answered 403 or 404 (a token without the `checks` permission, such as HAN's GitHub
+    /// App's): CI is read from the Actions jobs from then on, without asking it again.
+    checks_forbidden: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for GithubForge {
+    // The credential is never shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubForge")
+            .field("api", &self.api)
+            .field("repo", &self.repo)
+            .finish_non_exhaustive()
+    }
 }
 
 /// GitHub's API base.
 pub const GITHUB_API: &str = "https://api.github.com";
 
 impl GithubForge {
-    /// A forge for `repo` (`owner/name`) at `api_base` (default [`GITHUB_API`]; a test server in tests).
+    /// A forge for `repo` (`owner/name`) at `api_base` (default [`GITHUB_API`]; a test server in tests) with one
+    /// fixed token.
     pub fn new(
         api_base: Option<&str>,
         repo: &str,
         token: impl Into<String>,
+    ) -> Result<GithubForge, ForgeError> {
+        GithubForge::with_credential(
+            api_base,
+            repo,
+            Arc::new(RemoteAuth::new("x-access-token", token)),
+        )
+    }
+
+    /// A forge for `repo` (`owner/name`) at `api_base` whose token comes from `credential` at each call.
+    pub fn with_credential(
+        api_base: Option<&str>,
+        repo: &str,
+        credential: Arc<dyn Credential>,
     ) -> Result<GithubForge, ForgeError> {
         let (owner, name) = repo
             .split_once('/')
@@ -198,8 +238,9 @@ impl GithubForge {
                 .trim_end_matches('/')
                 .to_owned(),
             repo: format!("{owner}/{name}"),
-            token: Token(token.into()),
+            credential,
             http,
+            checks_forbidden: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -219,10 +260,15 @@ impl GithubForge {
         body: Option<&Value>,
     ) -> Result<Value, ForgeError> {
         let url = format!("{}/repos/{}{path}", self.api, self.repo);
+        let auth = self
+            .credential
+            .get()
+            .await
+            .map_err(ForgeError::Credential)?;
         let mut req = self
             .http
             .request(method, &url)
-            .bearer_auth(&self.token.0)
+            .bearer_auth(auth.secret())
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28");
         if let Some(b) = body {
@@ -272,46 +318,48 @@ impl GithubForge {
         arr.first().map(pull_of).transpose()
     }
 
-    /// Check runs of `sha`, or, when the token may not read them, the jobs of the Actions runs of `sha`.
+    /// Check runs of `sha`, or, when the token may not read them (no `checks` permission), the jobs of the
+    /// Actions runs of `sha`.
     async fn runs(&self, sha: &str) -> Result<Vec<(u64, Check)>, ForgeError> {
-        match self
-            .get(&format!("/commits/{sha}/check-runs?per_page=100"))
-            .await
-        {
-            Ok(v) => {
-                let runs = v
-                    .get("check_runs")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| ForgeError::Shape("check-runs has no check_runs".into()))?;
-                Ok(runs.iter().filter_map(run_of).collect())
-            }
-            Err(ForgeError::Http {
-                status: 403 | 404, ..
-            }) => {
-                let v = self
-                    .get(&format!("/actions/runs?head_sha={sha}&per_page=20"))
-                    .await?;
-                let runs = v
-                    .get("workflow_runs")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut out = Vec::new();
-                for r in runs.iter().take(20) {
-                    let Some(id) = r.get("id").and_then(Value::as_u64) else {
-                        continue;
-                    };
-                    let jobs = self
-                        .get(&format!("/actions/runs/{id}/jobs?per_page=100"))
-                        .await?;
-                    if let Some(js) = jobs.get("jobs").and_then(Value::as_array) {
-                        out.extend(js.iter().filter_map(run_of));
-                    }
+        use std::sync::atomic::Ordering;
+        if !self.checks_forbidden.load(Ordering::Relaxed) {
+            match self
+                .get(&format!("/commits/{sha}/check-runs?per_page=100"))
+                .await
+            {
+                Ok(v) => {
+                    let runs = v
+                        .get("check_runs")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| ForgeError::Shape("check-runs has no check_runs".into()))?;
+                    return Ok(runs.iter().filter_map(run_of).collect());
                 }
-                Ok(out)
+                Err(ForgeError::Http {
+                    status: 403 | 404, ..
+                }) => self.checks_forbidden.store(true, Ordering::Relaxed),
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
+        let v = self
+            .get(&format!("/actions/runs?head_sha={sha}&per_page=20"))
+            .await?;
+        let runs = v
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let mut out = Vec::new();
+        for r in runs.iter().take(20) {
+            let Some(id) = r.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let jobs = self
+                .get(&format!("/actions/runs/{id}/jobs?per_page=100"))
+                .await?;
+            if let Some(js) = jobs.get("jobs").and_then(Value::as_array) {
+                out.extend(js.iter().filter_map(run_of));
+            }
+        }
+        Ok(out)
     }
 }
 
