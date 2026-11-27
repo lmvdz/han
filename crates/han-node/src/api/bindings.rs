@@ -3,6 +3,7 @@
 
 use ts_rs::{Config, TS};
 
+use super::cards::{CardPricing, CardRow, CardsPeer, DirectoryNote};
 use super::command::{ApprovalEvidence, EvidenceRef};
 use super::pay::{BalanceInfo, HoldInfo, HoldStatus, ReceiptInfo};
 use super::talk::{
@@ -136,6 +137,10 @@ pub fn typescript() -> String {
         HoldInfo,
         ReceiptInfo,
         BalanceInfo,
+        CardPricing,
+        CardRow,
+        CardsPeer,
+        DirectoryNote,
     );
     out.truncate(out.trim_end().len());
     out.push('\n');

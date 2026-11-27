@@ -21,6 +21,9 @@ use crate::services::parse_blobref;
 #[cfg(feature = "conformance")]
 use crate::time::{format_time, parse_time};
 
+/// The `han/1` versions this sequencer speaks, oldest first: the Challenge lists them, and a `hello` names one of
+/// them, the highest the client speaks too (R-08: any other is `invalid`).
+pub const VERSIONS: &[u64] = &[1];
 /// A challenge is valid this long (G-08).
 const CHALLENGE_MS: u64 = 60_000;
 /// Calls an open-tier node may make per window (N-02: an open call is rate-limited per node).
@@ -140,7 +143,10 @@ impl Home {
         let frame = jv::text(&jv::obj([
             ("challenge", jv::s(&challenge)),
             ("server", jv::s(&self.server)),
-            ("versions", Value::Array(vec![jv::int(1)])),
+            (
+                "versions",
+                Value::Array(VERSIONS.iter().map(|v| jv::int(*v)).collect()),
+            ),
             ("time", jv::s(&self.now_str())),
         ]));
         // test mode (G-11) binds no node; a build without `conformance` always does
@@ -517,8 +523,10 @@ impl Conn {
     }
 
     fn hello(&self, args: &Value) -> Result<Value> {
-        // Args and version first: a `hello` that is invalid for either leaves the challenge unconsumed.
-        if args["version"].as_i64() != Some(1) && args.get("version").is_some() {
+        // Args and version first: a `hello` that is invalid for either leaves the challenge unconsumed. The client
+        // picked the version from the Challenge's list (R-08); one this sequencer does not speak is refused.
+        let version = args.get("version");
+        if version.is_some_and(|v| v.as_u64().is_none_or(|n| !VERSIONS.contains(&n))) {
             return Err(WireError::invalid("unsupported version"));
         }
         let text = |k: &str| args[k].as_str();
@@ -526,7 +534,7 @@ impl Conn {
         else {
             return Err(WireError::invalid("hello args"));
         };
-        if args["version"].as_i64() != Some(1)
+        if version.is_none()
             || !grammar::is_actor_id(who)
             || args
                 .get("knownHeads")

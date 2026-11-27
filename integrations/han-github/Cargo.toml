@@ -11,6 +11,7 @@ name = "han-github"
 path = "src/main.rs"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap.workspace = true
 base64.workspace = true
 han-node = { path = "../../crates/han-node", version = "0.1.0" }

@@ -16,14 +16,19 @@
 //! 5. the fold of the record into the state.
 //!
 //! A profile space the caller cannot supply far enough is reported as missing, not guessed.
+//!
+//! A replay starts at seq 1 ([`replay_space`]) or after a [`Checkpoint`] the caller trusts
+//! ([`replay_space_from`], decision G4.6): its own earlier replay ([`Replay::into_checkpoint`]) or a home's
+//! snapshot it verified ([`han_seq::snapshot::Snapshot::verify`]). The records after it must link to it.
 
 use std::collections::BTreeMap;
 
 use han_core::policy::{ActorKind, Ctx, KeyStatus, PolicyEntry, ProfileView, Record, SpaceState};
-use han_core::policy::{KeyView, decide, fold};
+use han_core::policy::{KeyView, decide, fold, fold_into};
 use han_core::types::Seq;
 use han_core::{LogRecord, PublicKey};
 use han_seq::ServerKey;
+use han_seq::snapshot::Checkpoint;
 use han_seq::verify::check_chain;
 
 use crate::profile::verify_profile_chain;
@@ -107,6 +112,8 @@ impl std::error::Error for ReplayError {}
 /// A replay that held.
 #[derive(Clone, Debug)]
 pub struct Replay {
+    /// The seq it started after: 0 from seq 1, or the checkpoint's.
+    pub from: Seq,
     /// The records replayed.
     pub records: u64,
     /// How many records of each kind.
@@ -115,6 +122,21 @@ pub struct Replay {
     pub profiles: BTreeMap<String, Vec<Seq>>,
     /// The state after the last record.
     pub state: SpaceState,
+    /// The hash of the last record's receipt.
+    pub head: String,
+    /// The last record's receipt time.
+    pub time: String,
+}
+
+impl Replay {
+    /// The checkpoint a later replay of the same space can start from.
+    pub fn into_checkpoint(self) -> Checkpoint {
+        Checkpoint {
+            head: self.head,
+            time: self.time,
+            state: self.state,
+        }
+    }
 }
 
 /// The view of the server actor `@:S`: its keys valid at `time` (seq 0), as a home pins it.
@@ -146,7 +168,7 @@ fn server_view(keys: &[ServerKey], time: &str) -> ProfileView {
 pub fn replay_space(
     records: &[LogRecord],
     keys: &[ServerKey],
-    mut profile_records: impl FnMut(&str) -> Vec<LogRecord>,
+    profile_records: impl FnMut(&str) -> Vec<LogRecord>,
 ) -> Result<Replay, ReplayError> {
     let first = records
         .first()
@@ -156,12 +178,58 @@ pub fn replay_space(
             "the records do not start at seq 1".into(),
         ));
     }
-    check_chain(records, keys, "").map_err(ReplayError::Chain)?;
+    replay(None, records, keys, profile_records)
+}
+
+/// Replays the records of a space after `from`, as [`replay_space`] does after seq `from.seq()`: `records`
+/// start at the next seq, the first one's `prev` is `from.head` and its receipt time is not before
+/// `from.time`. With no records, the replay is the checkpoint itself.
+pub fn replay_space_from(
+    from: Checkpoint,
+    records: &[LogRecord],
+    keys: &[ServerKey],
+    profile_records: impl FnMut(&str) -> Vec<LogRecord>,
+) -> Result<Replay, ReplayError> {
+    if let Some(first) = records.first() {
+        if first.receipt.seq != from.seq() + 1 {
+            return Err(ReplayError::Chain(format!(
+                "the records do not start after the checkpoint at seq {}",
+                from.seq()
+            )));
+        }
+        if first.receipt.time < from.time {
+            return Err(ReplayError::Chain(format!(
+                "seq {}: receipt time before the checkpoint's",
+                first.receipt.seq
+            )));
+        }
+        if first.receipt.space != from.state.space {
+            return Err(ReplayError::Chain(
+                "the records are not of the checkpoint's space".into(),
+            ));
+        }
+    }
+    replay(Some(from), records, keys, profile_records)
+}
+
+fn replay(
+    from: Option<Checkpoint>,
+    records: &[LogRecord],
+    keys: &[ServerKey],
+    mut profile_records: impl FnMut(&str) -> Vec<LogRecord>,
+) -> Result<Replay, ReplayError> {
+    let first_prev = from.as_ref().map_or("", |cp| cp.head.as_str());
+    check_chain(records, keys, first_prev).map_err(ReplayError::Chain)?;
+    let start = from.as_ref().map_or(0, Checkpoint::seq);
+    let (mut head, mut last_time) = from
+        .as_ref()
+        .map(|cp| (cp.head.clone(), cp.time.clone()))
+        .unwrap_or_default();
     let mut held: BTreeMap<String, Vec<LogRecord>> = BTreeMap::new();
     let mut views: BTreeMap<(String, Seq), ProfileView> = BTreeMap::new();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut profiles: BTreeMap<String, Vec<Seq>> = BTreeMap::new();
-    let mut state: Option<SpaceState> = None;
+    let mut state: Option<SpaceState> = from.map(|cp| cp.state);
     for rec in records {
         let seq = rec.receipt.seq;
         let time = rec.receipt.time.as_str();
@@ -240,18 +308,32 @@ pub fn replay_space(
             seq,
             why: err.to_string(),
         })?;
-        state = Some(
-            fold(state.as_ref(), &record, &ctx).map_err(|err| ReplayError::Fold {
-                seq,
-                why: err.to_string(),
-            })?,
-        );
+        let folded = match state.as_mut() {
+            Some(s) => fold_into(s, &record, &ctx),
+            None => fold(None, &record, &ctx).map(|s| {
+                state = Some(s);
+            }),
+        };
+        folded.map_err(|err| ReplayError::Fold {
+            seq,
+            why: err.to_string(),
+        })?;
         *kinds.entry(e.kind.clone()).or_default() += 1;
     }
+    if let Some(last) = records.last() {
+        head = last
+            .receipt
+            .hash()
+            .map_err(|err| ReplayError::Chain(err.to_string()))?;
+        last_time.clone_from(&last.receipt.time);
+    }
     Ok(Replay {
+        from: start,
         records: records.len() as u64,
         kinds,
         profiles,
         state: state.ok_or_else(|| ReplayError::Chain("no records".into()))?,
+        head,
+        time: last_time,
     })
 }

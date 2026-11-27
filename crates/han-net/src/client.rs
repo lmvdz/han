@@ -336,7 +336,12 @@ impl<C: Connection> Client<C> {
         Ok(s)
     }
 
-    /// `hello` as `who` with `key` (G-08). Returns the `ok` of the reply.
+    /// The `version` member of a `hello`: the one the Challenge and this client agreed on.
+    fn version(&self) -> Value {
+        Value::Int(i64::try_from(self.challenge.version).unwrap_or(i64::MAX))
+    }
+
+    /// `hello` as `who` with `key` (G-08), in the highest version both sides speak. Returns the `ok` of the reply.
     pub async fn hello(&self, who: &str, key_id: &str, key: &SigningKey) -> Result<Value> {
         let proof = han_seq::auth::make_proof(
             key,
@@ -350,7 +355,7 @@ impl<C: Connection> Client<C> {
                 ("who", Value::Str(who.to_owned())),
                 ("keyId", Value::Str(key_id.to_owned())),
                 ("proof", Value::Str(proof)),
-                ("version", Value::Int(1)),
+                ("version", self.version()),
             ]),
         )
         .await
@@ -367,7 +372,7 @@ impl<C: Connection> Client<C> {
                 ("who", Value::Str(format!("@:{}", home.server()))),
                 ("keyId", Value::Str(key_id)),
                 ("proof", Value::Str(proof)),
-                ("version", Value::Int(1)),
+                ("version", self.version()),
             ]),
         )
         .await

@@ -15,6 +15,10 @@
 //! Who publishes is the connection's proven node id, never a member of a message: a card or a removal is taken
 //! only from its own `node`. What else is allowed is the [`Audience`], configuration rather than wire: a public
 //! directory and a person's own node speak the same frames.
+//!
+//! Versions (G5): `v` says which version wrote a frame, and a frame of any version from 1 on is read as this
+//! version reads it: the members it defines are used and the others ignored. An `op` this version does not define
+//! is refused `invalid`, naming the version it speaks; every answer says `"v":1`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -30,15 +34,16 @@ use tokio::task::JoinHandle;
 
 use crate::card::{AgentCard, Removal, SignedCard, VERSION, Visibility};
 use crate::directory::{DirError, Directory, Lookup, MAX_LOOKUP, MAX_PAGE, Page, Query};
-use crate::visible::may_see;
+use crate::visible::{may_see, no_groups};
 
 /// Connections a service holds at once; more are closed with [`close::LIMIT`].
 pub const MAX_CONNECTIONS: usize = 1024;
 /// The largest request frame, in bytes.
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
-/// Whether a peer shares a group with the owner, for a [`Visibility::Group`] card.
-pub type GroupPredicate = Box<dyn Fn(&str, &AgentCard) -> bool + Send + Sync>;
+/// Whether a node is a device of a fellow member of one of the owner's groups: what the book's `group` level and a
+/// [`Visibility::Group`] card go by. Shared with whatever else judges by the same book (`han-talk`).
+pub type GroupPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The owner's side of an [`Audience::Owner`] service: their trust book and their groups.
 pub struct OwnerGate {
@@ -86,9 +91,9 @@ impl Audience {
             Audience::Public if card.is_some_and(|c| c.visibility != Visibility::Public) => Err(
                 DirError::Denied("this directory holds public cards only".into()),
             ),
-            Audience::Owner(gate) if gate.book().level_of(peer).0 != OWN => Err(DirError::Denied(
-                "only the owner's devices publish here".into(),
-            )),
+            Audience::Owner(gate) if gate.book().level_of(peer, &no_groups).0 != OWN => Err(
+                DirError::Denied("only the owner's devices publish here".into()),
+            ),
             _ => Ok(()),
         }
     }
@@ -222,9 +227,11 @@ async fn handle<D: Directory>(
         return Err(DirError::Invalid("request over 8 KiB".into()));
     }
     let req = json::parse(text.as_bytes()).map_err(|e| DirError::Invalid(e.to_string()))?;
-    if req.get("v").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
-        return Err(DirError::Invalid("v: 1".into()));
-    }
+    let v = req
+        .get("v")
+        .and_then(Value::as_u64)
+        .filter(|v| *v >= 1)
+        .ok_or_else(|| DirError::Invalid("v: a version from 1 on".into()))?;
     match str_member(&req, "op")? {
         Some("publish") => {
             let card = SignedCard::from_value(&req["card"])?;
@@ -265,9 +272,11 @@ async fn handle<D: Directory>(
             }
             Ok(ok)
         }
-        _ => Err(DirError::Invalid(
-            "op: publish, remove, lookup or search".into(),
-        )),
+        _ => Err(DirError::Invalid(if v > u64::from(VERSION) {
+            format!("op: han-cards version {VERSION} has publish, remove, lookup and search")
+        } else {
+            "op: publish, remove, lookup or search".into()
+        })),
     }
 }
 
@@ -318,6 +327,15 @@ impl<C: Connection> DirectoryClient<C> {
             .ok_or_else(|| DirError::Unavailable("no answer".into()))?;
         let answer =
             json::parse(answer.as_bytes()).map_err(|e| DirError::Unavailable(e.to_string()))?;
+        if answer
+            .get("v")
+            .and_then(Value::as_u64)
+            .is_none_or(|v| v < 1)
+        {
+            return Err(DirError::Unavailable(
+                "an answer says its version, from 1 on".into(),
+            ));
+        }
         match (answer.get("ok"), answer.get("error")) {
             (Some(ok), None) => Ok(ok.clone()),
             (None, Some(e)) => Err(DirError::from_wire(

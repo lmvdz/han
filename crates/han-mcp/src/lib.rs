@@ -109,28 +109,6 @@ impl Toolset {
     }
 }
 
-/// One of the person's own agent cards, as `cards_list` shows it (`han-cards`, `docs/cards.md`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardView {
-    /// The agent's name: the `to` of the requests it takes (`talk_route`'s `agent`).
-    pub name: String,
-    /// A line for people.
-    pub title: String,
-    /// What it does.
-    pub skills: Vec<String>,
-    /// Who may see it: `private`, `contacts`, `group` or `public`.
-    pub visibility: String,
-    /// How it charges: `free`, `quoted` or `fixed`, when the card says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_model: Option<String>,
-    /// Its price in millionths of `currency`, when it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_micros: Option<u64>,
-    /// The currency of `price_micros`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<String>,
-}
-
 /// The longest `summary` an agent may give, in characters.
 pub const MAX_SUMMARY_CHARS: usize = 500;
 
@@ -209,12 +187,6 @@ pub trait HostBridge: Send + Sync + 'static {
     /// Which tools the session is served. A front door's [`HostBridge::node`] is the person's node.
     fn toolset(&self) -> Toolset {
         Toolset::Team
-    }
-
-    /// The person's own agent cards (`cards_list`, and the names `talk_route` accepts). A host that has none to
-    /// show says why.
-    fn own_cards(&self) -> BoxFuture<'_, Result<Vec<CardView>, String>> {
-        Box::pin(async { Err("this host keeps no agent cards".to_owned()) })
     }
 }
 

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Res, State};
 
+/// The workflow plan in `workflow.json`: a member of a later version is ignored (G5).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Plan {
     agent_name: String,
     harness: String,
@@ -28,8 +28,9 @@ struct Plan {
     read_app: Option<u64>,
 }
 
+/// `workflow.json`, as this program writes it: a member of a later version is ignored (G5); `version` says the
+/// format.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Flow {
     version: u32,
     space: String,

@@ -12,6 +12,7 @@ memory = []
 
 [dependencies]
 base64.workspace = true
+han-proc = { workspace = true, features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true

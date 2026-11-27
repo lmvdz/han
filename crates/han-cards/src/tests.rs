@@ -69,7 +69,7 @@ async fn sqlite_directory_survives_a_reopen() {
     );
 }
 
-/// The owner's book: device 1 is theirs, node 2 a contact, node 3 a blocked contact; node 4 shares a group.
+/// The owner's book: device 1 is theirs, node 2 a contact, node 3 a blocked contact; nodes 3 and 4 share a group.
 fn owner_book() -> TrustBook {
     let mut book = TrustBook::default();
     book.own.extend([node_id(1), node_id(6)]);
@@ -80,8 +80,8 @@ fn owner_book() -> TrustBook {
     book
 }
 
-fn in_group(peer: &str, _card: &AgentCard) -> bool {
-    peer == node_id(4)
+fn in_group(peer: &str) -> bool {
+    peer == node_id(4) || peer == node_id(3)
 }
 
 fn owner_cards() -> Vec<SignedCard> {
@@ -116,7 +116,11 @@ fn visibility_follows_the_book() {
         "own devices see all"
     );
     assert_eq!(sees(2), ["contacts", "public"], "a contact");
-    assert_eq!(sees(3), Vec::<String>::new(), "blocked sees nothing");
+    assert_eq!(
+        sees(3),
+        Vec::<String>::new(),
+        "blocked sees nothing, even in a shared group"
+    );
     assert_eq!(sees(4), ["group", "public"], "a group member");
     assert_eq!(sees(5), ["public"], "a stranger");
     let mut no_find = owner_book();
@@ -252,7 +256,7 @@ async fn malformed_and_oversized_requests_are_refused() {
 #[tokio::test]
 async fn an_owners_node_serves_each_peer_what_its_book_allows() {
     let net = MemNetwork::default();
-    let gate = Arc::new(OwnerGate::new(owner_book(), Box::new(in_group)));
+    let gate = Arc::new(OwnerGate::new(owner_book(), Arc::new(in_group)));
     // The owner's node is device 1: it serves its own cards, putting them straight into its directory.
     let dir = Arc::new(MemoryDirectory::new());
     for c in owner_cards() {

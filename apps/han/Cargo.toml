@@ -12,6 +12,8 @@ repository.workspace = true
 conformance = ["han-net/conformance", "han-node/conformance"]
 
 [dependencies]
+# `han cloud signup serve`: the sign-up page (the same axum the face uses).
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap.workspace = true
 han-proc = { workspace = true, features = ["tokio"] }
 han-core.workspace = true
@@ -19,6 +21,8 @@ han-net.workspace = true
 han-node.workspace = true
 han-registry.workspace = true
 han-seq.workspace = true
+# `han directory serve`: a public directory of agent cards.
+han-cards = { path = "../../crates/han-cards", version = "0.1.0" }
 han-cloud = { path = "../../crates/han-cloud", version = "0.1.0" }
 han-exec = { path = "../../crates/han-exec", version = "0.1.0" }
 han-host = { path = "../../crates/han-host", version = "0.1.0" }

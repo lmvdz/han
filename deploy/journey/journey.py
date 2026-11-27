@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""The HAN end-to-end cloud journey on Agent37, run for real (docs/reviews/round-1).
+"""The HAN end-to-end cloud journey on Agent37, run for real (docs/reviews/round-2).
 
 Usage (the provider key and the GitHub token in the environment, never on the command line):
 
     AGENT37_API_KEY=... HAN_GITHUB_TOKEN=... python deploy/journey/journey.py [--han target/debug/han.exe]
 
-Nothing here is a mock: two people (Lars, Sam) and a credits issuer get instances of their own through
-`han cloud`, each person enrolls a passkey at their own web face in a headless Chrome of their own that holds a
-virtual WebAuthn authenticator, and everything a person does after that is done by clicking their face. Agents act
-through their tools; the session broker and the executor are `han cloud` too. Evidence (timings, ids, URLs,
-outcomes, the replay's verdict) goes to docs/reviews/round-<N>/journey-<timestamp>.json. Every instance the run
-makes is deleted at the end, on success or failure, and the provider's list is recorded to show none is left.
+Nothing here is a mock. The operator runs the team's sign-up page (`han cloud signup serve`, which holds the
+provider key) and a credits issuer; two people (Lars, Sam) each open the sign-up link in a headless Chrome of their
+own that holds a virtual WebAuthn authenticator, type their name, tap Sign up, create a passkey at the face the page
+sends them to, and do everything after that by clicking their face. The time from Sam's tap on Sign up to his first
+message showing in Lars's face is asserted (<= 120 s, rubric P1). Agents act through their tools; the session broker
+and the executor are `han cloud` too. The ask names a function new in every run (`sub_<run id>`). Step 2 probes the
+front door's isolation in Sam's instance (`gate_probe.py`); step 5 fails on any check on main that is not green;
+step 7 replays the space on every member's node. Evidence (timings, ids, URLs, outcomes, the replays' verdicts) goes
+to docs/reviews/round-<N>/journey-<timestamp>.json. Every instance the run makes is deleted at the end, on success or
+failure, and the provider's list is recorded to show none of them is left (instances that were in the workspace
+before the run are other work: never touched, never counted).
 
 Only the Python standard library is used: the Chrome DevTools Protocol runs over a small WebSocket client below.
 
@@ -60,6 +65,10 @@ def log(*a) -> None:
 
 class Fail(Exception):
     """A step did not do what it must."""
+
+
+class CdpTimeout(Fail):
+    """Chrome did not answer a DevTools call in time. A poll tries again; anything else fails the step."""
 
 
 # --------------------------------------------------------------------------------------------- Agent37
@@ -162,6 +171,7 @@ class WebSocket:
         if b" 101 " not in head.split(b"\r\n", 1)[0]:
             raise Fail(f"no WebSocket upgrade: {head[:200]!r}")
         self.buf = head.split(b"\r\n\r\n", 1)[1]
+        self.partial = b""
         self.lock = threading.Lock()
 
     def send(self, text: str) -> None:
@@ -181,35 +191,52 @@ class WebSocket:
         with self.lock:
             self.sock.sendall(bytes(hdr) + mask + masked)
 
-    def _read(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise Fail("the DevTools socket closed")
-            self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
+    def _frame(self):
+        """One whole frame off the buffer, as (opcode, fin, payload), or None while it is still incomplete.
+        Nothing is taken off the buffer before the frame is whole, so a timeout in the middle of one loses nothing:
+        the next read goes on where this one stopped."""
+        b = self.buf
+        if len(b) < 2:
+            return None
+        n, i = b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, i = struct.unpack(">H", b[2:4])[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, i = struct.unpack(">Q", b[2:10])[0], 10
+        mask = None
+        if b[1] & 0x80:
+            if len(b) < i + 4:
+                return None
+            mask, i = b[i : i + 4], i + 4
+        if len(b) < i + n:
+            return None
+        data, self.buf = b[i : i + n], b[i + n :]
+        if mask:
+            data = bytes(x ^ mask[k % 4] for k, x in enumerate(data))
+        return b[0] & 0x0F, bool(b[0] & 0x80), data
 
     def recv(self) -> str:
-        message = b""
         while True:
-            b0, b1 = self._read(2)
-            op, n = b0 & 0x0F, b1 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._read(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._read(8))[0]
-            mask = self._read(4) if b1 & 0x80 else None
-            data = self._read(n)
-            if mask:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            f = self._frame()
+            if f is None:
+                chunk = self.sock.recv(65536)  # a socket timeout leaves the buffer as it was
+                if not chunk:
+                    raise Fail("the DevTools socket closed")
+                self.buf += chunk
+                continue
+            op, fin, data = f
             if op == 0x8:
                 raise Fail("the DevTools socket was closed by Chrome")
-            if op == 0x9:  # ping
+            if op in (0x9, 0xA):  # ping, pong
                 continue
             if op in (0x1, 0x0):
-                message += data
-                if b0 & 0x80:
+                self.partial += data
+                if fin:
+                    message, self.partial = self.partial, b""
                     return message.decode()
 
 
@@ -248,6 +275,8 @@ class Browser:
             [
                 find_chrome(),
                 "--headless=new",
+                # without it, Runtime.evaluate and Input.dispatchMouseEvent stall on some Windows GPUs (round-1 D1)
+                "--disable-gpu",
                 f"--remote-debugging-port={port}",
                 f"--user-data-dir={self.dir}",
                 "--no-first-run",
@@ -299,9 +328,17 @@ class Browser:
         self.next_id += 1
         mid = self.next_id
         self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        self.ws.sock.settimeout(timeout)
+        deadline = now() + timeout
         while True:
-            msg = json.loads(self.ws.recv())
+            left = deadline - now()
+            if left <= 0:
+                raise CdpTimeout(f"{self.who}: {method}: no answer in {timeout:.0f} s")
+            self.ws.sock.settimeout(left)
+            try:
+                msg = json.loads(self.ws.recv())
+            except (TimeoutError, socket.timeout):
+                # a late answer arrives under its own id and is passed over by the next call
+                raise CdpTimeout(f"{self.who}: {method}: no answer in {timeout:.0f} s") from None
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise Fail(f"{self.who}: {method}: {msg['error']}")
@@ -327,13 +364,23 @@ class Browser:
         self.call("Page.navigate", {"url": url})
         self.wait("document.readyState === 'complete'", 60, "the page to load")
 
+    def peek(self, expr: str, timeout=15.0):
+        """`js` for a poll: a call Chrome did not answer in time reads as no value yet."""
+        try:
+            return self.js(expr, timeout=timeout)
+        except CdpTimeout:
+            return None
+
     def wait(self, cond: str, secs: float, what: str, every=0.5):
         deadline = now() + secs
         last = None
         while now() < deadline:
             try:
-                last = self.js(f"(() => {{ try {{ return ({cond}); }} catch (e) {{ return null; }} }})()")
-            except Fail:
+                last = self.js(
+                    f"(() => {{ try {{ return ({cond}); }} catch (e) {{ return null; }} }})()",
+                    timeout=max(2.0, min(15.0, deadline - now())),
+                )
+            except Fail:  # a CDP timeout or a page that is navigating: poll again
                 last = None
             if last:
                 return last
@@ -414,7 +461,7 @@ class Face:
         """The next toast; a bad one (or another than `want`) fails the step."""
         deadline = now() + secs
         while now() < deadline:
-            t = self.b.js(
+            t = self.b.peek(
                 "(() => { const t = document.getElementById('toast');"
                 " return t.hidden ? null : [t.textContent, t.classList.contains('bad')]; })()"
             )
@@ -423,28 +470,54 @@ class Face:
                 if bad:
                     raise Fail(f"{self.who}'s face says: {text}")
                 if want is None or want in text:
-                    self.b.js("document.getElementById('toast').hidden = true")
+                    self.b.peek("document.getElementById('toast').hidden = true")
                     return text
             # a passkey sheet the page opened is confirmed with the passkey, as the person taps it
-            if self.b.js("!document.getElementById('sheet').hidden"):
+            if self.b.peek("!document.getElementById('sheet').hidden"):
                 self.b.click("#sheet-ok")
             time.sleep(0.4)
         raise Fail(f"{self.who}: no toast {want or ''} in {secs:.0f} s; console: {self.b.console[-6:]}")
 
-    def enroll_and_sign_in(self, face_url: str) -> dict:
+    def sign_up(self, link: str, name: str) -> float:
+        """On the team's sign-up page (the link the operator handed out): types the name and taps Sign up, as the
+        person does. Returns the moment of the tap; the page then makes the person's HAN and sends the browser on to
+        their face, which `enroll_and_sign_in(None)` takes from there."""
+        self.b.goto(link)
+        self.b.wait("!document.getElementById('go').disabled", 30, "the sign-up form")
+        self.b.type("#name", name)
+        t = now()
+        self.b.click("#go")
+        origin = link.split("#", 1)[0].rstrip("/")
+        self.b.wait(
+            f"(location.origin !== {json.dumps(origin)} && document.readyState === 'complete') ? location.href :"
+            " (document.getElementById('status') && document.getElementById('status').className === 'bad'"
+            " ? 'refused: ' + document.getElementById('status').textContent : null)",
+            420, "the sign-up to open the face",
+        )
+        page = self.b.js("location.href")
+        if not page.startswith("https://"):
+            raise Fail(f"{self.who}: the sign-up page says {self.b.js('document.getElementById(`status`).textContent')}")
+        return t
+
+    def enroll_and_sign_in(self, face_url: str | None) -> dict:
+        """Enrolls the first passkey at the face and signs in. With `face_url` the face is opened at it (the link
+        with its setup code); with None the browser is on the face already (the sign-up page sent it there)."""
+        if face_url is None:
+            face_url = self.b.js("location.href")
         self.url = face_url.split("#", 1)[0].rstrip("/")
-        deadline = now() + 180
-        while True:  # the instance's HTTPS front can take a moment to route
-            try:
-                with urllib.request.urlopen(self.url + "/api/session", timeout=10) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                pass
-            if now() > deadline:
-                raise Fail(f"{self.who}'s face never answered at {self.url}")
-            time.sleep(3)
-        self.b.goto(face_url)
+        if self.b.js("location.href") != face_url:
+            deadline = now() + 180
+            while True:  # the instance's HTTPS front can take a moment to route
+                try:
+                    with urllib.request.urlopen(self.url + "/api/session", timeout=10) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                if now() > deadline:
+                    raise Fail(f"{self.who}'s face never answered at {self.url}")
+                time.sleep(3)
+            self.b.goto(face_url)
         self.b.wait("!document.getElementById('gate').hidden && !document.getElementById('setup').hidden", 60, "the setup form")
         self.b.click("#setup-go")
         self.b.wait("!document.getElementById('setup-create').hidden", 30, "Create passkey")
@@ -542,21 +615,30 @@ class Face:
         self.b.type("#text", text)
         self.b.click("#composer button[type=submit]")
         deadline = now() + 60
-        while self.b.js("document.getElementById('text').value") and now() < deadline:
-            t = self.b.js("(() => { const t = document.getElementById('toast'); return !t.hidden && t.classList.contains('bad') ? t.textContent : null; })()")
+        while self.b.peek("document.getElementById('text').value") != "" and now() < deadline:
+            t = self.b.peek("(() => { const t = document.getElementById('toast'); return !t.hidden && t.classList.contains('bad') ? t.textContent : null; })()")
             if t:
                 raise Fail(f"{self.who}'s face says: {t}")
             time.sleep(0.5)
 
     def timeline(self) -> list[dict]:
-        return self.b.js(
+        return self.b.peek(
             "[...document.querySelectorAll('#timeline li.msg')].map(li => ({cls: li.className, text: li.textContent,"
             " buttons: [...li.querySelectorAll('button')].map(b => b.textContent.trim())}))"
         ) or []
 
+    def wait_text(self, match: str, secs: float, what: str) -> float:
+        """Waits until a message whose text contains `match` shows in the timeline; returns when it was seen."""
+        deadline = now() + secs
+        while now() < deadline:
+            if any(match in m["text"] for m in self.timeline()):
+                return now()
+            time.sleep(0.5)
+        raise Fail(f"{self.who}: waited {secs:.0f} s for {what}; timeline: {json.dumps(self.timeline())[-1500:]}")
+
     def button_in(self, match: str, label: str):
         """The centre of button `label` in the newest message whose text contains `match`, if there is one."""
-        return self.b.js(
+        return self.b.peek(
             f"(() => {{ const lis = [...document.querySelectorAll('#timeline li.msg')].reverse();"
             f" for (const li of lis) {{ if (!li.textContent.includes({json.dumps(match)})) continue;"
             f" const b = [...li.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(label)} && !b.disabled);"
@@ -586,7 +668,8 @@ class Face:
 
 
 # What a resumed run takes back from the state file, besides the instances and the faces.
-STATE = ("issuer", "issuer_id", "lars", "sam", "server", "space", "front", "gate", "coder", "exec_instance", "main_before")
+STATE = ("issuer", "issuer_id", "lars", "sam", "server", "space", "front", "gate", "coder", "exec_instance", "main_before",
+         "fn_name", "preexisting")
 
 
 class Run:
@@ -594,7 +677,11 @@ class Run:
         self.args = args
         self.a37 = Agent37()
         self.han = str(Path(args.han).resolve())
-        self.out_dir = ROOT / "docs" / "reviews" / f"round-{args.round}"
+        self.out_dir = Path(args.evidence_dir) if args.evidence_dir else ROOT / "docs" / "reviews" / f"round-{args.round}"
+        self.signup = None
+        self.signup_lines: list[str] = []
+        # instances of the workspace this run did not make (other work going on): never touched, never counted
+        self.preexisting: list[str] = []
         self.instances: list[tuple[str, str]] = []  # (kind, id)
         self.broker = None
         self.faces: dict[str, Face] = {}
@@ -612,6 +699,8 @@ class Run:
             )
         else:
             self.ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            # the function the ask names: new in every run, so the ask is never one an earlier run already landed
+            self.fn_name = "sub_" + self.ts.lower()
             self.ev = {
                 "journey": "HAN end-to-end on Agent37",
                 "round": args.round,
@@ -667,6 +756,53 @@ class Run:
              "--budget-cents", str(self.args.session_cents)],
             stdout=blog, stderr=subprocess.STDOUT, env=env,
         )
+
+    def start_signup(self) -> str:
+        """The team's sign-up page (`han cloud signup serve`): the operator runs it here, where the provider key is;
+        people only open its link. Returns the link. Its log names every instance it makes."""
+        env = dict(os.environ)
+        env.pop("HAN_GITHUB_TOKEN", None)
+        slog = open(self.work / "signup.log", "a", encoding="utf-8")
+        self.signup = subprocess.Popen(
+            [self.han, "cloud", "signup", "serve", "--bind", "127.0.0.1:0", "--credits-issuer", self.issuer_id,
+             "--budget-cents", str(self.args.front_door_cents), "--max", "2"],
+            stdout=subprocess.PIPE, stderr=slog, text=True, env=env,
+        )
+
+        def read():
+            for line in self.signup.stdout:
+                self.signup_lines.append(line.strip())
+                slog.write(line)
+                slog.flush()
+
+        threading.Thread(target=read, daemon=True).start()
+        deadline = now() + 30
+        while now() < deadline:
+            for line in self.signup_lines:
+                if line.startswith("link "):
+                    return line.split(" ", 1)[1]
+            if self.signup.poll() is not None:
+                break
+            time.sleep(0.2)
+        raise Fail(f"the sign-up page did not start: {(self.work / 'signup.log').read_text(errors='replace')[-1500:]}")
+
+    def signed_up(self) -> list[dict]:
+        """The people the sign-up page made, from its log: instance, actor, node, face (no setup code)."""
+        out = []
+        for line in self.signup_lines:
+            w = line.split()
+            if w and w[0] == "signup" and len(w) >= 9:
+                out.append({w[i]: w[i + 1] for i in range(1, 9, 2)})
+        return out
+
+    def signed(self, name: str, secs=30.0) -> dict:
+        deadline = now() + secs
+        while now() < deadline:
+            for p in self.signed_up():
+                if p["actor"].startswith(f"@{name}:"):
+                    return p
+            time.sleep(0.3)
+        raise Fail(f"the sign-up page made no instance for {name}: {self.signup_lines[-5:]}")
 
     # ---- helpers
 
@@ -746,32 +882,90 @@ class Run:
 
     # ---- the steps
 
+    # What "signup to first message" means here (rubric P1, docs/cloud.md "Signing up"): from the moment a person taps
+    # Sign up on the team's sign-up page to the moment the first message they type in their face shows in the other
+    # person's face. Between the two: their instance is made and its face answers, they create a passkey and sign in,
+    # paste the invite link they were given, are admitted (the owner taps Admit), and send. The limit holds for the
+    # person who joins a team with an invite link (Sam); the founder's (Lars's) is recorded too, but it includes the
+    # time until someone else joins, since a first message needs someone to receive it.
+    FIRST_MESSAGE_LIMIT = 120.0
+
     def step1(self):
-        with self.step(1, "provision Lars, Sam and the credits issuer; enroll passkeys; sign in") as s:
+        with self.step(1, "the credits issuer; Lars signs up and makes the team space and an invite link; Sam signs "
+                          "up, joins with it and sends his first message (signup to first message <= 120 s)") as s:
             c = self.hanc("cloud", "credits", "up")
             self.track("issuer", c["instance"])
             self.issuer, self.issuer_id = c["instance"], c["issuer"]
-            lars = self.hanc("cloud", "person", "up", "--name", "lars", "--credits-issuer", self.issuer_id)
-            self.track("person", lars["instance"])
-            sam = self.hanc(
-                "cloud", "person", "up", "--name", "sam", "--team", lars["instance"],
-                "--credits-issuer", self.issuer_id, "--budget-cents", str(self.args.front_door_cents),
-            )
-            self.track("person", sam["instance"])
-            self.lars, self.sam = lars, sam
-            self.server = lars["actor"].split(":", 1)[1]
+            s["issuer"] = {"instance": self.issuer, "node": self.issuer_id}
+            link = self.start_signup()
+            s["signup_page"] = {"url": link.split("#", 1)[0], "command": "han cloud signup serve --bind 127.0.0.1:0 "
+                                "--credits-issuer <issuer> --budget-cents <front door> --max 2 (AGENT37_API_KEY here only)"}
+            L = self.person_signs_up(s, "lars", 9311, link)
+            self.server = self.lars["actor"].split(":", 1)[1]
             grant = self.hanc(
-                "cloud", "credits", "grant", "--instance", self.issuer, "--account", lars["node"],
+                "cloud", "credits", "grant", "--instance", self.issuer, "--account", self.lars["node"],
                 "--amount-micros", "10000000", "--key", f"journey-{self.ts}",
             )
-            s["issuer"] = {"instance": self.issuer, "node": self.issuer_id, "grant": grant["_stdout"].strip()}
-            s["lars"] = {k: lars[k] for k in ("instance", "actor", "node")}
-            s["sam"] = {k: sam[k] for k in ("instance", "actor", "node")}
-            for who, port, up in (("lars", 9311, lars), ("sam", 9312, sam)):
-                f = Face(who, port)
-                self.faces[who] = f
-                s[who]["face"] = f.enroll_and_sign_in(up["face"])
+            s["issuer"]["grant"] = grant["_stdout"].strip()
+            self.space = L.create_space("han-journey", f"github:{REPO}")
+            s["space"] = self.space
+            ticket = L.invite(self.space)
+            s["invite_link_chars"] = len(ticket)
+            S = self.person_signs_up(s, "sam", 9312, link)
+            if self.sam["actor"].split(":", 1)[1] != self.server:
+                raise Fail(f"Sam did not join the team's home: {self.sam['actor']}")
+            s["joined"] = S.join(ticket)
+            sam_actor, lars_actor = self.sam["actor"], self.lars["actor"]
+            # the passkey node cannot admit on its own: Lars admits Sam from the card his face shows
+            label, xy = L.wait_button(sam_actor, ["Admit"], 180, "Sam's request to be admitted")
+            L.tap(xy)
+            s["admitted"] = L.toast(180, "is a member")
+            deadline = now() + 180
+            while now() < deadline and not (sam_actor in L.contacts() and lars_actor in S.contacts()):
+                time.sleep(1)
+            s["contacts"] = {"lars": L.contacts(), "sam": S.contacts()}
+            if sam_actor not in s["contacts"]["lars"] or lars_actor not in s["contacts"]["sam"]:
+                raise Fail(f"they did not become contacts: {s['contacts']}")
+            hello = f"Hello Lars, Sam here ({self.ts})"
+            S.send(f"@lars {hello}")
+            t_sam = L.wait_text(hello, 120, "Sam's first message")
+            reply = f"Welcome Sam ({self.ts})"
+            L.send(f"@sam {reply}")
+            t_lars = S.wait_text(reply, 120, "Lars's first message")
+            timing = {
+                "definition": "from the person's tap on Sign up to their first message showing in the other "
+                              "person's face (deploy/journey/journey.py FIRST_MESSAGE_LIMIT)",
+                "limit_secs": self.FIRST_MESSAGE_LIMIT,
+                "sam_secs": round(t_sam - s["sam"]["signup_tap"], 1),
+                "lars_secs": round(t_lars - s["lars"]["signup_tap"], 1),
+                "lars_note": "the founder's: includes Sam's whole sign-up, since a first message needs a contact",
+            }
+            s["signup_to_first_message"] = timing
+            self.ev["signup_to_first_message"] = timing
             s["balances"] = self.balances()
+            if timing["sam_secs"] > self.FIRST_MESSAGE_LIMIT:
+                raise Fail(f"Sam's signup to first message took {timing['sam_secs']} s (limit {self.FIRST_MESSAGE_LIMIT:.0f} s)")
+
+    def person_signs_up(self, s: dict, who: str, port: int, link: str) -> Face:
+        """`who` opens the sign-up link in their own browser, signs up, creates a passkey and signs in."""
+        f = Face(who, port)
+        self.faces[who] = f
+        try:
+            t_tap = f.sign_up(link, who)
+        finally:
+            for p in self.signed_up():  # whatever the page made is the run's to delete
+                if ("person", p["instance"]) not in self.instances:
+                    self.track("person", p["instance"])
+        up = self.signed(who)
+        setattr(self, who, up)
+        rec = {k: up[k] for k in ("instance", "actor", "node")}
+        rec["signup_tap"] = t_tap
+        rec["face_opened_secs"] = round(now() - t_tap, 1)
+        rec["face"] = f.enroll_and_sign_in(None)
+        rec["signed_in_secs"] = round(now() - t_tap, 1)
+        s[who] = rec
+        self.persist()
+        return f
 
     def balances(self) -> dict:
         out = {}
@@ -782,23 +976,9 @@ class Run:
 
     def step2(self):
         L, S = self.faces["lars"], self.faces["sam"]
-        with self.step(2, "one invite link; contacts; Lars raises Sam; agents confirmed and members") as s:
-            self.space = L.create_space("han-journey", f"github:{REPO}")
-            s["space"] = self.space
-            ticket = L.invite(self.space)
-            s["invite_link_chars"] = len(ticket)
-            s["joined"] = S.join(ticket)
-            sam_actor, lars_actor = self.sam["actor"], self.lars["actor"]
-            # the passkey node cannot admit on its own: Lars admits Sam from the card his face shows
-            label, xy = L.wait_button(sam_actor, ["Admit"], 180, "Sam's request to be admitted")
-            L.tap(xy)
-            s["admitted"] = L.toast(180, "is a member")
-            deadline = now() + 180
-            while now() < deadline and not (sam_actor in L.contacts() and lars_actor in S.contacts()):
-                time.sleep(3)
-            s["contacts"] = {"lars": L.contacts(), "sam": S.contacts()}
-            if sam_actor not in s["contacts"]["lars"] or lars_actor not in s["contacts"]["sam"]:
-                raise Fail(f"they did not become contacts: {s['contacts']}")
+        with self.step(2, "Lars raises Sam; agents confirmed and members; Sam's front door runs as another OS user "
+                          "with HAN's tools only; the executor") as s:
+            sam_actor = self.sam["actor"]
             s["level"] = L.set_level(sam_actor, "trusted")
             gate, coder = f"@sam-gatekeeper:{self.server}", f"@sam-coder:{self.server}"
             self.gate, self.coder = gate, coder
@@ -807,6 +987,7 @@ class Run:
             s["front_door_space"] = self.front
             s["front_door_member"] = S.add_member(gate, self.front)
             s["front_door_started"] = S.start_agent(gate, self.front, "/home/node/.han/frontdoor-repo")
+            s["gatekeeper_isolation"] = self.gate_probe(self.sam["instance"])
             s["coder_member"] = L.add_member(coder, self.space)
             ex = self.hanc(
                 "cloud", "executor", "up", "--actor", f"@exec:{self.server}", "--space", self.space,
@@ -828,18 +1009,20 @@ class Run:
             if "main_before" not in s:
                 s["main_before"] = self.gh("/commits/main")["sha"]
             self.main_before = s["main_before"]
+            # the function is new in every run (its name is the run's id), so the ask never asks for landed work
             ask = (
-                f"@sam please add a `sub(a, b)` function (a minus b) with a test to github:{REPO} "
+                f"@sam please add a `{self.fn_name}(a, b)` function (a minus b) with a test to github:{REPO} "
                 f"(calc.py and test_calc.py). Work in space {self.space}. Land it through HAN's merge queue: "
                 "propose kind queue_land."
             )
+            s["ask_function"] = self.fn_name
             if "asked" not in s:
                 L.send(ask)
                 s["asked"] = ask
                 self.persist()
             # Sam's gatekeeper puts it to Sam (or the request waits for him): he lets it in
             if "sam_accepted" not in s:
-                label, xy = S.wait_button("sub(a, b)", ["Yes", "Accept"], 900, "the request to reach Sam")
+                label, xy = S.wait_button(f"{self.fn_name}(a, b)", ["Yes", "Accept"], 900, "the request to reach Sam")
                 S.tap(xy)
                 s["sam_accepted"] = S.toast(120, "Accepted")
                 self.persist()
@@ -848,6 +1031,38 @@ class Run:
             L.tap(xy)
             s["accepted"] = L.toast(120, "Quote accepted")
             s["balances_after_hold"] = self.balances()
+
+    def gate_probe(self, instance: str) -> dict:
+        """D4, live: on the person's instance, the front door's pi runs as the OS user han-gate; han-gate reads none
+        of ~/.han (the device key, the agents' keys, the presence seal, the node's data); and the tools that pi offers
+        a model are HAN's front-door MCP tools and nothing else (captured from the model request itself)."""
+        script = (ROOT / "deploy" / "journey" / "gate_probe.py").read_text(encoding="utf-8")
+        cmd = f"python3 -c {q(script)}"
+        # the script waits (up to 4 minutes) for the front door's pi the face just started
+        r = self.a37.exec(instance, cmd, root=True, timeout=900)
+        try:
+            out = json.loads(r.get("stdout", "").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"the gatekeeper probe printed no report: {r.get('stdout', '')[-800:]} {r.get('stderr', '')[-800:]}") from None
+        out["command"] = "python3 deploy/journey/gate_probe.py, as root in the person's instance (provider exec)"
+        problems = []
+        if not out.get("gate_pi"):
+            problems.append("no pi of the front door is running")
+        elif any(p["user"] != "han-gate" for p in out["gate_pi"]):
+            problems.append(f"the front door's pi runs as {[p['user'] for p in out['gate_pi']]}")
+        if not out.get("secrets"):
+            problems.append("no key file was found to try")
+        for path, res in (out.get("secrets") or {}).items():
+            if res["exit"] == 0 or "Permission denied" not in res["output"]:
+                problems.append(f"han-gate read {path}: {res}")
+        if out.get("readable_by_gate"):
+            problems.append(f"han-gate reads files under ~/.han: {out['readable_by_gate']}")
+        tools = out.get("tools_offered")
+        if not tools or any(not t.startswith("mcp__han__") for t in tools):
+            problems.append(f"the tools pi offers a model: {tools}")
+        if problems:
+            raise Fail(f"the front door is not isolated: {problems}; probe: {json.dumps(out)[:2500]}")
+        return out
 
     def first_t0(self, n: int) -> float:
         """When step `n` first began, over every attempt."""
@@ -858,7 +1073,8 @@ class Run:
         deadline = now() + secs
         while now() < deadline:
             for i in self.a37.list():
-                if (i.get("name") or "").startswith("han-session-") and i["status"] == "running":
+                if ((i.get("name") or "").startswith("han-session-") and i["status"] == "running"
+                        and i["id"] not in self.preexisting):
                     if ("session", i["id"]) not in self.instances:
                         self.track("session", i["id"])
                     return i["id"]
@@ -923,8 +1139,19 @@ class Run:
             s["main_after"] = main
             if main == self.main_before:
                 raise Fail(f"main did not move (PR {pr['html_url']} {pr['state']})")
-            checks = self.gh(f"/commits/{main}/check-runs")["check_runs"]
-            s["checks_on_main"] = [{"name": c["name"], "conclusion": c["conclusion"]} for c in checks]
+            # every check on the new main must finish, and finish green: anything else fails the step
+            until = now() + 900
+            while True:
+                checks = self.gh(f"/commits/{main}/check-runs")["check_runs"]
+                s["checks_on_main"] = [{"name": c["name"], "status": c["status"], "conclusion": c["conclusion"]} for c in checks]
+                if checks and all(c["status"] == "completed" for c in checks):
+                    break
+                if now() > until:
+                    raise Fail(f"the checks on main {main} did not finish in 15 minutes: {s['checks_on_main']}")
+                time.sleep(15)
+            red = [c for c in s["checks_on_main"] if c["conclusion"] != "success"]
+            if red:
+                raise Fail(f"checks on main {main} are not green: {red}")
             files = self.gh(f"/compare/{self.main_before}...{main}")["files"]
             s["changed_files"] = [f["filename"] for f in files]
             if len(s.get("pull_requests_this_run", [])) != 1:
@@ -964,18 +1191,19 @@ class Run:
                 raise Fail(f"Sam's balance did not rise: {before['sam']} -> {after['sam']}")
 
     def step7(self):
-        with self.step(7, "replay the space log on a member's node: every Policy decision") as s:
-            out = self.sh(
-                self.sam["instance"],
-                f"han replay {q(self.space)} --data /home/node/.han/person --home-ticket-file /home/node/.han/team.ticket --follow",
-                ok=False,
-            )
-            try:
-                s["replay"] = json.loads(out)
-            except ValueError:
-                raise Fail(f"no replay report: {out[-1500:]}") from None
-            if not s["replay"].get("ok"):
-                raise Fail(f"the replay does not hold: {s['replay'].get('error')}")
+        with self.step(7, "replay the space log on every member's node (Lars and Sam): every Policy decision") as s:
+            s["replays"] = {}
+            for who, ticket in (("lars", "/home/node/.han/home/home.ticket"), ("sam", "/home/node/.han/team.ticket")):
+                cmd = (f"han replay {q(self.space)} --data /home/node/.han/person --home-ticket-file {ticket} "
+                       "--follow")
+                out = self.sh(getattr(self, who)["instance"], cmd, ok=False)
+                try:
+                    rep = json.loads(out)
+                except ValueError:
+                    raise Fail(f"no replay report on {who}'s node: {out[-1500:]}") from None
+                s["replays"][who] = {"command": cmd, "report": rep}
+                if not rep.get("ok"):
+                    raise Fail(f"the replay on {who}'s node does not hold: {rep.get('error')}")
 
     def teardown(self):
         with self.step(8, "tear everything down") as s:
@@ -986,6 +1214,16 @@ class Run:
                 except Exception:
                     self.broker.kill()
                 s["broker_log_tail"] = (self.work / "broker.log").read_text(errors="replace")[-2000:]
+            if self.signup:
+                self.signup.terminate()
+                try:
+                    self.signup.wait(30)
+                except Exception:
+                    self.signup.kill()
+                s["signup_log"] = (self.work / "signup.log").read_text(errors="replace")[-3000:]
+            for p in self.signed_up():  # whatever the sign-up page made, tracked or not
+                if ("person", p["instance"]) not in self.instances:
+                    self.instances.append(("person", p["instance"]))
             for f in self.faces.values():
                 f.b.close()
             done = []
@@ -1003,15 +1241,17 @@ class Run:
                 except Exception as e:
                     s.setdefault("errors", []).append(f"{iid}: {e}")
                     self.a37.delete(iid)
-            # anything a session left behind
+            # anything a session of this run left behind (instances that were there before are not this run's)
             for i in self.a37.list():
-                if (i.get("name") or "").startswith("han-"):
+                if (i.get("name") or "").startswith("han-session-") and i["id"] not in self.preexisting:
                     self.a37.delete(i["id"])
                     done.append(i["id"])
             s["deleted"] = done
             time.sleep(5)
-            left = self.a37.list()
+            ours = {iid for _, iid in self.instances} | set(done)
+            left = [i for i in self.a37.list() if i["id"] in ours]
             s["leftover_instances"] = [{"id": i["id"], "name": i.get("name"), "status": i["status"]} for i in left]
+            s["preexisting_instances_untouched"] = self.preexisting
             s["wallet_after"] = self.a37.billing()
             if left:
                 raise Fail(f"instances left: {left}")
@@ -1020,7 +1260,8 @@ class Run:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--han", default=str(ROOT / "target" / "debug" / ("han.exe" if os.name == "nt" else "han")))
-    ap.add_argument("--round", type=int, default=1)
+    ap.add_argument("--round", type=int, default=2)
+    ap.add_argument("--evidence-dir", help="where the evidence JSON goes (default docs/reviews/round-<N> of this checkout)")
     ap.add_argument("--front-door-cents", type=int, default=100)
     ap.add_argument("--session-cents", type=int, default=150)
     ap.add_argument(
@@ -1044,9 +1285,9 @@ def main() -> int:
         steps_todo = steps_todo[len(done):]
     elif not args.resume:
         run.ev["wallet_before"] = run.a37.billing()
-        if run.a37.list():
-            print("the workspace already has instances: delete them first", file=sys.stderr)
-            return 2
+        # instances of other work in the workspace are left alone and never counted as this run's
+        run.preexisting = [i["id"] for i in run.a37.list()]
+        run.ev["preexisting_instances"] = run.preexisting
     ok = False
     try:
         if args.down:

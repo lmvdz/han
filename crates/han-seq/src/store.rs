@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use han_core::LogRecord;
 use han_core::types::ActorId;
@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::PinView;
 
-/// The storage format version written by this crate. A file with a higher one is refused.
-pub const FORMAT_VERSION: u32 = 1;
+/// The storage format version written by this crate (2: space files keep snapshots). A file with a higher
+/// one is refused; a version 1 file is migrated when opened.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Why storage failed.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +77,11 @@ pub trait Store: Send + Sync {
     fn delete(&self, ns: &str, key: &str) -> StoreResult<bool>;
     /// Every `(key, value)` of a namespace.
     fn list(&self, ns: &str) -> StoreResult<Vec<(String, Vec<u8>)>>;
+    /// Keeps `snapshot` as the latest snapshot of `space`, the state after record `seq`, in place of any
+    /// older one. The bytes are the sequencer's own (decision G4.4).
+    fn put_snapshot(&self, space: &str, seq: u64, snapshot: &[u8]) -> StoreResult<()>;
+    /// The latest snapshot of `space` with its seq, if any.
+    fn snapshot(&self, space: &str) -> StoreResult<Option<(u64, Vec<u8>)>>;
 }
 
 // ───────────────────────── memory ─────────────────────────
@@ -90,6 +96,7 @@ pub struct MemStore {
 struct MemInner {
     logs: HashMap<String, Vec<Stored>>,
     kv: HashMap<(String, String), Vec<u8>>,
+    snapshots: HashMap<String, (u64, Vec<u8>)>,
 }
 
 impl MemStore {
@@ -165,6 +172,17 @@ impl Store for MemStore {
             .map(|((_, k), v)| (k.clone(), v.clone()))
             .collect())
     }
+
+    fn put_snapshot(&self, space: &str, seq: u64, snapshot: &[u8]) -> StoreResult<()> {
+        self.lock()
+            .snapshots
+            .insert(space.to_owned(), (seq, snapshot.to_vec()));
+        Ok(())
+    }
+
+    fn snapshot(&self, space: &str) -> StoreResult<Option<(u64, Vec<u8>)>> {
+        Ok(self.lock().snapshots.get(space).cloned())
+    }
 }
 
 // ───────────────────────── SQLite ─────────────────────────
@@ -179,6 +197,11 @@ CREATE TABLE records (
 );
 INSERT INTO meta (key, value) VALUES ('format', '1');";
 
+/// Format 2 of a space file: the latest snapshot of the space.
+const SPACE_SNAPSHOTS: &str = "
+CREATE TABLE snapshots (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
+UPDATE meta SET value = '2' WHERE key = 'format';";
+
 const HOME_SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE kv (
@@ -189,22 +212,29 @@ CREATE TABLE kv (
 ) WITHOUT ROWID;
 INSERT INTO meta (key, value) VALUES ('format', '1');";
 
-fn open_db(path: &Path, schema: &'static str) -> StoreResult<Connection> {
+/// Format 2 of `home.db`: no change but the version, which is one for every file of a store.
+const HOME_V2: &str = "UPDATE meta SET value = '2' WHERE key = 'format';";
+
+const SPACE_STEPS: &[&str] = &[SPACE_SCHEMA, SPACE_SNAPSHOTS];
+const HOME_STEPS: &[&str] = &[HOME_SCHEMA, HOME_V2];
+
+fn open_db(path: &Path, steps: &[&'static str]) -> StoreResult<Connection> {
     let mut conn = Connection::open(path)?;
     // Durable at the stated level before a receipt leaves (R-03): "local" survives a process crash and a power cut.
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // The format version is the schema version SQLite keeps in the file (`user_version`); a newer one is refused.
-    Migrations::new(vec![M::up(schema)]).to_latest(&mut conn)?;
+    Migrations::new(steps.iter().map(|s| M::up(s)).collect()).to_latest(&mut conn)?;
     Ok(conn)
 }
 
 /// SQLite storage: `<dir>/home.db` and `<dir>/spaces/<hash of the space id>.db`. Leaving, moving or
-/// deleting a space is a file operation (PLAN 6.3).
+/// deleting a space is a file operation (PLAN 6.3). Each space file has its own connection and lock, so a
+/// write to one space never waits for another's.
 pub struct SqliteStore {
     dir: PathBuf,
     home: Mutex<Connection>,
-    spaces: Mutex<HashMap<String, Connection>>,
+    spaces: Mutex<HashMap<String, Arc<Mutex<Connection>>>>,
 }
 
 impl SqliteStore {
@@ -213,7 +243,7 @@ impl SqliteStore {
         std::fs::create_dir_all(dir.join("spaces"))?;
         Ok(SqliteStore {
             dir: dir.to_owned(),
-            home: Mutex::new(open_db(&dir.join("home.db"), HOME_SCHEMA)?),
+            home: Mutex::new(open_db(&dir.join("home.db"), HOME_STEPS)?),
             spaces: Mutex::new(HashMap::new()),
         })
     }
@@ -230,23 +260,48 @@ impl SqliteStore {
         create: bool,
         f: impl FnOnce(&mut Connection) -> StoreResult<T>,
     ) -> StoreResult<Option<T>> {
-        let mut spaces = self.spaces.lock().unwrap_or_else(|p| p.into_inner());
-        if !spaces.contains_key(space) {
-            let path = self.space_path(space);
-            if !create && !path.exists() {
-                return Ok(None);
+        let conn = {
+            let mut spaces = self.spaces.lock().unwrap_or_else(|p| p.into_inner());
+            match spaces.get(space) {
+                Some(conn) => Arc::clone(conn),
+                None => {
+                    let path = self.space_path(space);
+                    if !create && !path.exists() {
+                        return Ok(None);
+                    }
+                    let conn = open_db(&path, SPACE_STEPS)?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO meta (key, value) VALUES ('space', ?1)",
+                        [space],
+                    )?;
+                    let conn = Arc::new(Mutex::new(conn));
+                    spaces.insert(space.to_owned(), Arc::clone(&conn));
+                    conn
+                }
             }
-            let conn = open_db(&path, SPACE_SCHEMA)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('space', ?1)",
-                [space],
-            )?;
-            spaces.insert(space.to_owned(), conn);
-        }
-        match spaces.get_mut(space) {
-            Some(conn) => f(conn).map(Some),
-            None => Ok(None),
-        }
+        };
+        let mut conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut conn).map(Some)
+    }
+
+    /// Appends a run of records of `space` in one transaction: a bulk import (a restore, a benchmark), durable
+    /// when it returns. The records must continue the stored chain, as with [`Store::append`].
+    pub fn import(&self, space: &str, recs: &[Stored]) -> StoreResult<()> {
+        self.with_space(space, true, |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO records (seq, id, record, pins) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for rec in recs {
+                    let (record, pins, seq) = encode(rec)?;
+                    stmt.execute(params![seq, rec.record.receipt.id, record, pins])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .map(|_| ())
     }
 }
 
@@ -266,7 +321,7 @@ impl Store for SqliteStore {
             if path.extension().is_none_or(|e| e != "db") {
                 continue;
             }
-            let conn = open_db(&path, SPACE_SCHEMA)?;
+            let conn = open_db(&path, SPACE_STEPS)?;
             let space: Option<String> = conn
                 .query_row("SELECT value FROM meta WHERE key = 'space'", [], |r| {
                     r.get(0)
@@ -356,5 +411,34 @@ impl Store for SqliteStore {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn put_snapshot(&self, space: &str, seq: u64, snapshot: &[u8]) -> StoreResult<()> {
+        let seq = i64::try_from(seq).map_err(|_| StoreError("seq".into()))?;
+        self.with_space(space, false, |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO snapshots (seq, body) VALUES (?1, ?2)",
+                params![seq, snapshot],
+            )?;
+            tx.execute("DELETE FROM snapshots WHERE seq < ?1", [seq])?;
+            tx.commit()?;
+            Ok(())
+        })?
+        .ok_or_else(|| StoreError("no such space".into()))
+    }
+
+    fn snapshot(&self, space: &str) -> StoreResult<Option<(u64, Vec<u8>)>> {
+        self.with_space(space, false, |conn| {
+            let row: Option<(i64, Vec<u8>)> = conn
+                .query_row(
+                    "SELECT seq, body FROM snapshots ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.and_then(|(seq, body)| u64::try_from(seq).ok().map(|s| (s, body))))
+        })
+        .map(Option::flatten)
     }
 }

@@ -5,17 +5,16 @@
 //! The book is the one source of who is what: han-talk judges every incoming message by it (the key the
 //! connection proved, never a name in the message), and every change of it is kept in `node.db` first.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, PoisonError, Weak};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, PoisonError};
 
 use han_core::json::{self, Value};
 use han_core::policy::{Body, PolicyEntry};
 use han_core::{LogRecord, PublicKey, grammar};
 use han_net::{Client, NodeAddr, Transport};
 use han_seq::time::format_time;
-use han_talk::{Accepted, Delivery, Inbox, Kind, Message, TalkError, Terms};
+use han_talk::{Accepted, Busy, Delivery, Kind, Message, TalkError, Terms};
 use han_trust::{Action, BookError, EffectGate, Level, TrustBook, Verdict};
-use tokio::task::JoinHandle;
 
 use crate::api::{
     CallResult, Command, ContactRow, Facets, NodeError, Row, TalkDroppedRow, TalkRow, TalkState,
@@ -27,8 +26,15 @@ use crate::node::Inner;
 /// The `config` key under which the trust book is kept in `node.db`, as JSON.
 pub(crate) const BOOK_KEY: &str = "trust-book";
 
-/// The most messages the `Talk` view holds; the oldest go first, counted.
-pub const MAX_TALK_ITEMS: usize = 1000;
+/// The most messages of the public (`public` level) the `Talk` view holds. Strangers share it: a flood of them,
+/// from however many node ids, fills only this quota.
+pub const MAX_PUBLIC_TALK_ITEMS: usize = 256;
+
+/// The most messages of each other level (a contact level, the person's own devices and questions) the `Talk`
+/// view holds. When a level's quota is full the oldest settled message of that level goes, counted; when none
+/// of them is settled (each still needs the person, or work on it has not started), the sender is answered
+/// `busy` instead.
+pub const MAX_LEVEL_TALK_ITEMS: usize = 1000;
 
 /// The quotes of one request the node remembers (newest kept): an accept names one of them.
 const MAX_QUOTES: usize = 8;
@@ -101,40 +107,82 @@ impl TalkItem {
             relays: Vec::new(),
         }
     }
+
+    /// Whether the view may let it go to make room: nothing waits on it. A reply, a declined request, and a
+    /// request whose session started or that was answered with no quote are settled; a held request, a question
+    /// for the person, and a request that may run but has not started (or was quoted: an accept names the quote)
+    /// are not.
+    fn settled(&self) -> bool {
+        !self.starting
+            && match self.state {
+                TalkState::Reply | TalkState::Declined => true,
+                TalkState::Runnable => self.started || (self.replied && self.quotes.is_empty()),
+                TalkState::Held | TalkState::Ask => false,
+            }
+    }
 }
 
-/// What the `Talk` and `Contacts` views show: the messages that arrived (at most [`MAX_TALK_ITEMS`]) and the
-/// contacts of the book.
+/// What the `Talk` and `Contacts` views show: the messages that arrived (at most [`MAX_PUBLIC_TALK_ITEMS`] of
+/// the public, at most [`MAX_LEVEL_TALK_ITEMS`] of each other level) and the contacts of the book.
 #[derive(Default)]
 pub(crate) struct TalkBox {
     items: VecDeque<TalkItem>,
+    /// How many of `items` are of each level.
+    per_level: HashMap<String, usize>,
     next: u64,
     dropped: u64,
     contacts: Vec<ContactRow>,
 }
 
+/// The `Talk` view has no room for one more message of `level`: each of the `quota` it keeps still needs the
+/// person, or work on it has not started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Full {
+    pub level: String,
+    pub quota: usize,
+}
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the {} messages of level {} waiting here all need the person: try later",
+            self.quota, self.level
+        )
+    }
+}
+
+/// The most messages of `level` the `Talk` view holds.
+fn quota(level: &str) -> usize {
+    if level == han_trust::PUBLIC {
+        MAX_PUBLIC_TALK_ITEMS
+    } else {
+        MAX_LEVEL_TALK_ITEMS
+    }
+}
+
 impl TalkBox {
-    /// Takes a message that arrived at `at` from a sender whose level allows `effects`. A message whose id is held
-    /// already is not taken twice. A request that accepts a quote this node sent (`inReplyTo` names the quote,
-    /// `terms` are the quote's, from the node it was sent to) for a request that may run may run too: the person
-    /// (or the sender's level) let that work start, and the quote came from here.
-    fn take(&mut self, d: Delivery, at: String, effects: TrustEffects) {
+    /// Takes a message that arrived at `at`. A message whose id is held already is not taken twice. A request that
+    /// accepts a quote this node sent (`inReplyTo` names the quote, `terms` are the quote's, from the node it was
+    /// sent to) for a request that may run may run too: the person (or the sender's level) let that work start,
+    /// and the quote came from here. Refused when its level's quota is full of messages that are not settled.
+    fn take(&mut self, d: Delivery, at: String) -> Result<(), Full> {
         if self.items.iter().any(|i| i.message.id == d.message.id) {
-            return;
+            return Ok(());
         }
+        self.make_room(&d.level)?;
         let state = match d.message.kind {
             Kind::Reply => TalkState::Reply,
             Kind::Request if d.auto_run || self.accepts_quote(&d) => TalkState::Runnable,
             Kind::Request => TalkState::Held,
         };
-        self.next += 1;
-        self.items.push_back(TalkItem {
-            n: self.next,
+        self.push(TalkItem {
+            n: 0,
             from: d.from,
             actor: d.actor,
             level: d.level,
             auto_run: d.auto_run,
-            effects,
+            effects: effects_to_api(d.effects),
             state,
             message: d.message,
             routed_from: None,
@@ -145,14 +193,48 @@ impl TalkBox {
             starting: false,
             started: false,
         });
-        self.bound();
+        Ok(())
     }
 
-    fn bound(&mut self) {
-        while self.items.len() > MAX_TALK_ITEMS {
-            self.items.pop_front();
-            self.dropped += 1;
+    /// Adds `item` as the newest, numbered.
+    fn push(&mut self, mut item: TalkItem) {
+        self.next += 1;
+        item.n = self.next;
+        *self.per_level.entry(item.level.clone()).or_default() += 1;
+        self.items.push_back(item);
+    }
+
+    /// Makes room for one more message of `level`: when its quota is full, the oldest settled message of that
+    /// level goes (counted). Nothing of another level ever goes, and nothing that still needs the person, except
+    /// that a new question of the person's own front door replaces the oldest one it asked.
+    fn make_room(&mut self, level: &str) -> Result<(), Full> {
+        let quota = quota(level);
+        if self.per_level.get(level).copied().unwrap_or(0) < quota {
+            return Ok(());
         }
+        let gone = self
+            .items
+            .iter()
+            .position(|i| i.level == level && i.settled())
+            .or_else(|| {
+                (level == han_trust::OWN)
+                    .then(|| {
+                        self.items
+                            .iter()
+                            .position(|i| i.level == level && i.state == TalkState::Ask)
+                    })
+                    .flatten()
+            })
+            .ok_or_else(|| Full {
+                level: level.to_owned(),
+                quota,
+            })?;
+        self.items.remove(gone);
+        if let Some(n) = self.per_level.get_mut(level) {
+            *n -= 1;
+        }
+        self.dropped += 1;
+        Ok(())
     }
 
     /// Whether `d` accepts, unchanged, a quote this node sent its sender for a request that may run.
@@ -168,7 +250,15 @@ impl TalkBox {
     }
 
     /// Puts a question of the front door for the person in the view, from `own` (this node), and returns its id.
-    fn ask(&mut self, own: String, about: Option<String>, text: String, at: String) -> String {
+    fn ask(
+        &mut self,
+        own: String,
+        about: Option<String>,
+        text: String,
+        at: String,
+    ) -> Result<String, Full> {
+        let level = han_trust::OWN;
+        self.make_room(level)?;
         let message = Message {
             id: han_talk::new_id(),
             kind: Kind::Reply,
@@ -179,12 +269,11 @@ impl TalkBox {
             deadline: None,
         };
         let id = message.id.clone();
-        self.next += 1;
-        self.items.push_back(TalkItem {
-            n: self.next,
+        self.push(TalkItem {
+            n: 0,
             from: own,
             actor: None,
-            level: han_trust::OWN.to_owned(),
+            level: level.to_owned(),
             auto_run: false,
             effects: TrustEffects::Ask,
             state: TalkState::Ask,
@@ -197,8 +286,7 @@ impl TalkBox {
             starting: false,
             started: false,
         });
-        self.bound();
-        id
+        Ok(id)
     }
 
     /// Claims request `id` for `TalkWork`: it is a request that may run, its sender's level allows outside
@@ -331,6 +419,7 @@ fn level_to_api(l: &Level) -> TrustLevel {
         effects: effects_to_api(l.effects),
         spend_micros_per_day: l.spend_micros_per_day,
         requests_per_minute: l.requests_per_minute,
+        asks_per_day: l.asks_per_day,
     }
 }
 
@@ -357,10 +446,11 @@ fn level_from_api(l: TrustLevel) -> Level {
         },
         spend_micros_per_day: l.spend_micros_per_day,
         requests_per_minute: l.requests_per_minute,
+        asks_per_day: l.asks_per_day,
     }
 }
 
-fn book_info(book: &TrustBook) -> TrustBookInfo {
+fn book_info(book: &TrustBook, fellows: Vec<String>) -> TrustBookInfo {
     TrustBookInfo {
         levels: book
             .levels
@@ -370,6 +460,7 @@ fn book_info(book: &TrustBook) -> TrustBookInfo {
         own: book.own.clone(),
         contacts: contact_rows(book),
         invite_level: book.invite_level.clone(),
+        fellows,
     }
 }
 
@@ -386,6 +477,13 @@ fn talk_error(e: TalkError) -> NodeError {
         TalkError::Refused(r) => match r.code.as_str() {
             "denied" => NodeError::denied(format!("the receiver refused it: {}", r.message)),
             "invalid" => NodeError::invalid(format!("the receiver refused it: {}", r.message)),
+            // the receiver's rate windows are wall minutes: the next one takes it
+            "limit" => NodeError::Unavailable {
+                message: format!("the receiver refused it: {r}"),
+                retry_after_ms: Some(60_000),
+                pending: None,
+            },
+            // `busy`: the receiver's room for the sender's level is full until its person deals with it
             _ => NodeError::unavailable(format!("the receiver refused it: {r}")),
         },
         TalkError::Invalid(why) => NodeError::invalid(why),
@@ -428,7 +526,7 @@ pub(crate) fn load_book(db: &NodeDb, node_id: &str) -> Result<TrustBook, NodeErr
 }
 
 /// `to`, or when it carries no address and no relay, `to` on the relays `own` (this node's).
-fn with_own_relays(to: &NodeAddr, own: &[String]) -> NodeAddr {
+pub(crate) fn with_own_relays(to: &NodeAddr, own: &[String]) -> NodeAddr {
     let mut to = to.clone();
     if to.addrs.is_empty() && to.relays.is_empty() {
         to.relays = own.to_vec();
@@ -438,7 +536,7 @@ fn with_own_relays(to: &NodeAddr, own: &[String]) -> NodeAddr {
 
 /// The node ids of the valid Ed25519 keys a profile space's records name (a passkey is no node). What the home
 /// says is taken as it is, as for the rest of a profile read this way.
-fn profile_nodes(items: &[Value]) -> Vec<String> {
+pub(crate) fn profile_nodes(items: &[Value]) -> Vec<String> {
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
     let mut revoked: BTreeSet<String> = BTreeSet::new();
     for item in items {
@@ -472,21 +570,22 @@ fn profile_nodes(items: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// Moves the messages han-talk took into the `Talk` view, until the node is gone.
-pub(crate) fn spawn_pump<T: Transport>(inner: Weak<Inner<T>>, mut inbox: Inbox) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(d) = inbox.recv().await {
-            let Some(inner) = inner.upgrade() else { return };
-            let at = format_time(inner.now_secs());
-            // the gate of the level the message was judged at, as the book has it now
-            let effects = inner
-                .book()
-                .levels
-                .get(&d.level)
-                .map_or(TrustEffects::Deny, |l| effects_to_api(l.effects));
-            inner.engine().talk_change(|t| t.take(d, at, effects));
-        }
-    })
+/// Where han-talk puts the messages it takes: the `Talk` view, while the sender waits, so a sender whose level
+/// has no room left there hears `busy`.
+pub(crate) struct TalkSink {
+    /// The engine of the `Talk` and `Contacts` views.
+    pub views: Arc<crate::views::EngineCell>,
+    pub clock: Arc<dyn han_seq::Clock>,
+}
+
+impl han_talk::Sink for TalkSink {
+    fn deliver(&self, d: Delivery) -> Result<(), Busy> {
+        let at = format_time(i64::try_from(self.clock.now_ms() / 1000).unwrap_or(0));
+        self.views
+            .lock()
+            .talk_change(|t| t.take(d, at))
+            .map_err(|full| Busy(full.to_string()))
+    }
 }
 
 impl<T: Transport> Inner<T> {
@@ -498,8 +597,8 @@ impl<T: Transport> Inner<T> {
             .clone()
     }
 
-    /// Changes the trust book: checks the result, keeps it in `node.db`, and hands it to han-talk and the
-    /// `Contacts` view. Nothing changes when `change` fails or the result is not a valid book.
+    /// Changes the trust book: checks the result, keeps it in `node.db`, and hands it to han-talk, the cards
+    /// service and the `Contacts` view. Nothing changes when `change` fails or the result is not a valid book.
     pub(crate) fn change_book(
         &self,
         change: impl FnOnce(&mut TrustBook) -> Result<(), NodeError>,
@@ -517,7 +616,8 @@ impl<T: Transport> Inner<T> {
         if let Some(talk) = &self.talk {
             talk.set_book(next.clone());
         }
-        self.engine().talk_change(|t| t.set_contacts(&next));
+        self.cards.set_book(next.clone());
+        self.talk_change(|t| t.set_contacts(&next));
         *book = next;
         Ok(())
     }
@@ -565,17 +665,10 @@ impl<T: Transport> Inner<T> {
         });
     }
 
-    /// A `join` signal of `space`: whoever joined by an invite of a space this node's person owns becomes a
-    /// contact at the invite level.
-    pub(crate) fn contact_from_join(
-        self: &Arc<Self>,
-        client: &Arc<Client<T::Conn>>,
-        space: &str,
-        actor: &str,
-    ) {
-        if self.engine().role_is(space, &self.cfg.actor, "owner") {
-            self.contact_from_profile(Arc::clone(client), actor.to_owned());
-        }
+    /// A `join` signal of a space this node's person owns (the caller checked): whoever joined by its invite
+    /// becomes a contact at the invite level.
+    pub(crate) fn contact_from_join(self: &Arc<Self>, client: &Arc<Client<T::Conn>>, actor: &str) {
+        self.contact_from_profile(Arc::clone(client), actor.to_owned());
     }
 
     /// After joining `space` by an invite: once its records say who owns it, its owners become contacts at the
@@ -646,7 +739,7 @@ impl<T: Transport> Inner<T> {
 
     /// The message `id` of the `Talk` view.
     fn talk_item(&self, id: &str) -> Result<TalkItem, NodeError> {
-        self.engine()
+        self.talk_views()
             .talk()
             .find(id)
             .cloned()
@@ -666,9 +759,10 @@ impl<T: Transport> Inner<T> {
         if let Some(why) = message.verdict() {
             return Err(NodeError::invalid(why));
         }
-        let quote_id = message.in_reply_to.as_deref().ok_or_else(|| {
-            NodeError::invalid("terms accept a quote: in_reply_to names it")
-        })?;
+        let quote_id = message
+            .in_reply_to
+            .as_deref()
+            .ok_or_else(|| NodeError::invalid("terms accept a quote: in_reply_to names it"))?;
         let quote = self.talk_item(quote_id)?;
         if quote.message.kind != Kind::Reply || quote.message.terms.as_ref() != Some(terms) {
             return Err(NodeError::invalid(
@@ -686,12 +780,14 @@ impl<T: Transport> Inner<T> {
             return Ok(None);
         }
         let spent = self.spent_today(&payee)?;
+        let groups = &self.groups;
         let decision = self.book().decide(
             &payee,
             Action::Spend {
                 amount: terms.price_micros,
                 spent,
             },
+            &|n| groups.contains(n),
         );
         if decision.verdict == Verdict::Deny {
             return Err(NodeError::denied(format!(
@@ -762,7 +858,7 @@ impl<T: Transport> Inner<T> {
                 Ok(CallResult::Done)
             }
             Command::TrustBookGet => Ok(CallResult::TrustBook {
-                book: book_info(&self.book()),
+                book: book_info(&self.book(), self.groups.nodes()),
             }),
             Command::TalkSend {
                 to,
@@ -821,7 +917,7 @@ impl<T: Transport> Inner<T> {
                     hold,
                 })
             }
-            Command::TalkAccept { id } => self.engine().talk_change(|t| {
+            Command::TalkAccept { id } => self.talk_change(|t| {
                 let item = t
                     .find_mut(&id)
                     .ok_or_else(|| NodeError::not_found(format!("no message {id}")))?;
@@ -848,7 +944,7 @@ impl<T: Transport> Inner<T> {
                 };
                 let reply = Message::reply(&item.message, &text);
                 self.talk_to(&[item.sender()], &reply).await?;
-                self.engine().talk_change(|t| {
+                self.talk_change(|t| {
                     if let Some(i) = t.find_mut(&id)
                         && i.state == TalkState::Held
                     {
@@ -874,7 +970,7 @@ impl<T: Transport> Inner<T> {
                 let mut reply = Message::reply(&item.message, &text);
                 reply.terms = terms.map(terms_to_talk);
                 let accepted = self.talk_to(&[item.sender()], &reply).await?;
-                self.engine().talk_change(|t| {
+                self.talk_change(|t| {
                     if let Some(i) = t.find_mut(&id) {
                         i.replied = true;
                         if let Some(terms) = &reply.terms {
@@ -901,7 +997,7 @@ impl<T: Transport> Inner<T> {
                         "agent: an agent's card name, 1 to 64 of A-Z a-z 0-9 _ . -",
                     ));
                 }
-                self.engine().talk_change(|t| {
+                self.talk_change(|t| {
                     let item = t
                         .find_mut(&id)
                         .ok_or_else(|| NodeError::not_found(format!("no message {id}")))?;
@@ -928,7 +1024,8 @@ impl<T: Transport> Inner<T> {
                 let text_ok = !text.trim().is_empty()
                     && text.len() <= MAX_ASK_BYTES
                     && !text.chars().any(|c| {
-                        (c.is_control() && c != '\n' && c != '\t') || ('\u{80}'..='\u{9f}').contains(&c)
+                        (c.is_control() && c != '\n' && c != '\t')
+                            || ('\u{80}'..='\u{9f}').contains(&c)
                     });
                 if !text_ok {
                     return Err(NodeError::invalid(
@@ -940,9 +1037,35 @@ impl<T: Transport> Inner<T> {
                 }
                 let own = self.key.public_key().to_base64url();
                 let at = format_time(self.now_secs());
-                let id = self
-                    .engine()
-                    .talk_change(|t| t.ask(own, about, text, at));
+                let day = self.now_secs() / 86_400;
+                let book = self.book();
+                // the budget is read, checked and counted under the talk box's lock: two asks cannot both take the last one
+                let id = self.talk_change(|t| {
+                    let (level, bucket) = ask_subject(t, about.as_deref(), &own);
+                    let key = format!("asks/{day}/{bucket}");
+                    let asked: u32 = self
+                        .db
+                        .config(&key)
+                        .map_err(|e| NodeError::unavailable(e.to_string()))?
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let budget = book.levels.get(&level).map_or(0, |l| l.asks_per_day);
+                    let allowed = book.levels.get(&level).is_some_and(|l| {
+                        l.judge(han_trust::Action::AskOwner { asked }).0 == han_trust::Verdict::Allow
+                    });
+                    if !allowed {
+                        return Err(NodeError::denied(format!(
+                            "the front door's ask budget is spent: {asked} of {budget} questions today about requests at level {level}; answer the peer without the person, or wait for tomorrow"
+                        )));
+                    }
+                    let id = t
+                        .ask(own, about, text, at)
+                        .map_err(|full| NodeError::unavailable(full.to_string()))?;
+                    self.db
+                        .set_config(&key, &(asked + 1).to_string())
+                        .map_err(|e| NodeError::unavailable(e.to_string()))?;
+                    Ok::<_, NodeError>(id)
+                })?;
                 Ok(CallResult::TalkSent {
                     id,
                     held: false,
@@ -953,6 +1076,27 @@ impl<T: Transport> Inner<T> {
                 "not a trust book or talk command: {other:?}"
             ))),
         }
+    }
+}
+
+/// Whose ask budget a question of the front door draws on (`TalkAsk`), and at which level: the peer of the
+/// message it is about. A message this node sent (`own`, a quote) stands for the peer it replied to. A question
+/// about no peer's message is judged as one from anyone: it shares the `public` budget, so the front door cannot
+/// ask without bound by naming nobody.
+fn ask_subject(t: &TalkBox, about: Option<&str>, own: &str) -> (String, String) {
+    let mut item = about.and_then(|a| t.find(a));
+    if let Some(mine) = item.filter(|i| i.from == own) {
+        item = mine.message.in_reply_to.as_deref().and_then(|r| t.find(r));
+    }
+    match item.filter(|i| i.from != own) {
+        Some(i) => (
+            i.level.clone(),
+            han_trust::ask_bucket(&i.level, i.actor.as_deref(), &i.from),
+        ),
+        None => (
+            han_trust::PUBLIC.to_owned(),
+            han_trust::ask_bucket(han_trust::PUBLIC, None, ""),
+        ),
     }
 }
 
@@ -982,45 +1126,137 @@ mod tests {
         assert_eq!(with_own_relays(&direct, &own), direct);
     }
 
-    fn delivery(id_text: &str, auto_run: bool) -> Delivery {
+    fn delivery_at(level: &str, text: &str, auto_run: bool, effects: EffectGate) -> Delivery {
         Delivery {
             from: "n".into(),
             actor: None,
-            level: "public".into(),
+            level: level.into(),
             auto_run,
-            message: Message::request("", id_text),
+            effects,
+            message: Message::request("", text),
+        }
+    }
+
+    fn delivery(text: &str, auto_run: bool) -> Delivery {
+        delivery_at(han_trust::PUBLIC, text, auto_run, EffectGate::Ask)
+    }
+
+    fn put(t: &mut TalkBox, d: Delivery) {
+        t.take(d, String::new()).unwrap();
+    }
+
+    fn dropped(t: &TalkBox) -> u64 {
+        match &t.rows()[0].1 {
+            Row::TalkDropped(d) => d.dropped,
+            _ => 0,
         }
     }
 
     #[test]
-    fn the_talk_box_is_bounded_and_counts_what_it_lets_go() {
+    fn each_level_has_its_own_room_and_what_needs_the_person_is_kept() {
         let mut t = TalkBox::default();
-        for i in 0..MAX_TALK_ITEMS + 3 {
-            t.take(
-                delivery(&format!("m{i}"), i % 2 == 0),
-                String::new(),
-                TrustEffects::Deny,
-            );
+        // the public fills its own room with held requests; one more is refused, nothing goes
+        for i in 0..MAX_PUBLIC_TALK_ITEMS {
+            put(&mut t, delivery(&format!("p{i}"), false));
         }
-        let rows = t.rows();
-        assert_eq!(rows.len(), MAX_TALK_ITEMS + 1);
-        let Row::TalkDropped(d) = &rows[0].1 else {
-            panic!("the dropped row comes first")
-        };
-        assert_eq!(d.dropped, 3);
-        let Row::Talk(first) = &rows[1].1 else {
-            panic!("a message")
-        };
-        assert_eq!(first.text, "m3");
-        assert_eq!(first.state, TalkState::Held);
+        let full = t
+            .take(delivery("one more", false), String::new())
+            .unwrap_err();
+        assert_eq!(
+            full,
+            Full {
+                level: han_trust::PUBLIC.into(),
+                quota: MAX_PUBLIC_TALK_ITEMS
+            }
+        );
+        assert_eq!(dropped(&t), 0);
+        // a contact still has all of its level's room; its held requests fill it, and then it hears busy too
+        let contact = |text: &str| delivery_at(han_trust::CONTACT, text, false, EffectGate::Ask);
+        let first = contact("c0");
+        let first_id = first.message.id.clone();
+        put(&mut t, first);
+        for i in 1..MAX_LEVEL_TALK_ITEMS {
+            put(&mut t, contact(&format!("c{i}")));
+        }
+        assert!(t.take(contact("c-more"), String::new()).is_err());
+        assert_eq!(t.items.len(), MAX_PUBLIC_TALK_ITEMS + MAX_LEVEL_TALK_ITEMS);
+        // once the person declined one, it is settled: the next contact message takes its place, counted
+        t.find_mut(&first_id).unwrap().state = TalkState::Declined;
+        put(&mut t, contact("c-next"));
+        assert!(t.find(&first_id).is_none());
+        assert_eq!(dropped(&t), 1);
+        // the public's refusals never touched the contact level: every contact request is there, held
+        assert!(t.take(delivery("again", false), String::new()).is_err());
+        assert_eq!(
+            t.items
+                .iter()
+                .filter(|i| i.level == han_trust::CONTACT && i.state == TalkState::Held)
+                .count(),
+            MAX_LEVEL_TALK_ITEMS
+        );
+    }
+
+    #[test]
+    fn the_oldest_settled_message_of_the_level_goes_first() {
+        let mut t = TalkBox::default();
+        let held = delivery("held", false);
+        let held_id = held.message.id.clone();
+        put(&mut t, held);
+        let mut replies = Vec::new();
+        for i in 1..MAX_PUBLIC_TALK_ITEMS {
+            let request = Message::request("", "q");
+            let mut d = delivery("", false);
+            d.message = Message::reply(&request, &format!("r{i}"));
+            replies.push(d.message.id.clone());
+            put(&mut t, d);
+        }
+        put(&mut t, delivery("new", false));
+        assert!(t.find(&held_id).is_some(), "a held request is never let go");
+        assert!(t.find(&replies[0]).is_none(), "the oldest reply went");
+        assert!(t.find(&replies[1]).is_some());
+        assert_eq!(dropped(&t), 1);
+        // a request that may run and has not started is not settled; once its session started, it is
+        let mut t = TalkBox::default();
+        let mut ids = Vec::new();
+        for i in 0..MAX_PUBLIC_TALK_ITEMS {
+            let d = delivery(&format!("run {i}"), true);
+            ids.push(d.message.id.clone());
+            put(&mut t, d);
+        }
+        assert!(t.take(delivery("more", true), String::new()).is_err());
+        t.claim_work(&ids[5]).unwrap();
+        assert!(
+            t.take(delivery("more", true), String::new()).is_err(),
+            "it is starting"
+        );
+        t.work_done(&ids[5], true);
+        put(&mut t, delivery("more", true));
+        assert!(t.find(&ids[5]).is_none());
+    }
+
+    #[test]
+    fn a_new_question_of_the_front_door_replaces_its_oldest() {
+        let mut t = TalkBox::default();
+        let first = t
+            .ask("own".into(), None, "q0".into(), String::new())
+            .unwrap();
+        for i in 1..MAX_LEVEL_TALK_ITEMS {
+            t.ask("own".into(), None, format!("q{i}"), String::new())
+                .unwrap();
+        }
+        let last = t
+            .ask("own".into(), None, "newest".into(), String::new())
+            .unwrap();
+        assert!(t.find(&first).is_none() && t.find(&last).is_some());
+        assert_eq!(t.items.len(), MAX_LEVEL_TALK_ITEMS);
     }
 
     #[test]
     fn a_message_id_is_taken_once() {
         let mut t = TalkBox::default();
         let d = delivery("x", true);
-        t.take(d.clone(), String::new(), TrustEffects::Ask);
-        t.take(d, String::new(), TrustEffects::Ask);
+        put(&mut t, d.clone());
+        put(&mut t, d);
         assert_eq!(t.rows().len(), 1);
     }
 
@@ -1043,6 +1279,7 @@ mod tests {
             actor: None,
             level: "contact".into(),
             auto_run: false,
+            effects: EffectGate::Ask,
             message,
         }
     }
@@ -1056,7 +1293,7 @@ mod tests {
         let mut t = TalkBox::default();
         let d = delivery("fix the bug", false);
         let request = d.message.id.clone();
-        t.take(d, String::new(), TrustEffects::Ask);
+        put(&mut t, d);
         t.find_mut(&request)
             .unwrap()
             .quotes
@@ -1065,7 +1302,7 @@ mod tests {
         // the quoted request is held: an accept of its quote is held too
         let a = accept("n", &"Q".repeat(22), terms(5));
         let held = a.message.id.clone();
-        t.take(a, String::new(), TrustEffects::Ask);
+        put(&mut t, a);
         assert_eq!(state_of(&t, &held), TalkState::Held);
 
         t.find_mut(&request).unwrap().state = TalkState::Runnable;
@@ -1076,13 +1313,13 @@ mod tests {
             accept("other", &"Q".repeat(22), terms(5)),
         ] {
             let id = a.message.id.clone();
-            t.take(a, String::new(), TrustEffects::Ask);
+            put(&mut t, a);
             assert_eq!(state_of(&t, &id), TalkState::Held);
         }
         // the quote unchanged, from the node it went to: may run
         let a = accept("n", &"Q".repeat(22), terms(5));
         let ok = a.message.id.clone();
-        t.take(a, String::new(), TrustEffects::Ask);
+        put(&mut t, a);
         assert_eq!(state_of(&t, &ok), TalkState::Runnable);
 
         // the quoted request itself is not worked on: the accept is
@@ -1096,19 +1333,20 @@ mod tests {
         let mut t = TalkBox::default();
         let held = delivery("held", false);
         let held_id = held.message.id.clone();
-        t.take(held, String::new(), TrustEffects::Ask);
+        put(&mut t, held);
         let e = t.claim_work(&held_id).unwrap_err();
         assert!(matches!(e, NodeError::Conflict { .. }), "{e:?}");
 
-        let deny = delivery("no effects", true);
+        let mut deny = delivery("no effects", true);
+        deny.effects = EffectGate::Deny;
         let deny_id = deny.message.id.clone();
-        t.take(deny, String::new(), TrustEffects::Deny);
+        put(&mut t, deny);
         let e = t.claim_work(&deny_id).unwrap_err();
         assert!(matches!(e, NodeError::Denied { .. }), "{e:?}");
 
         let ok = delivery("go", true);
         let ok_id = ok.message.id.clone();
-        t.take(ok, String::new(), TrustEffects::Ask);
+        put(&mut t, ok);
         t.claim_work(&ok_id).unwrap();
         // while it starts, and once it started, there is no second start
         assert!(t.claim_work(&ok_id).is_err());
@@ -1122,7 +1360,9 @@ mod tests {
     #[test]
     fn a_question_for_the_person_needs_them_and_runs_nothing() {
         let mut t = TalkBox::default();
-        let id = t.ask("own".into(), None, "accept?".into(), String::new());
+        let id = t
+            .ask("own".into(), None, "accept?".into(), String::new())
+            .unwrap();
         let rows = t.rows();
         let (facets, Row::Talk(row)) = &rows[0] else {
             panic!("a message")

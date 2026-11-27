@@ -21,6 +21,9 @@ pub mod identity;
 mod jv;
 mod paging;
 mod services;
+pub mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
 pub mod store;
 pub mod stream_item;
 pub mod time;
@@ -31,7 +34,7 @@ pub use calls::{
     MAX_SIGNAL_BYTES, MAX_STATE_ITEMS, MAX_STREAM_ITEM_BYTES,
 };
 pub use clock::{Clock, SystemClock, TestClock};
-pub use conn::{CallFeed, Conn, Handled};
+pub use conn::{CallFeed, Conn, Handled, VERSIONS};
 pub use error::{Code, WireError};
 pub use fanout::{Hooks, NoHooks};
 pub use home::{

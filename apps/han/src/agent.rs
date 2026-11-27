@@ -146,6 +146,11 @@ enum AgentCmd {
         /// A Node 22 to use, instead of the one on the PATH or the pinned build `han` downloads.
         #[arg(long)]
         node: Option<PathBuf>,
+        /// Record this executable as the pi the adapter starts (`PI_ACP_PI_COMMAND`), instead of `pi` on the
+        /// PATH: for example the cloud template's `han-gate-pi`, which runs the front door's pi as another OS
+        /// user with HAN's tools only.
+        #[arg(long)]
+        pi_command: Option<String>,
     },
     /// Runs the harness's login command in the agent's own login directory, outside the sandbox.
     /// With `--check`, only checks whether its credential file exists; never shows its contents.
@@ -288,8 +293,19 @@ pub async fn run(args: AgentArgs) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", finish(&args.data, space, repo.as_deref(), action)?);
             return Ok(());
         }
-        AgentCmd::SetupHarness { harness, dir, node } => {
-            let r = crate::harness::setup(&args.data, harness, dir.as_deref(), node.as_deref())?;
+        AgentCmd::SetupHarness {
+            harness,
+            dir,
+            node,
+            pi_command,
+        } => {
+            let r = crate::harness::setup(
+                &args.data,
+                harness,
+                dir.as_deref(),
+                node.as_deref(),
+                pi_command.as_deref(),
+            )?;
             println!(
                 "{} {} installed: node {}, adapter {}",
                 r.package,
@@ -625,7 +641,7 @@ pub(crate) async fn add(
         if crate::harness::is_set_up(data, &driver.name)? {
             println!("  unchanged: the {} harness is set up", driver.name);
         } else {
-            let r = crate::harness::setup(data, h, None, None)?;
+            let r = crate::harness::setup(data, h, None, None, None)?;
             println!(
                 "  changed:   installed {} {} for {}",
                 r.package, r.version, driver.name

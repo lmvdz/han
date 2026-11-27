@@ -193,18 +193,28 @@ fn registering_a_taken_actor_with_another_operator_or_key_is_refused() {
     let home = home();
     let pk = |a: &str| key_of(a).public_key().to_base64url();
     // the same registration again changes nothing
-    let first = home.register(BOT, "agent", "k1", &pk(BOT), Some(ALICE)).unwrap();
+    let first = home
+        .register(BOT, "agent", "k1", &pk(BOT), Some(ALICE))
+        .unwrap();
     assert_eq!(
-        home.register(BOT, "agent", "k1", &pk(BOT), Some(ALICE)).unwrap(),
+        home.register(BOT, "agent", "k1", &pk(BOT), Some(ALICE))
+            .unwrap(),
         first
     );
     // another person's agent of the same name is not quietly the first one's
-    let other = home.register(BOT, "agent", "k1", &pk(BOB), Some(BOB)).unwrap_err();
+    let other = home
+        .register(BOT, "agent", "k1", &pk(BOB), Some(BOB))
+        .unwrap_err();
     assert_eq!(other.code, Code::Denied, "{other:?}");
-    let key = home.register(BOT, "agent", "k1", &pk(BOB), Some(ALICE)).unwrap_err();
+    let key = home
+        .register(BOT, "agent", "k1", &pk(BOB), Some(ALICE))
+        .unwrap_err();
     assert_eq!(key.code, Code::Denied, "{key:?}");
     let profile = home.state_of(&format!("profile:{BOT}")).unwrap();
-    assert_eq!(profile.profile.as_ref().unwrap().operator.as_deref(), Some(ALICE));
+    assert_eq!(
+        profile.profile.as_ref().unwrap().operator.as_deref(),
+        Some(ALICE)
+    );
 }
 
 #[test]

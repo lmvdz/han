@@ -191,7 +191,7 @@ NODES = [SRV.pub]
 msg = ("han-hello-v2\n" + CH + "\n" + "a.example" + "\n" + SRV.pub).encode()
 EVIL = key("attacker")
 FILES["control"] = {"name": "control", "rules": ["G-07", "G-08", "N-03", "Z4", "SR-13"],
-    "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
+    "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its versions sharing one with the client's (a version-1 client speaks [1]; `version`, when given, is the highest shared one, the version its hello names, G5), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
     "dials": [
         {"name": "a hint's node listed in the server's well-known", "server": "a.example", "node": SRV.pub, "wellknown": wk(), "expect": "ok"},
         {"name": "a crafted hint: an attacker's node for the victim's home (K1)", "server": "a.example", "node": EVIL.pub, "wellknown": wk(), "expect": "abort"},
@@ -208,8 +208,10 @@ FILES["control"] = {"name": "control", "rules": ["G-07", "G-08", "N-03", "Z4", "
         {"name": "the real challenge relayed by an attacker's node (K1)", "frames": [chal()], "dialed": "a.example", "node": EVIL.pub, "nodes": NODES, "expect": "abort"},
         {"name": "a challenge of 21 characters", "frames": [chal(challenge="A" * 21)], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "abort"},
         {"name": "a challenge of 128 characters", "frames": [chal(challenge="A" * 128)], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "ok"},
-        {"name": "no version 1", "frames": [chal(versions=[2])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "abort"},
-        {"name": "versions 1 and 2", "frames": [chal(versions=[1, 2])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "ok"},
+        {"name": "no common version: only version 2", "frames": [chal(versions=[2])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "abort"},
+        {"name": "versions 1 and 2", "frames": [chal(versions=[1, 2])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "ok", "version": 1},
+        {"name": "no common version: versions 2 and 3", "frames": [chal(versions=[2, 3])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "abort"},
+        {"name": "versions listed newest first", "frames": [chal(versions=[3, 2, 1])], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "ok", "version": 1},
         {"name": "no challenge yet", "frames": [], "dialed": "a.example", "node": SRV.pub, "nodes": NODES, "expect": "abort"},
     ],
     "proofs": [

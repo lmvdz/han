@@ -166,7 +166,12 @@ pub async fn run(args: DialArgs) -> Result<(), Error> {
     // where to dial, as which ServerName, which node ids may answer, and the keys a ticket pins
     let (server, node, trusted, pinned) = if let Some(t) = &invite {
         let trusted = trusted_nodes_for_ticket(t);
-        (t.server.clone(), t.node.clone(), trusted, Some(t.keys.clone()))
+        (
+            t.server.clone(),
+            t.node.clone(),
+            trusted,
+            Some(t.keys.clone()),
+        )
     } else if let Some(h) = home {
         let trusted = vec![h.node.node.clone()];
         (h.server, h.node, trusted, Some(h.keys))

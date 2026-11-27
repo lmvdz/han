@@ -346,6 +346,14 @@ fn tool_body(id: &str, tool_id: &str, t: &Tool, masker: &Masker) -> Value {
     v
 }
 
+/// The `message` item of an aside: what the agent answered, beside its running turn, to the session input of
+/// seq `input`. It is whole when published (an aside is not streamed), masked and bounded like every message;
+/// its id `aside:<input>` says which input it answers.
+pub fn aside_item(input: u64, text: &str, masker: &Masker) -> Value {
+    let text = masked(masker, text.trim(), MAX_SENT);
+    json!({"id": format!("aside:{input}"), "kind": "message", "role": "agent", "text": text, "done": true})
+}
+
 fn masked(masker: &Masker, s: &str, max: usize) -> String {
     bounded(&masker.mask(s), max)
 }

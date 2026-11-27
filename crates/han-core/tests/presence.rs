@@ -90,6 +90,7 @@ impl Passkey {
             authenticator_data: base64url::encode(&ad),
             client_data_json: base64url::encode(cd.as_bytes()),
             signature: base64url::encode(&normalize_der(&der).expect("strict DER")),
+            batch: None,
         }
     }
 }
@@ -292,6 +293,7 @@ fn challenge(e: &mut Entry, key_id: &str) -> [u8; 32] {
             authenticator_data: String::new(),
             client_data_json: String::new(),
             signature: String::new(),
+            batch: None,
         },
     );
     presence::challenge_of(&json::to_value(&*e).expect("Json"))

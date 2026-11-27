@@ -37,6 +37,9 @@ pub struct TrustLevel {
     pub spend_micros_per_day: u64,
     /// Requests accepted per minute from one peer at this level; 0 is none.
     pub requests_per_minute: u32,
+    /// Questions the front door may put to the person per day about one peer's requests (`TalkAsk`); at `public`,
+    /// of all unknown peers together. 0 is none.
+    pub asks_per_day: u32,
 }
 
 /// Someone the person knows, at a trust level (a row of the `Contacts` view).
@@ -64,6 +67,10 @@ pub struct TrustBookInfo {
     pub contacts: Vec<ContactRow>,
     /// The level a contact made by an invite starts at.
     pub invite_level: String,
+    /// The node ids of the devices of fellow members: people and agents holding an owner or member role in a
+    /// space where the person does too. They are at `group` at least (a contact at a level that allows less is
+    /// raised to it; `blocked` stays blocked), so their requests may start work here on their own.
+    pub fellows: Vec<String>,
 }
 
 /// Where a message that arrived stands.

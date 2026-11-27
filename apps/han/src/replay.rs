@@ -2,7 +2,9 @@
 //! records the person's node holds (`<data>/node.db`), the home's receipt keys from the home's ticket (the trust
 //! anchor the node pinned too), and the profile views each receipt pinned, rebuilt from the profile spaces the
 //! node holds. With `--follow`, the running node is first asked to follow the profile spaces it does not hold
-//! far enough (a read: no presence). Prints a JSON report; exits 1 when the replay does not hold.
+//! far enough (a read: no presence). With `--checkpoint <file>`, the replay starts after the checkpoint an
+//! earlier replay left in the file (R-14a, decision G4.6) and leaves its own there when it holds. Prints a JSON
+//! report; exits 1 when the replay does not hold.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use han_node::NodeApi;
 use han_node::api::Command;
 use han_node::db::NodeDb;
 use han_node::rpc::{RpcClient, default_endpoint};
+use han_seq::snapshot::Checkpoint;
 use serde_json::{Value, json};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -36,6 +39,10 @@ pub struct ReplayArgs {
     /// How long to wait for followed profile spaces, in seconds.
     #[arg(long, default_value_t = 60)]
     wait_secs: u64,
+    /// A file for this space's checkpoint: the replay starts after the one there (if any), and writes its own
+    /// there when it holds.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
 }
 
 /// For each actor a receipt pinned (not a server actor), the highest seq pinned.
@@ -81,7 +88,19 @@ pub async fn run(args: ReplayArgs) -> Res<()> {
     if records.is_empty() {
         return Err(format!("the node holds no records of {}", args.space).into());
     }
-    let pinned = pinned_heads(&records);
+    let from: Option<Checkpoint> = match &args.checkpoint {
+        Some(path) if path.exists() => Some(serde_json::from_slice(&std::fs::read(path)?)?),
+        _ => None,
+    };
+    if from.as_ref().is_some_and(|cp| cp.state.space != args.space) {
+        return Err("the checkpoint is of another space".into());
+    }
+    let skip = from
+        .as_ref()
+        .map_or(0, |cp| usize::try_from(cp.seq()).unwrap_or(usize::MAX))
+        .min(records.len());
+    let records = &records[skip..];
+    let pinned = pinned_heads(records);
     let held = |a: &str| {
         db.records(&format!("profile:{a}"))
             .map(|r| r.len())
@@ -106,13 +125,16 @@ pub async fn run(args: ReplayArgs) -> Res<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    let result = han_net::replay_space(&records, &ticket.keys, |a| {
-        db.records(&format!("profile:{a}")).unwrap_or_default()
-    });
+    let profiles = |a: &str| db.records(&format!("profile:{a}")).unwrap_or_default();
+    let result = match from {
+        Some(cp) => han_net::replay_space_from(cp, records, &ticket.keys, profiles),
+        None => han_net::replay_space(records, &ticket.keys, profiles),
+    };
     let report = match &result {
         Ok(r) => json!({
             "space": args.space,
             "ok": true,
+            "from": r.from,
             "records": r.records,
             "kinds": r.kinds,
             "profiles": r.profiles,
@@ -129,7 +151,11 @@ pub async fn run(args: ReplayArgs) -> Res<()> {
         }),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
-    result.map(|_| ()).map_err(Into::into)
+    let replay = result?;
+    if let Some(path) = &args.checkpoint {
+        std::fs::write(path, serde_json::to_vec(&replay.into_checkpoint())?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

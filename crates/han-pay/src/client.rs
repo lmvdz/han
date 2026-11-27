@@ -7,7 +7,7 @@ use han_net::frame::{read_frame, write_frame};
 use han_net::transport::{SendStream as _, close};
 use han_net::{Connection, NodeAddr, Transport};
 
-use crate::wire::{Answer, Envelope, Reply, Request, VERSION};
+use crate::wire::{Answer, Envelope, Reply, Request, VERSION, read_answer};
 use crate::{Balance, Hold, JournalEntry, PayError, PaymentRail, Receipt};
 
 /// How long a request waits for its answer by default.
@@ -125,8 +125,7 @@ impl<T: Transport> CreditsClient<T> {
             let text = read_frame(&mut recv)
                 .await?
                 .ok_or_else(|| PayError::unavailable("no answer"))?;
-            serde_json::from_str::<Answer>(&text)
-                .map_err(|e| PayError::unavailable(format!("unreadable answer: {e}")))
+            read_answer(&text)
         })
         .await
         .map_err(|_| PayError::unavailable("no answer in time"))?

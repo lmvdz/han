@@ -107,7 +107,14 @@ impl Broker {
                 seed,
                 0o600,
             ),
-            FileSpec::new(SESSION_DRIVER, super::router_driver(&self.model)?, 0o644),
+            FileSpec::new(
+                SESSION_DRIVER,
+                super::router_driver(
+                    roles::model_router(&p.platform()).map_err(|e| e.to_string())?,
+                    &self.model,
+                )?,
+                0o644,
+            ),
         ])
     }
 
@@ -363,7 +370,10 @@ mod tests {
             SEED.as_bytes()
         );
         let driver: serde_json::Value = serde_json::from_slice(&files[SESSION_DRIVER]).unwrap();
-        assert_eq!(driver["credentials"]["provider_base"], roles::MODEL_ROUTER);
+        assert_eq!(
+            driver["credentials"]["provider_base"],
+            format!("https://{}/v1", han_cloud::memory::ROUTER_HOST)
+        );
         for (path, contents) in &files {
             let text = String::from_utf8_lossy(contents);
             for name in CREDENTIAL_ENV {

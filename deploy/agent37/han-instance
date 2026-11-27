@@ -3,6 +3,8 @@
 # ~/.han/start on the persistent volume, so a restart or a wake from sleep runs it again. Without it the instance
 # idles until the orchestrator configures it over exec.
 mkdir -p "$HOME/.han"
+# only the node's user enters it: the front door's pi runs as han-gate and must reach none of it (docs/cloud.md)
+chmod 700 "$HOME/.han"
 if [ -x "$HOME/.han/start" ]; then
   "$HOME/.han/start" >> "$HOME/.han/start.log" 2>&1 &
 fi

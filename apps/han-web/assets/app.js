@@ -7,11 +7,13 @@ import {
   actionsFor,
   approvalPlan,
   assertionJson,
+  awaitSpace,
   b64uEncode,
   buildTimeline,
   formatDue,
   formatPrice,
   getOptions,
+  isNodeID,
   newKeyId,
   p256PointFromSpki,
   parseComposer,
@@ -405,6 +407,13 @@ function showTalk() {
   $("nav").hidden = false;
   link.bye = false;
   if (!link.ws) link.open();
+  const to = new URLSearchParams(location.hash.slice(1)).get("to");
+  if (to && isNodeID(to)) {
+    history.replaceState(null, "", location.pathname + location.search);
+    stopReply();
+    $("text").value = `node:${to} `;
+    $("text").focus();
+  }
   if (started) return;
   started = true;
   const status = new Mirror();
@@ -823,6 +832,9 @@ async function joinSpace() {
   toast(`Joined ${r.space || "the space"}`);
 }
 
+/** The longest the face waits for an agent's profile to arrive from its home before it gives up. */
+const PROFILE_WAIT_MS = 5 * 60 * 1000;
+
 /** The operator's confirmation: `member.set {you: owner}` in the agent's profile space, signed by the passkey. */
 async function confirmAgent() {
   const actor = $("confirm-actor").value.trim();
@@ -832,7 +844,10 @@ async function confirmAgent() {
   await act({ type: "space_follow", space: profile }).catch((e) => {
     if (!/already followed/.test(problem(e))) throw e;
   });
-  await act({ type: "space_await", space: profile, timeout_ms: 30000 });
+  // a profile registered a moment ago is still on its way: wait for it, and say so
+  await awaitSpace(act, profile, PROFILE_WAIT_MS, (ms) =>
+    toast(`Waiting for ${actor}'s profile to arrive from its home (${Math.round(ms / 1000)} s)…`),
+  );
   await act({ type: "member_set", space: profile, actor: S.me.actor, role: "owner" });
   $("confirm-actor").value = "";
   toast(`You confirmed ${actor}`);

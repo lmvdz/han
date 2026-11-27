@@ -27,11 +27,18 @@ use crate::types::EntryId;
 /// not a meaningful one. Fails only when there is no state and the record is not a
 /// `space.create`, or when it lacks a pinned profile for an approval's author.
 pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<SpaceState, Error> {
-    let e = &record.entry;
     let Some(state) = state else {
-        return fold_create(e, record);
+        return fold_create(&record.entry, record);
     };
     let mut s = state.clone();
+    fold_into(&mut s, record, ctx)?;
+    Ok(s)
+}
+
+/// [`fold`] in place, for a state that exists: what a replay of a long log runs, as it never copies the
+/// state. After an error the state is not meaningful (the caller discards it, as a replay does).
+pub fn fold_into(s: &mut SpaceState, record: &Record, ctx: &Ctx) -> Result<(), Error> {
+    let e = &record.entry;
     s.head = record.seq;
     let eid = record.id.clone();
     s.entries.insert(
@@ -60,7 +67,7 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
             }
             let now = new.is_some_and(Role::reads);
             if !now {
-                drop_open_approvals(&mut s, tgt); // P-08: they could never count again
+                drop_open_approvals(s, tgt); // P-08: they could never count again
                 for t in s.tasks.values_mut() {
                     t.accepted.retain(|a| a != tgt); // Z2: an actor that leaves carries nothing
                 }
@@ -119,11 +126,11 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
             }
             s.effects = effects;
         }
-        Body::Task(b) => fold_task(&mut s, ctx, e, b, record),
+        Body::Task(b) => fold_task(s, ctx, e, b, record),
         Body::TaskUpdate(b) => {
             let (was_open, assignee) = match s.tasks.get(&b.task) {
                 Some(t) => (t.open, t.to.iter().any(|a| a == author)),
-                None => return Ok(s),
+                None => return Ok(()),
             };
             let mut credit_back = None;
             if let Some(t) = s.tasks.get_mut(&b.task) {
@@ -152,7 +159,7 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
                 }
             }
             if let Some((parent, amount)) = credit_back {
-                credit(&mut s, parent.as_deref(), amount);
+                credit(s, parent.as_deref(), amount);
             }
         }
         Body::TaskCancel(b) => {
@@ -174,7 +181,7 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
                 phase: Phase::Open,
                 cancel_requested: false,
                 // P-15: fixed now, never shrinks
-                guarded_for: effect_guarded_for(&s, ctx, author, &b.executor, b.task.as_deref()),
+                guarded_for: effect_guarded_for(s, ctx, author, &b.executor, b.task.as_deref()),
                 // P-17: fixed now, from the policy in force
                 gate: gate_of(
                     &s.policy,
@@ -192,10 +199,10 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
             touched = Some(eid.clone());
         }
         Body::Approve(b) => {
-            touched = fold_approve(&mut s, ctx, author, e, b, &eid)?;
+            touched = fold_approve(s, ctx, author, e, b, &eid)?;
         }
         Body::Claim(b) => {
-            touched = fold_claim(&mut s, ctx, b, &eid, record);
+            touched = fold_claim(s, ctx, b, &eid, record);
         }
         Body::EffectCancel(b) => {
             if let Some(eff) = s.effects.get_mut(&b.proposal) {
@@ -207,30 +214,30 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
             touched = Some(b.proposal.clone());
         }
         Body::Outcome(b) => {
-            touched = fold_outcome(&mut s, b, author, &e.key_id);
+            touched = fold_outcome(s, b, author, &e.key_id);
         }
         Body::Resolve(b) => {
             let Some(eff) = s.effects.get(&b.proposal) else {
-                return Ok(s);
+                return Ok(());
             };
             let claim = eff.claims.len().checked_sub(1);
             let again = reopen(eff);
             if b.result == ResolveResult::Succeeded {
                 settle(
-                    &mut s,
+                    s,
                     &b.proposal,
                     claim,
                     b.cost.as_ref().map(|c| c.amount as i64),
                 );
-                set_phase(&mut s, &b.proposal, Phase::Succeeded);
+                set_phase(s, &b.proposal, Phase::Succeeded);
             } else {
-                settle(&mut s, &b.proposal, claim, Some(0));
+                settle(s, &b.proposal, claim, Some(0));
                 if let Some(eff) = s.effects.get_mut(&b.proposal) {
                     eff.approvals.retain(|a| a.consumed_by.is_some());
                 }
-                set_phase(&mut s, &b.proposal, again);
+                set_phase(s, &b.proposal, again);
             }
-            prune_approvals(&mut s, &b.proposal);
+            prune_approvals(s, &b.proposal);
             touched = Some(b.proposal.clone());
         }
         Body::SpaceMove(b) => s.home = b.to.clone(),
@@ -247,7 +254,7 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
             );
             if b.steer_mode == SteerMode::Guarded && !is_human(ctx, author) {
                 s.guarded.0.insert(author.to_owned()); // sticky: only its guard unguards it
-                drop_open_approvals(&mut s, author); // P-08: a guarded author's approval never counts
+                drop_open_approvals(s, author); // P-08: a guarded author's approval never counts
             }
         }
         Body::SessionClose(b) => {
@@ -271,7 +278,7 @@ pub fn fold(state: Option<&SpaceState>, record: &Record, ctx: &Ctx) -> Result<Sp
                 .retain(|a| a.consumed_by.is_some() || !expired(a, now));
         }
     }
-    Ok(s)
+    Ok(())
 }
 
 fn fold_create(e: &PolicyEntry, record: &Record) -> Result<SpaceState, Error> {

@@ -123,15 +123,22 @@ pub async fn person_up<P: ComputeProvider>(
             "a team member names the instance whose home the team uses, and only a team member does".into(),
         ));
     }
-    let spec = roles::person_spec(plan)?;
+    let platform = p.platform();
+    let spec = roles::person_spec(plan, &platform)?;
     let made = p.create(&spec).await?;
     let id = made.id.clone();
     let up = async {
         p.wait_running(&id, RUN_TIMEOUT).await?;
-        let face = match made.public_urls.get(&WEB_PORT) {
-            Some(u) => u.trim_end_matches('/').to_owned(),
-            None => roles::face_url_of(&id),
-        };
+        let face = made
+            .public_urls
+            .get(&WEB_PORT)
+            .map(|u| u.trim_end_matches('/').to_owned())
+            .ok_or_else(|| {
+                CloudError::Io(format!(
+                    "{} reported no public URL for the face's port {WEB_PORT}",
+                    p.name()
+                ))
+            })?;
         let host = roles::url_host(&face)
             .ok_or_else(|| CloudError::Io(format!("not an https URL: {face}")))?
             .to_owned();
@@ -140,22 +147,33 @@ pub async fn person_up<P: ComputeProvider>(
             let ticket = run_ok(
                 p,
                 home,
-                &format!("cat {}", roles::sh(&format!("{}/home.ticket", roles::PERSON_HOME))),
+                &format!(
+                    "cat {}",
+                    roles::sh(&format!("{}/home.ticket", roles::PERSON_HOME))
+                ),
             )
             .await?;
             files.push(FileSpec::new(roles::TEAM_TICKET, ticket.trim(), 0o600));
             for profile in roles::team_profiles(plan) {
-                let public_key = run_ok(p, &id, &format!("han key {}", roles::sh(&profile.key_file)))
-                    .await?
-                    .trim()
-                    .to_owned();
+                let public_key =
+                    run_ok(p, &id, &format!("han key {}", roles::sh(&profile.key_file)))
+                        .await?
+                        .trim()
+                        .to_owned();
                 if public_key.is_empty() {
-                    return Err(CloudError::Io(format!("no key was made for {}", profile.actor)));
+                    return Err(CloudError::Io(format!(
+                        "no key was made for {}",
+                        profile.actor
+                    )));
                 }
                 run_ok(p, home, &profile.register_command(&public_key)).await?;
             }
         }
-        files.push(FileSpec::new(START_FILE, roles::person_start(plan, &host)?, 0o700));
+        files.push(FileSpec::new(
+            START_FILE,
+            roles::person_start(plan, &platform, &host)?,
+            0o700,
+        ));
         put_files(p, &id, &files).await?;
         start_role(p, &id).await?;
         let actor = plan.actor();
@@ -184,6 +202,30 @@ pub async fn person_up<P: ComputeProvider>(
     or_delete(p, &id, up).await
 }
 
+/// Waits until the face at `face` (its public `https://` URL, no fragment) answers `GET /api/session` with 200
+/// from here, as the person's browser will reach it: the provider's HTTPS front may route a new instance's public
+/// port a little after the instance runs. Gives up after `timeout`.
+pub async fn face_ready(face: &str, timeout: Duration) -> Result<(), CloudError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| CloudError::Io(e.to_string()))?;
+    let url = format!("{}/api/session", face.trim_end_matches('/'));
+    let until = tokio::time::Instant::now() + timeout;
+    loop {
+        let last = match http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => return Ok(()),
+            Ok(r) => format!("status {}", r.status()),
+            Err(e) => e.to_string(),
+        };
+        if tokio::time::Instant::now() >= until {
+            return Err(CloudError::Timeout(format!("the face at {face} ({last})")));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 /// Deletes a person's instance and its disk: the person's home, node and keys are gone with it.
 pub async fn person_down<P: ComputeProvider>(p: &P, id: &str) -> Result<(), CloudError> {
     p.delete(id).await
@@ -205,7 +247,7 @@ pub async fn executor_up<P: ComputeProvider>(
     plan: &ExecutorPlan,
     github_token: &str,
 ) -> Result<ExecutorUp, CloudError> {
-    let spec = roles::executor_spec(plan, github_token)?;
+    let spec = roles::executor_spec(plan, &p.platform(), github_token)?;
     let mut files = roles::executor_files(plan)?;
     files.push(FileSpec::new(
         START_FILE,
@@ -256,7 +298,7 @@ pub async fn credits_up<P: ComputeProvider>(
     p: &P,
     plan: &roles::IssuerPlan,
 ) -> Result<IssuerUp, CloudError> {
-    let spec = roles::issuer_spec(plan)?;
+    let spec = roles::issuer_spec(plan, &p.platform())?;
     let start = roles::issuer_start(plan)?;
     let made = p.create(&spec).await?;
     let id = made.id;
@@ -293,13 +335,15 @@ pub async fn session_start<P: ComputeProvider>(
     p: &P,
     plan: &SessionPlan,
 ) -> Result<String, CloudError> {
-    let spec = roles::session_spec(plan)?;
+    let platform = p.platform();
+    let spec = roles::session_spec(plan, &platform)?;
+    let start = roles::session_start(&platform)?;
     let made = p.create(&spec).await?;
     let id = made.id;
     let up = async {
         p.wait_running(&id, RUN_TIMEOUT).await?;
         let mut files = plan.files.clone();
-        files.push(FileSpec::new(START_FILE, roles::session_start(), 0o700));
+        files.push(FileSpec::new(START_FILE, start, 0o700));
         put_files(p, &id, &files).await?;
         start_role(p, &id).await
     }
@@ -381,7 +425,7 @@ pub async fn session_stop<P: ComputeProvider>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{Memory, ok};
+    use crate::memory::{Memory, ROUTER_HOST, ok};
     use crate::roles::{CREDENTIAL_ENV, ExecRepo, ISOLATION_ENV, SESSION_SPEC};
     use crate::{Network, PublicPort};
 
@@ -473,18 +517,22 @@ mod tests {
             } else if cmd.starts_with("han home register") {
                 Some(ok("registered\n"))
             } else {
-                cmd.starts_with("han node status").then(|| {
-                    ok("running: @sam:lars-1.han.home.arpa node n0de1d version 0.1.0\n")
-                })
+                cmd.starts_with("han node status")
+                    .then(|| ok("running: @sam:lars-1.han.home.arpa node n0de1d version 0.1.0\n"))
             }
         });
         let home = m
-            .create(&roles::person_spec(&PersonPlan {
-                name: "lars".into(),
-                server: "lars-1.han.home.arpa".into(),
-                ..person()
-            })
-            .unwrap())
+            .create(
+                &roles::person_spec(
+                    &PersonPlan {
+                        name: "lars".into(),
+                        server: "lars-1.han.home.arpa".into(),
+                        ..person()
+                    },
+                    &m.platform(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap()
             .id;
@@ -506,7 +554,10 @@ mod tests {
             .filter(|c| c.starts_with("han home register"))
             .collect();
         assert_eq!(registered.len(), 3, "{registered:?}");
-        assert!(registered[0].contains("'@sam:lars-1.han.home.arpa'") && registered[0].contains("--kind human"));
+        assert!(
+            registered[0].contains("'@sam:lars-1.han.home.arpa'")
+                && registered[0].contains("--kind human")
+        );
         // the agents are Sam's own, never the team owner's of the same name
         assert!(registered[1].contains("'@sam-gatekeeper:lars-1.han.home.arpa'"));
         assert!(registered[2].contains("--operator '@sam:lars-1.han.home.arpa'"));
@@ -559,7 +610,7 @@ mod tests {
             spec.network,
             Network::Allow(vec![
                 "relay.example".into(),
-                "api.agent37.com".into(),
+                ROUTER_HOST.into(),
                 "github.com".into(),
                 "crates.io".into()
             ])
@@ -632,6 +683,22 @@ mod tests {
         let none = Memory::new();
         assert!(executor_up(&none, &plan, "ghp_token").await.is_err());
         assert_eq!(none.deleted().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_a_model_router_runs_no_session_and_makes_nothing() {
+        let m = Memory::new().without_router();
+        let plan = SessionPlan {
+            name: "han-session-b".into(),
+            relay: "https://relay.example/".into(),
+            region: "us".into(),
+            extra_hosts: vec![],
+            budget_micros: 1_000_000,
+            files: vec![],
+        };
+        let err = session_start(&m, &plan).await.unwrap_err().to_string();
+        assert!(err.contains("no model router"), "{err}");
+        assert!(m.ids().is_empty(), "nothing was created");
     }
 
     #[test]

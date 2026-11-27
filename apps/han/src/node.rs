@@ -80,6 +80,10 @@ enum NodeCmd {
         #[arg(long)]
         endpoint: Option<String>,
     },
+    /// Signs one of the person's agent cards with this device's key and keeps it in the data directory, with no
+    /// node running (for setup scripts); the node serves it once it runs. `han cards` does the same through a
+    /// running node, and also tells the public directory.
+    Card(Box<crate::cards::StoreArgs>),
 }
 
 /// The options that start a node.
@@ -288,6 +292,7 @@ pub async fn run(args: NodeArgs) -> Result<(), Box<dyn std::error::Error>> {
             file_keys,
         }) => presence(&data, file_keys, require, backend, unlock_secs).await,
         Some(NodeCmd::Status { data, endpoint }) => status(&data, endpoint).await,
+        Some(NodeCmd::Card(a)) => crate::cards::store(*a).await,
         Some(NodeCmd::UninstallService) => {
             println!("{}", service::uninstall()?);
             Ok(())
@@ -360,6 +365,8 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
     opts.relay = relay_choice(&args.relay);
     // People's nodes talk directly (`han-talk/1`) on the same endpoint, with no home in between.
     opts.talk = true;
+    // and serve the person's agent cards to peers, and reach peers' cards and directories (`han-cards/1`)
+    opts.cards = true;
     let transport = IrohTransport::bind(opts).await?;
     transport.online(std::time::Duration::from_secs(5)).await;
 
@@ -416,6 +423,7 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         talk: transport.talk(),
+        cards: transport.cards(),
     })?;
 
     let server = serve_roles(Arc::new(node.clone()), &endpoint)?;

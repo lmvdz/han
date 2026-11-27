@@ -183,12 +183,20 @@ export function formatDue(secs) {
   return new Date(secs * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 }
 
+export const isNodeID = (id) => /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(id);
+
 /**
- * The composer's text, `@contact[/agent] text`, as a TalkSend command. `@name` alone finds the one contact
- * whose actor is `@name:...`. Returns `{cmd}` or `{error}`.
+ * The composer accepts `@contact[/agent] text` or `node:<id> text`. `@name` alone finds the one
+ * contact whose actor is `@name:...`. Returns `{cmd}` or `{error}`.
  */
 export function parseComposer(input, contacts = []) {
   const text = String(input).trim();
+  const direct = /^node:([^\s]+)\s+([\s\S]+)$/.exec(text);
+  if (direct) {
+    return isNodeID(direct[1])
+      ? { cmd: { type: "talk_send", to: direct[1], text: direct[2].trim() } }
+      : { error: "invalid HAN node id" };
+  }
   const m = /^(@[^\s/]+)(?:\/([^\s]+))?\s+([\s\S]+)$/.exec(text);
   if (!m) return { error: "write @contact[/agent] and your message" };
   let to = m[1];
@@ -266,6 +274,27 @@ export function actionsFor(row, about = null) {
 /** What an own message offers: a quote accepted with a credits hold is confirmed (paid) or released. */
 export function sentActions(msg) {
   return msg.hold && !msg.hold_closed ? ["capture", "release"] : [];
+}
+
+/**
+ * Waits until a followed space's first records arrived. `call` sends one command to the node; its
+ * `space_await` answers within the node's own bound, and while what it still waits for is this space
+ * (`pending: {what: "space"}`), it is asked again, until `limitMs` passed. `progress(ms)` hears how long it has
+ * waited after each such answer. Any other error, or the last one once `limitMs` passed, is thrown as it came.
+ */
+export async function awaitSpace(call, space, limitMs, progress = () => {}, now = Date.now) {
+  const start = now();
+  for (;;) {
+    const left = Math.max(0, limitMs - (now() - start));
+    try {
+      return await call({ type: "space_await", space, timeout_ms: left });
+    } catch (e) {
+      const waited = now() - start;
+      const forThis = e && e.pending && e.pending.what === "space" && e.pending.space === space;
+      if (!forThis || waited >= limitMs) throw e;
+      progress(waited);
+    }
+  }
 }
 
 /** The plan of an approval row, pretty, or null when the face must not offer to sign it. */

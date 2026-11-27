@@ -4,12 +4,14 @@
 
 mod actor;
 mod agent;
+mod cards;
 mod cloud;
-mod credits;
 #[cfg(feature = "conformance")]
 mod conform;
+mod credits;
 mod dev;
 mod dial;
+mod directory;
 mod doctor;
 mod enroll;
 mod exec;
@@ -71,6 +73,11 @@ enum Cmd {
     Contacts(han_faces::contacts::ContactsArgs),
     /// Send requests to other people's nodes, read what arrived, accept, decline or reply, through the running node.
     Talk(han_faces::talk::TalkArgs),
+    /// Your agent cards: list, publish or remove them, search your public directory, see a peer's, through the
+    /// running node.
+    Cards(cards::CardsArgs),
+    /// Run a public directory of agent cards (`han directory serve`) that people's nodes publish to and search.
+    Directory(directory::DirectoryArgs),
     /// The web and phone face: one page, signed in with your passkey, bridged to the running node.
     Web(Box<han_web::WebArgs>),
     /// Run a home: the sequencer of one server on a QUIC endpoint.
@@ -163,6 +170,8 @@ async fn run(cli: Cli) {
         Cmd::Outbox(a) => han_faces::outbox::run(a).await,
         Cmd::Contacts(a) => han_faces::contacts::run(a).await,
         Cmd::Talk(a) => han_faces::talk::run(a).await,
+        Cmd::Cards(a) => cards::run(a).await,
+        Cmd::Directory(a) => directory::run(a).await,
         Cmd::Web(a) => han_web::run(*a).await,
         Cmd::Seq(a) => seq::run(*a).await,
         Cmd::Ticket(a) => seq::ticket(&a),

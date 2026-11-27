@@ -50,7 +50,7 @@ and the JCS bytes of the other members. It has no unknown members.
 ## Visibility
 
 The owner's node decides, for the node id the peer's connection proved, by its `han-trust` book
-(`TrustBook::decide(peer, Action::Find)`):
+(`TrustBook::decide(peer, Action::Find, in_group)`):
 
 | visibility | who sees it                                                                         |
 |------------|--------------------------------------------------------------------------------------|
@@ -60,8 +60,9 @@ The owner's node decides, for the node id the peer's connection proved, by its `
 | `public`   | own devices, and anyone whose level allows `find`; strangers are at level `public`   |
 
 A blocked peer sees nothing. An owner who turns off `find` for the `public` level hides even public cards from
-strangers. The group predicate is the owner node's knowledge of its spaces and their members. It is passed in as
-a function (`may_see`, `visible_cards`, `OwnerGate`).
+strangers. The group predicate `in_group(node)` is the owner node's knowledge of its spaces and their members
+([Groups](#groups)). It is passed in as a function (`may_see`, `visible_cards`, `OwnerGate`), the same one the
+book's `group` level is derived from.
 
 ## The directory contract
 
@@ -121,6 +122,12 @@ Each request takes one bidirectional stream: one `han/1` frame (4-byte length, t
                                                         -> {"v":1,"error":{"code":s,"message":s}}
 ```
 
+**Versions.** `v` says which version wrote a frame. A service or client reads a frame of any `v` from 1 on for the
+members its version defines and ignores the rest, so a later version can add members and an earlier node still
+serves it. An `op` the reader's version doesn't have is refused `invalid` with a message naming that version
+(`han-cards version 1`); a frame without `v` from 1 on is refused. Answers always carry the writer's own `v`
+(`spec/decisions/DECISIONS-g5.md`).
+
 The publisher is the node id the connection proved, never a member of the message. A card or removal is accepted
 only from its own `node`. Everything else depends on the **audience**, which is configuration. Both audiences
 use the same wire:
@@ -148,6 +155,57 @@ It trusts a remote directory only for what that directory holds, never for what 
   authoritative. A lookup by owner is a hint, bounded to 200 cards so that squatters can't flood an answer.
 * A directory can withhold cards or serve stale ones. It can't forge or alter them.
 
+## On the person's node
+
+`han-node` keeps the person's cards and serves them (`crates/han-node/src/cards.rs`):
+
+* `CardPublish { name, title, skills, visibility, pricing }` (a face command) signs the card with the node's
+  device key, as the node's actor (`owner`), stamped now, and keeps it in `<data>/cards.db` (a `SqliteDirectory`;
+  in memory for a node with no data directory). Two changes of the node's cards never share a second
+  (`cards.clock` in `node.db`), so each is later than the last, as the directory contract needs. A `public` card
+  also goes to the person's public directory; a card that was public there and no longer is gets a removal
+  there. The answer says what became of it at the directory (`listed`, `unlisted`, `failed`).
+* `CardRemove { name }` signs a removal, keeps the tombstone, and tells the directory.
+* `CardsList` (agent class) returns the node's own cards and its directory. The person's front door reads its
+  cards here (`cards_list`, and the names `talk_route` takes): there is no cards file.
+* `CardsSearch { query, limit?, cursor? }` (agent class) searches the person's directory.
+* `CardsOf { peer }` (agent class) asks another person's node for its cards. That node answers with the cards its
+  book lets this node see.
+* `DirectorySet { directory? }` (a face command) sets the public directory: its node id, and addresses and relays
+  when the network cannot find it by id. The node publishes its public cards there first and changes nothing if
+  the directory does not take them.
+
+The node serves its cards on the same endpoint as `han/1` and `han-talk/1`, under ALPN `han-cards/1`
+(`IrohOptions::cards`, `IrohTransport::cards`), as an `Audience::Owner` directory whose gate holds the person's
+current book (`change_book` hands every new book to it) and the node's group predicate.
+
+With no node running, `han node card --data DIR [--file-keys] --actor A --name … --title … [--skill …]
+[--visibility …] [--price-model … --price-micros … --currency …] [--if-absent]` signs and keeps a card the same
+way, for a setup script (the cloud person's instance publishes its worker's card this way). `han cards
+list|publish|remove|search|of|directory` does the same through the running node.
+
+### Groups
+
+A group is a space (profiles aside) in which the person holds an owner or member role; its **fellow members** are
+the other owners and members, people and agents. The node keeps the set of their devices: the valid keys of each
+fellow's profile, read from the space's home, read again after ten minutes so a revoked key stops counting
+(`crates/han-node/src/groups.rs`). A background task updates it as the spaces' records change, and the judging
+side (han-talk, the cards service) reads it without waiting for the views engine. `TrustBookGet` lists them as
+`fellows`.
+
+`TrustBook::level_of(node, in_group)` puts a fellow member's node at `group` at least: a peer the book does not
+know is at `group`; a contact at a level that allows less (`contact`, `trusted`) is raised to it; a contact at a
+level that allows as much or more keeps it; and a peer at a level that allows nothing (`blocked`) stays there.
+At the built-in `group` level a request starts work on its own (`auto_run`), the space's Policy gates effects,
+and `group` cards are visible. Members of a space work together freely; the space's Policy still decides what
+reaches the outside (`spec/decisions/DECISIONS-g7.md`).
+
+## Hosting a public directory
+
+`han directory serve [--data DIR] [--bind ADDR] [--relay …] [--capacity N]` serves a `SqliteDirectory`
+(`DIR/directory.db`, key `DIR/directory.key`) on `han-cards/1` as `Audience::Public`, and prints its node id and
+the `han cards directory …` line people point their node at it with.
+
 ## Scale
 
 The ignored test `sqlite::tests::hundred_thousand_public_cards` loads 100 000 public cards: 25 000 nodes with 4
@@ -171,3 +229,11 @@ tokio's blocking pool):
 
 Publishing one card at a time, each in its own transaction, took 560 µs per card (56 s for 100 000). Signing the
 cards took 2.8 s.
+
+## Local identity pilot
+
+Run `cargo test -p han-node --test cards --locked -j 1 an_attested_public_agent_is_reachable_after_one_directory_stops`.
+The test uses two independent in-memory directory services, manually switches to the survivor, verifies
+fictional GitHub and DNS claims against a test issuer, and sends a held request to the discovered agent.
+It checks forged and expired claims and card removal from the survivor. Claims are test fixtures, not
+directory records or zero-knowledge proofs; withdrawing a card is not revoking an identity attestation.

@@ -13,15 +13,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use han_core::LogRecord;
 
 use crate::api::{
-    BoardTotals, ChangeSummaryRow, DiffOp, ErrorNote, Facets, FilePatchRow, GroupTotal, ItemBody,
-    JoinProgressRow, JoinStage, NodeError, NodeStatusRow, OutboxRow, Query, RECENT_ERRORS,
-    RoleInfo, Row, Scope, SessionPart, SpaceLink, StatusBody, TimelinePointRow, ViewEvent,
-    ViewSink, masked_spans,
+    BoardTotals, ChangeSummaryRow, DiffOp, ErrorNote, Facets, FilePatchRow, Filter, GroupTotal,
+    ItemBody, JoinProgressRow, JoinStage, NodeError, NodeStatusRow, OutboxRow, Query,
+    RECENT_ERRORS, RoleInfo, Row, Scope, SessionPart, SpaceLink, StatusBody, TimelinePointRow,
+    ViewEvent, ViewSink, masked_spans,
 };
 pub use crate::model::ProfileFacts;
 pub use crate::model::{Freshness, LEASE_KIND};
@@ -183,6 +184,13 @@ pub struct Engine {
     talk: crate::talk::TalkBox,
     /// Moves when `talk` changes.
     talk_rev: u64,
+    /// Inside [`Engine::batch`]: publishing waits for the end of the batch, and `dirty` says it is due.
+    batching: bool,
+    dirty: bool,
+    /// How many views are open on this engine, for another engine's node panel to count.
+    views_open: Arc<AtomicUsize>,
+    /// How many views another engine has open (the talk views), counted in the node panel.
+    views_elsewhere: Option<Arc<AtomicUsize>>,
 }
 
 /// The rows of a window, ordered by key, with where the window sits among all matching rows.
@@ -298,6 +306,41 @@ fn diff(old: &BTreeMap<String, Row>, new: &BTreeMap<String, Row>) -> Vec<DiffOp>
     ops
 }
 
+/// Whether `f` passes every row of a session's items: those carry only searchable text (see `item_row` in
+/// the model), so any filter that asks for no text takes them all. Every field is named, so a new one has to
+/// be judged here.
+fn takes_every_item(f: &Filter) -> bool {
+    let Filter {
+        text,
+        states,
+        actor,
+        issue,
+        include_closed: _,
+        needs_me,
+        person,
+        agent,
+        harness,
+        repo,
+        label,
+        path,
+        overlap_min,
+        mine,
+    } = f;
+    text.is_none()
+        && states.is_empty()
+        && actor.is_none()
+        && issue.is_none()
+        && !needs_me
+        && person.is_empty()
+        && agent.is_empty()
+        && harness.is_empty()
+        && repo.is_empty()
+        && label.is_empty()
+        && path.is_empty()
+        && overlap_min.is_none()
+        && !mine
+}
+
 fn snapshot(p: &Page, seq: u64, now_ms: u64) -> ViewEvent {
     ViewEvent::Snapshot {
         seq,
@@ -333,7 +376,40 @@ impl Engine {
             live_subs: 0,
             talk: crate::talk::TalkBox::default(),
             talk_rev: 0,
+            batching: false,
+            dirty: false,
+            views_open: Arc::new(AtomicUsize::new(0)),
+            views_elsewhere: None,
         }
+    }
+
+    /// The count of views open on this engine, kept current, for [`Engine::count_views_of`] of another.
+    pub(crate) fn views_open(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.views_open)
+    }
+
+    /// Counts the views open on another engine (`views_open` of it) in the node panel.
+    pub(crate) fn count_views_of(&mut self, other: Arc<AtomicUsize>) {
+        self.views_elsewhere = Some(other);
+    }
+
+    /// The views of another engine opened or closed: the node panel counts them again.
+    pub(crate) fn views_elsewhere_moved(&mut self) {
+        self.node_rev += 1;
+        self.publish();
+    }
+
+    /// Runs `change` and publishes once at its end, however many inputs it moved.
+    pub(crate) fn batch<R>(&mut self, change: impl FnOnce(&mut Engine) -> R) -> R {
+        let outer = std::mem::replace(&mut self.batching, true);
+        let r = change(self);
+        if !outer {
+            self.batching = false;
+            if std::mem::take(&mut self.dirty) {
+                self.publish();
+            }
+        }
+        r
     }
 
     /// Tells the engine which key of the actor's profile this device holds.
@@ -524,6 +600,24 @@ impl Engine {
         })
     }
 
+    /// The fellow members of this device's actor: in every followed space (profiles aside) where it is an owner or
+    /// a member, each other owner and member, with the space's home (where their profile is read). One pair per
+    /// actor and home.
+    pub fn fellows(&self) -> std::collections::BTreeSet<(String, String)> {
+        use han_core::policy::Role;
+        let works = |r: Option<&Role>| matches!(r, Some(Role::Owner | Role::Member));
+        self.spaces
+            .values()
+            .filter(|m| !m.space.starts_with("profile:") && works(m.roles.get(&self.me)))
+            .flat_map(|m| {
+                m.roles
+                    .iter()
+                    .filter(|(a, r)| **a != self.me && works(Some(r)))
+                    .map(|(a, _)| (a.clone(), m.home.clone()))
+            })
+            .collect()
+    }
+
     /// The messages other nodes sent, and the contacts.
     pub(crate) fn talk(&self) -> &crate::talk::TalkBox {
         &self.talk
@@ -624,6 +718,33 @@ impl Engine {
             target,
             requester: e.proposer.clone(),
         })
+    }
+
+    /// What an approve-and-remember needs (G4): the policy in force, and the action, repository and tier of
+    /// the proposal's derived gate (repository and tier only for a gated `vcs.land`).
+    pub(crate) fn remember_subject(
+        &self,
+        space: &str,
+        proposal: &str,
+    ) -> Option<(
+        han_core::policy::PolicyDoc,
+        String,
+        Option<String>,
+        Option<u8>,
+    )> {
+        let m = self.spaces.get(space)?;
+        let e = m.effects.get(proposal)?;
+        Some((
+            m.policy.clone()?,
+            e.action.clone(),
+            e.change_repo.clone(),
+            e.gate_tier,
+        ))
+    }
+
+    /// The policy in force in `space`, whole.
+    pub(crate) fn policy_of(&self, space: &str) -> Option<han_core::policy::PolicyDoc> {
+        self.spaces.get(space)?.policy.clone()
     }
 
     /// What `RevertApprove` checks of a proposal: whether it waits for approval, who proposed it, the land it
@@ -849,7 +970,14 @@ impl Engine {
                 outbox_pending: pending,
                 roles: self.info.roles.clone(),
                 now_ms: self.now.ms,
-                subscriptions: u32::try_from(self.live_subs).unwrap_or(u32::MAX),
+                subscriptions: u32::try_from(
+                    self.live_subs
+                        + self
+                            .views_elsewhere
+                            .as_ref()
+                            .map_or(0, |n| n.load(Ordering::Relaxed)),
+                )
+                .unwrap_or(u32::MAX),
                 resyncs: self.resyncs,
                 recent_errors: self.errors.iter().cloned().collect(),
                 problems: self.problems(),
@@ -1064,10 +1192,41 @@ impl Engine {
         }
     }
 
+    /// The page of a window. A session's items under a filter every item row passes are paged inside the
+    /// session (see `SpaceModel::item_window`): a streaming session costs its window on every item, not its
+    /// whole stream. Anything else is gathered whole and paged.
+    fn page_of(&mut self, q: &Query) -> Result<Page, NodeError> {
+        if let Query::Session {
+            id,
+            part: SessionPart::Items,
+            window,
+        } = q
+            && takes_every_item(&window.filter)
+        {
+            let w = self
+                .spaces
+                .values()
+                .find_map(|m| m.item_window(id, window, q.max_limit()))
+                .ok_or_else(|| NodeError::not_found(format!("no such session: {id}")))?
+                .map_err(NodeError::denied)?;
+            return Ok(Page {
+                rows: w
+                    .rows
+                    .into_iter()
+                    .map(|row| (row.key().to_owned(), row))
+                    .collect(),
+                total: u32::try_from(w.total).unwrap_or(u32::MAX),
+                offset: u32::try_from(w.offset).unwrap_or(u32::MAX),
+                next: w.next,
+                totals: None,
+            });
+        }
+        Ok(page(self.gather(q)?, q))
+    }
+
     /// A fresh read of a window: its rows ordered by key, and the snapshot event that carries them.
     pub fn read(&mut self, q: &Query) -> Result<ViewEvent, NodeError> {
-        let rows = self.gather(q)?;
-        Ok(snapshot(&page(rows, q), 1, self.now.ms))
+        Ok(snapshot(&self.page_of(q)?, 1, self.now.ms))
     }
 
     /// The revisions a query's rows are computed from.
@@ -1099,14 +1258,35 @@ impl Engine {
             } => one(space, &mut h),
             // only the messages and the contacts
             Query::Contacts { .. } | Query::Talk { .. } => self.talk_rev.hash(&mut h),
-            _ => {
-                for (sp, m) in &self.spaces {
+            // only the timeline source, which moves `misc_rev`
+            Query::Timeline { .. } | Query::Patches { .. } | Query::ChangeSet { .. } => {}
+            // only the space the session is in (a session id is an entry id, in one space)
+            Query::Session { id: session, .. }
+            | Query::Inputs { session, .. }
+            | Query::Cost {
+                scope: Scope::Session { session },
+                ..
+            } => match self
+                .spaces
+                .iter()
+                .find(|(_, m)| m.sessions.contains_key(session))
+            {
+                Some((sp, m)) => {
                     sp.hash(&mut h);
                     m.rev.hash(&mut h);
                 }
-            }
+                None => self.hash_all_spaces(&mut h),
+            },
+            _ => self.hash_all_spaces(&mut h),
         }
         h.finish()
+    }
+
+    fn hash_all_spaces(&self, h: &mut DefaultHasher) {
+        for (sp, m) in &self.spaces {
+            sp.hash(h);
+            m.rev.hash(h);
+        }
     }
 
     // ───────────────────────── subscriptions ─────────────────────────
@@ -1116,8 +1296,8 @@ impl Engine {
     pub fn subscribe(&mut self, query: Query, sink: ViewSink) -> Option<u64> {
         // The node panel counts the view it is about to be shown to.
         self.live_subs = self.subs.len() + 1;
-        let last = match self.gather(&query) {
-            Ok(rows) => page(rows, &query),
+        let last = match self.page_of(&query) {
+            Ok(last) => last,
             Err(error) => {
                 self.errors.push_back(ErrorNote {
                     code: error.code().to_owned(),
@@ -1164,6 +1344,7 @@ impl Engine {
             sub.sink.send(ViewEvent::End { seq: sub.seq + 1 });
         }
         self.live_subs = 0;
+        self.views_open.store(0, Ordering::Relaxed);
     }
 
     /// How many views are open.
@@ -1172,6 +1353,10 @@ impl Engine {
     }
 
     fn publish(&mut self) {
+        if self.batching {
+            self.dirty = true;
+            return;
+        }
         self.progress.send_modify(|n| *n = n.wrapping_add(1));
         // A view dropped while publishing changes what the node panel counts: once more for it.
         for _ in 0..3 {
@@ -1199,8 +1384,8 @@ impl Engine {
                 return true;
             }
             sub.sig = sig;
-            let new = match self.gather(&sub.query) {
-                Ok(rows) => page(rows, &sub.query),
+            let new = match self.page_of(&sub.query) {
+                Ok(new) => new,
                 Err(error) => {
                     sub.sink.send(ViewEvent::Failed {
                         seq: sub.seq + 1,
@@ -1262,5 +1447,183 @@ impl Engine {
         subs.append(&mut self.subs);
         self.subs = subs;
         self.live_subs = self.subs.len();
+        self.views_open.store(self.subs.len(), Ordering::Relaxed);
+    }
+}
+
+/// A change to the engine that waits for its lock (see [`EngineCell::apply`]).
+type EngineOp = Box<dyn FnOnce(&mut Engine) + Send>;
+
+/// The views engine behind its lock, and the changes that wait for it. What only changes the engine (a link
+/// folding a record or an item, an outbox moving, an error noted) never waits for it: when the engine is busy
+/// (a publish, a view being computed) the change is queued and the caller goes on. The next one to take the
+/// lock applies the queue first, in order, and so does the engine's own thread when nobody else takes it; so
+/// every read sees every change made before it, and a held engine holds up views, not the node's work.
+pub(crate) struct EngineCell {
+    engine: Mutex<Engine>,
+    queue: Mutex<Vec<EngineOp>>,
+    /// Wakes the engine's thread to apply the queue.
+    kick: std::sync::mpsc::Sender<()>,
+}
+
+impl EngineCell {
+    /// The cell of `engine`, with a thread that applies queued changes once the engine is free.
+    pub(crate) fn new(engine: Engine) -> Arc<EngineCell> {
+        let (kick, woken) = std::sync::mpsc::channel::<()>();
+        let cell = Arc::new(EngineCell {
+            engine: Mutex::new(engine),
+            queue: Mutex::new(Vec::new()),
+            kick,
+        });
+        let weak = Arc::downgrade(&cell);
+        // The thread ends when the cell is gone (its sender with it).
+        let _ = std::thread::Builder::new()
+            .name("han-views".into())
+            .spawn(move || {
+                while woken.recv().is_ok() {
+                    let Some(cell) = weak.upgrade() else { return };
+                    drop(cell.lock());
+                }
+            });
+        cell
+    }
+
+    /// Locks the engine, after applying the changes that waited for it. Nearly every task that takes it runs
+    /// on a worker of the async runtime; one that has to wait for it waits off the workers: on the
+    /// multi-threaded runtime its worker first hands its other tasks (the pipe's accept loop, the links, the
+    /// timers) to another thread.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Engine> {
+        let mut engine = match self.engine.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let wait = || self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+                match tokio::runtime::Handle::try_current() {
+                    Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                        tokio::task::block_in_place(wait)
+                    }
+                    _ => wait(),
+                }
+            }
+        };
+        self.drain(&mut engine);
+        engine
+    }
+
+    /// Applies `change` now if the engine is free, else queues it (see [`EngineCell`]). A change that
+    /// spawns tasks must enter the runtime itself: the engine's thread is not on it.
+    pub(crate) fn apply(&self, change: impl FnOnce(&mut Engine) + Send + 'static) {
+        let mut engine = match self.engine.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Box::new(change));
+                let _ = self.kick.send(());
+                return;
+            }
+        };
+        self.drain(&mut engine);
+        change(&mut engine);
+    }
+
+    /// Applies the changes queued before the lock was taken, publishing once for all of them. Changes queued
+    /// meanwhile are left for the next holder: each kicked the engine's thread, and draining until the queue is
+    /// empty would let a fast writer (an agent streaming items) hold a reader's lock for as long as it writes.
+    fn drain(&self, engine: &mut Engine) {
+        let ops = std::mem::take(&mut *self.queue.lock().unwrap_or_else(PoisonError::into_inner));
+        if ops.is_empty() {
+            return;
+        }
+        engine.batch(|e| {
+            for op in ops {
+                op(e);
+            }
+        });
+    }
+}
+
+/// What the node has stored of each followed space, apart from the views: its home and the head it verified
+/// and stored. Signing reads it (an entry says what its author has seen) and so does a command waiting for its
+/// own record to come back, so neither waits for the views engine. The node updates it after it hands the
+/// engine the same change, so a read of the engine that follows a read of this sees the change too.
+pub(crate) struct Ledger {
+    spaces: Mutex<BTreeMap<String, (String, u64)>>,
+    moved: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Ledger {
+            spaces: Mutex::new(BTreeMap::new()),
+            moved: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl Ledger {
+    fn change(&self, f: impl FnOnce(&mut BTreeMap<String, (String, u64)>)) {
+        f(&mut self.spaces.lock().unwrap_or_else(PoisonError::into_inner));
+        self.moved.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&BTreeMap<String, (String, u64)>) -> R) -> R {
+        f(&self.spaces.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// `space`, homed at `home`, is followed; its stored head is `head`. Nothing changes if it already is.
+    pub(crate) fn follow(&self, space: &str, home: &str, head: u64) {
+        self.change(|m| {
+            m.entry(space.to_owned())
+                .or_insert_with(|| (home.to_owned(), head));
+        });
+    }
+
+    /// `space` is no longer followed.
+    pub(crate) fn unfollow(&self, space: &str) {
+        self.change(|m| {
+            m.remove(space);
+        });
+    }
+
+    /// The record `seq` of `space` is stored.
+    pub(crate) fn stored(&self, space: &str, seq: u64) {
+        self.change(|m| {
+            if let Some((_, head)) = m.get_mut(space) {
+                *head = (*head).max(seq);
+            }
+        });
+    }
+
+    /// Whether `space` is followed.
+    pub(crate) fn has(&self, space: &str) -> bool {
+        self.read(|m| m.contains_key(space))
+    }
+
+    /// The last seq stored of `space`.
+    pub(crate) fn head(&self, space: &str) -> Option<u64> {
+        self.read(|m| m.get(space).map(|(_, h)| *h))
+    }
+
+    /// The home of `space`.
+    pub(crate) fn home_of(&self, space: &str) -> Option<String> {
+        self.read(|m| m.get(space).map(|(h, _)| h.clone()))
+    }
+
+    /// The followed spaces homed at `server`.
+    pub(crate) fn spaces_on(&self, server: &str) -> Vec<String> {
+        self.read(|m| {
+            m.iter()
+                .filter(|(_, (home, _))| home == server)
+                .map(|(s, _)| s.clone())
+                .collect()
+        })
+    }
+
+    /// Moves whenever the ledger changes: take it, check, then wait on it.
+    pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.moved.subscribe()
     }
 }

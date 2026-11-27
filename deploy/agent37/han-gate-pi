@@ -1,0 +1,39 @@
+#!/bin/sh
+# The front door's pi on a cloud person's instance (docs/cloud.md, "The front door"). pi-acp starts this instead of
+# pi: the person's start script records it (`han agent setup-harness gatekeeper --pi-command /usr/local/bin/han-gate-pi`).
+# It runs as the node's user and hands pi to the OS user han-gate through the template's one sudo rule
+# (/etc/sudoers.d/han-gate, deploy/agent37/gate-pi), with a copy of the session's pi files in a directory of its own
+# outside ~/.han. ~/.han is 0700, so han-gate reaches none of the node's data: not the person's device key, not the
+# agents' keys, not the presence seal.
+set -eu
+A=${PI_CODING_AGENT_DIR:?the agent directory (PI_CODING_AGENT_DIR) is not set}
+G=/home/node/.han-gate
+umask 077
+mkdir -p "$G"
+chmod 0711 "$G"
+# the session directories of front doors that ended (their pi is gone); pi ran with umask 000, so all of it is ours to remove
+for d in "$G"/s.*; do
+  [ -d "$d" ] || continue
+  pgrep -f -- "gate-pi $d " >/dev/null 2>&1 || rm -rf -- "$d"
+done
+S=$(mktemp -d "$G/s.XXXXXXXXXX")
+mkdir "$S/agent" "$S/work" "$S/tmp"
+# what the host wrote for pi (mcp.json, models.json): regular files only, never a link
+for f in "$A"/*; do
+  if [ -f "$f" ] && [ ! -L "$f" ]; then cp -- "$f" "$S/agent/"; fi
+done
+chmod 0755 "$S"
+chmod 0777 "$S/agent" "$S/work" "$S/tmp"
+for f in "$S"/agent/*; do
+  if [ -f "$f" ]; then chmod 0644 "$f"; fi
+done
+# an argument that names a file in the agent directory (pi-acp's --session) names its copy
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  case $a in "$A"/*) a="$S/agent/${a#"$A"/}" ;; esac
+  set -- "$@" "$a"
+done
+exec sudo -n -u han-gate /usr/local/lib/han/gate-pi "$S" "$@"

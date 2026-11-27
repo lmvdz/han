@@ -440,7 +440,23 @@ note?: string,
 /**
  * The record the approval rests on, for a rule that asks for evidence (P-17).
  */
-evidence?: ApprovalEvidence, } | { "type": "revert_approve", 
+evidence?: ApprovalEvidence, } | { "type": "effect_approve_many", 
+/**
+ * The space.
+ */
+space: string, 
+/**
+ * The proposals' entry ids, distinct. With `remember`, a proposal the remembered rule lets through is approved by the `policy.set`; at most 32 entries are signed at once.
+ */
+proposals: Array<string>, 
+/**
+ * Also remember each approval as an `always` rule.
+ */
+remember?: boolean, 
+/**
+ * The approvals lapse at this time (a future HAN Time).
+ */
+expires_at?: string, } | { "type": "revert_approve", 
 /**
  * The space.
  */
@@ -760,7 +776,51 @@ hold_id: string, } | { "type": "pay_hold_get",
 /**
  * The hold.
  */
-hold_id: string, } | { "type": "pay_balance" };
+hold_id: string, } | { "type": "pay_balance" } | { "type": "card_publish", 
+/**
+ * The agent's name: what a request's `agent` names (`[A-Za-z0-9_.-]{0,64}`; empty for the front door).
+ */
+name: string, 
+/**
+ * A line for people, 1 to 128 bytes.
+ */
+title: string, 
+/**
+ * What it does: at most 16 distinct `[a-z0-9][a-z0-9._+#-]{0,31}`.
+ */
+skills: Array<string>, 
+/**
+ * `private`, `contacts`, `group` or `public`.
+ */
+visibility: string, 
+/**
+ * What it costs, if the card says.
+ */
+pricing?: CardPricing, } | { "type": "card_remove", 
+/**
+ * The agent's name.
+ */
+name: string, } | { "type": "cards_list" } | { "type": "cards_search", 
+/**
+ * Words; the empty query matches every card.
+ */
+query: string, 
+/**
+ * The page size (at most 100; 20 when absent).
+ */
+limit?: number, 
+/**
+ * The `next` of the page before.
+ */
+cursor?: string, } | { "type": "cards_of", 
+/**
+ * The node.
+ */
+peer: CardsPeer, } | { "type": "directory_set", 
+/**
+ * The directory's node, or `None` for no directory.
+ */
+directory?: CardsPeer, };
 
 export type CallResult = { "type": "receipt", 
 /**
@@ -878,7 +938,35 @@ receipt: ReceiptInfo, } | { "type": "balance",
 /**
  * The balance.
  */
-balance: BalanceInfo, } | { "type": "done" };
+balance: BalanceInfo, } | { "type": "entries", 
+/**
+ * The entries' answers.
+ */
+entries: Array<CallResult>, } | { "type": "card", 
+/**
+ * The card.
+ */
+card: CardRow, 
+/**
+ * The directory's part, when the card is or was public and a directory is set.
+ */
+directory?: DirectoryNote, } | { "type": "own_cards", 
+/**
+ * The cards, by name.
+ */
+cards: Array<CardRow>, 
+/**
+ * The directory, if one is set.
+ */
+directory?: CardsPeer, } | { "type": "cards", 
+/**
+ * The cards, in key order (node, then name).
+ */
+cards: Array<CardRow>, 
+/**
+ * The cursor of the next page, when there is one.
+ */
+next?: string, } | { "type": "done" };
 
 export type Filter = { 
 /**
@@ -2965,7 +3053,12 @@ spend_micros_per_day: number,
 /**
  * Requests accepted per minute from one peer at this level; 0 is none.
  */
-requests_per_minute: number, };
+requests_per_minute: number, 
+/**
+ * Questions the front door may put to the person per day about one peer's requests (`TalkAsk`); at `public`,
+ * of all unknown peers together. 0 is none.
+ */
+asks_per_day: number, };
 
 export type ContactRow = { 
 /**
@@ -3002,7 +3095,13 @@ contacts: Array<ContactRow>,
 /**
  * The level a contact made by an invite starts at.
  */
-invite_level: string, };
+invite_level: string, 
+/**
+ * The node ids of the devices of fellow members: people and agents holding an owner or member role in a
+ * space where the person does too. They are at `group` at least (a contact at a level that allows less is
+ * raised to it; `blocked` stays blocked), so their requests may start work here on their own.
+ */
+fellows: Array<string>, };
 
 export type TalkState = "held" | "runnable" | "declined" | "reply" | "ask";
 
@@ -3216,3 +3315,77 @@ held_micros: number,
  * What a new hold may reserve: `balance - held`.
  */
 available_micros: number, };
+
+export type CardPricing = { 
+/**
+ * `free` (no price), `quoted` (per request, by quote; a price is a starting point) or `fixed` (a price
+ * per request).
+ */
+model: string, 
+/**
+ * The price in millionths of `currency`; absent for `free`, required for `fixed`.
+ */
+price_micros?: number, 
+/**
+ * An ISO 4217 code such as `USD`, present exactly when `price_micros` is.
+ */
+currency?: string, };
+
+export type CardRow = { 
+/**
+ * The person, `@name:server`: the card's claim (the node signs it; the person's profile vouches for the
+ * node).
+ */
+owner: string, 
+/**
+ * The node that serves the agent and signed the card.
+ */
+node: string, 
+/**
+ * The agent's name: the `agent` of a `TalkSend` to `node`; empty for the person's front door.
+ */
+name: string, 
+/**
+ * A line for people.
+ */
+title: string, 
+/**
+ * What it does.
+ */
+skills: Array<string>, 
+/**
+ * Who may see it: `private`, `contacts`, `group` or `public`.
+ */
+visibility: string, 
+/**
+ * What it costs, when the card says.
+ */
+pricing?: CardPricing, 
+/**
+ * When its owner last changed it, a HAN Time.
+ */
+updated: string, 
+/**
+ * The signed card as it travels (canonical JSON), for whoever wants to check it again.
+ */
+signed: string, };
+
+export type CardsPeer = { 
+/**
+ * Its node id.
+ */
+node: string, 
+/**
+ * Direct addresses, when the network cannot find it by its id alone.
+ */
+addrs: Array<string>, 
+/**
+ * Relay URLs, likewise.
+ */
+relays: Array<string>, };
+
+export type DirectoryNote = { "outcome": "listed" } | { "outcome": "unlisted" } | { "outcome": "failed", 
+/**
+ * Why.
+ */
+error: string, };

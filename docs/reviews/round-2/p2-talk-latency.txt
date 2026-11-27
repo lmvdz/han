@@ -1,0 +1,92 @@
+   Compiling han-node v0.1.0 (H:\HAN\wt-goal\crates\han-node)
+    Finished `release` profile [optimized] target(s) in 2m 44s
+     Running tests\talk_latency.rs (target-s3\release\deps\talk_latency-3a3c9c2860c11000.exe)
+
+running 2 tests
+test a_request_reaches_its_recipient_in_memory_with_p95_under_500_ms ... mem sample 0: 0.36 ms
+mem sample 1: 0.12 ms
+mem sample 2: 0.10 ms
+mem sample 3: 0.09 ms
+mem sample 4: 0.12 ms
+mem sample 5: 0.12 ms
+mem sample 6: 0.10 ms
+mem sample 7: 0.12 ms
+mem sample 8: 0.14 ms
+mem sample 9: 0.13 ms
+mem sample 10: 0.12 ms
+mem sample 11: 0.12 ms
+mem sample 12: 0.14 ms
+mem sample 13: 0.15 ms
+mem sample 14: 0.14 ms
+mem sample 15: 0.14 ms
+mem sample 16: 0.13 ms
+mem sample 17: 0.15 ms
+mem sample 18: 0.15 ms
+mem sample 19: 0.15 ms
+mem sample 20: 0.20 ms
+mem sample 21: 0.19 ms
+mem sample 22: 0.19 ms
+mem sample 23: 0.17 ms
+mem sample 24: 0.18 ms
+mem sample 25: 0.19 ms
+mem sample 26: 0.22 ms
+mem sample 27: 0.20 ms
+mem sample 28: 0.20 ms
+mem sample 29: 0.22 ms
+mem sample 30: 0.20 ms
+mem sample 31: 0.22 ms
+mem sample 32: 0.24 ms
+mem sample 33: 0.25 ms
+mem sample 34: 0.19 ms
+mem sample 35: 0.18 ms
+mem sample 36: 0.18 ms
+mem sample 37: 0.19 ms
+mem sample 38: 0.23 ms
+mem sample 39: 0.19 ms
+mem: 40 samples, p50 0.17 ms, p95 0.24 ms, max 0.36 ms
+ok
+test a_request_reaches_its_recipient_over_iroh_on_localhost_with_p95_under_500_ms ... iroh sample 0: 4.78 ms
+iroh sample 1: 0.82 ms
+iroh sample 2: 0.29 ms
+iroh sample 3: 0.18 ms
+iroh sample 4: 0.15 ms
+iroh sample 5: 0.15 ms
+iroh sample 6: 0.13 ms
+iroh sample 7: 0.14 ms
+iroh sample 8: 0.16 ms
+iroh sample 9: 0.14 ms
+iroh sample 10: 0.13 ms
+iroh sample 11: 0.13 ms
+iroh sample 12: 0.12 ms
+iroh sample 13: 0.19 ms
+iroh sample 14: 0.22 ms
+iroh sample 15: 0.18 ms
+iroh sample 16: 0.34 ms
+iroh sample 17: 0.22 ms
+iroh sample 18: 0.19 ms
+iroh sample 19: 0.16 ms
+iroh sample 20: 0.19 ms
+iroh sample 21: 0.18 ms
+iroh sample 22: 0.16 ms
+iroh sample 23: 0.18 ms
+iroh sample 24: 0.19 ms
+iroh sample 25: 0.24 ms
+iroh sample 26: 0.19 ms
+iroh sample 27: 0.15 ms
+iroh sample 28: 0.21 ms
+iroh sample 29: 0.15 ms
+iroh sample 30: 0.16 ms
+iroh sample 31: 0.18 ms
+iroh sample 32: 0.29 ms
+iroh sample 33: 0.18 ms
+iroh sample 34: 0.14 ms
+iroh sample 35: 0.20 ms
+iroh sample 36: 0.20 ms
+iroh sample 37: 0.22 ms
+iroh sample 38: 0.16 ms
+iroh sample 39: 0.14 ms
+iroh: 40 samples, p50 0.18 ms, p95 0.34 ms, max 4.78 ms
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+

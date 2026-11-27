@@ -31,6 +31,8 @@ pub struct World {
     pub net: MemNetwork,
     /// The nodes' `han-talk/1` side: the same node ids on a network of their own.
     pub talk_net: MemNetwork,
+    /// The nodes' `han-cards/1` side, likewise; a directory a test runs joins it.
+    pub cards_net: MemNetwork,
     pub clock: Arc<TestClock>,
     pub home: Arc<Home>,
     pub keys: Arc<StaticKeys>,
@@ -107,6 +109,7 @@ impl World {
             fetcher,
             net,
             talk_net: MemNetwork::default(),
+            cards_net: MemNetwork::default(),
             clock,
             home,
             keys,
@@ -169,6 +172,7 @@ impl World {
             server_keys: self.keys.clone(),
             supervisor,
             talk: Some(MemTransport::new(&self.talk_net, &pubkey(n))),
+            cards: Some(MemTransport::new(&self.cards_net, &pubkey(n))),
         })
         .unwrap()
     }

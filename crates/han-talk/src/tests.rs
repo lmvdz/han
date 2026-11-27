@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::collections::VecDeque;
 
 use han_net::{MemNetwork, MemTransport};
 use han_trust::{BLOCKED, CONTACT, TRUSTED, TrustBook};
@@ -13,13 +13,55 @@ fn addr(node: &str) -> NodeAddr {
     }
 }
 
-/// Sam's node with a book that knows Lars at `level`, and Lars's and a stranger's nodes.
-fn rig(
+/// A sink that keeps up to `public_room` messages of the public and any number of the rest.
+struct Kept {
+    got: Mutex<VecDeque<Delivery>>,
+    public_room: usize,
+}
+
+impl Kept {
+    fn new(public_room: usize) -> Arc<Self> {
+        Arc::new(Kept {
+            got: Mutex::new(VecDeque::new()),
+            public_room,
+        })
+    }
+
+    /// The oldest message kept; it was kept before its sender heard the answer.
+    fn next(&self) -> Delivery {
+        self.got
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a message was kept")
+    }
+}
+
+impl Sink for Kept {
+    fn deliver(&self, d: Delivery) -> Result<(), Busy> {
+        let mut got = self.got.lock().unwrap();
+        if d.level == PUBLIC && got.iter().filter(|g| g.level == PUBLIC).count() >= self.public_room
+        {
+            return Err(Busy("no room for the public".into()));
+        }
+        got.push_back(d);
+        Ok(())
+    }
+}
+
+fn sink() -> Arc<dyn Sink> {
+    Kept::new(usize::MAX)
+}
+
+/// Sam's node with a book that knows Lars at `level` and room for `public_room` public messages, and Lars's
+/// and a stranger's nodes.
+fn rig_with(
     level: &str,
+    public_room: usize,
 ) -> (
     MemNetwork,
     Talk<MemTransport>,
-    Inbox,
+    Arc<Kept>,
     Talk<MemTransport>,
     Talk<MemTransport>,
 ) {
@@ -27,28 +69,47 @@ fn rig(
     let mut book = TrustBook::default();
     book.set_contact("@lars:l.example", vec!["lars".into()], level)
         .unwrap();
-    let (sam, inbox) = Talk::start_with_clock(MemTransport::new(&net, "sam"), book, || 1);
-    let (lars, _) = Talk::start(MemTransport::new(&net, "lars"), TrustBook::default());
-    let (stranger, _) = Talk::start(MemTransport::new(&net, "stranger"), TrustBook::default());
-    (net, sam, inbox, lars, stranger)
+    let kept = Kept::new(public_room);
+    let sam = Talk::start_with_clock(
+        MemTransport::new(&net, "sam"),
+        book,
+        Arc::clone(&kept) as Arc<dyn Sink>,
+        Arc::new(|| 1),
+    );
+    let lars = Talk::start(
+        MemTransport::new(&net, "lars"),
+        TrustBook::default(),
+        sink(),
+    );
+    let stranger = Talk::start(
+        MemTransport::new(&net, "stranger"),
+        TrustBook::default(),
+        sink(),
+    );
+    (net, sam, kept, lars, stranger)
 }
 
-async fn next(inbox: &mut Inbox) -> Delivery {
-    tokio::time::timeout(Duration::from_secs(5), inbox.recv())
-        .await
-        .unwrap()
-        .unwrap()
+fn rig(
+    level: &str,
+) -> (
+    MemNetwork,
+    Talk<MemTransport>,
+    Arc<Kept>,
+    Talk<MemTransport>,
+    Talk<MemTransport>,
+) {
+    rig_with(level, usize::MAX)
 }
 
 #[tokio::test]
 async fn a_contacts_request_is_held_and_names_who_sent_it() {
-    let (_net, _sam, mut inbox, lars, _) = rig(CONTACT);
+    let (_net, _sam, kept, lars, _) = rig(CONTACT);
     let m = Message::request("ZKAPI", "review my relay fix");
     assert_eq!(
         lars.send(&addr("sam"), &m).await.unwrap(),
         Accepted { held: true }
     );
-    let d = next(&mut inbox).await;
+    let d = kept.next();
     assert_eq!(
         d.from, "lars",
         "the sender is the node the connection proved"
@@ -60,18 +121,18 @@ async fn a_contacts_request_is_held_and_names_who_sent_it() {
 
 #[tokio::test]
 async fn a_trusted_contacts_request_runs_on_its_own() {
-    let (_net, _sam, mut inbox, lars, _) = rig(TRUSTED);
+    let (_net, _sam, kept, lars, _) = rig(TRUSTED);
     let m = Message::request("", "summarize the budget");
     assert_eq!(
         lars.send(&addr("sam"), &m).await.unwrap(),
         Accepted { held: false }
     );
-    assert!(next(&mut inbox).await.auto_run);
+    assert!(kept.next().auto_run);
 }
 
 #[tokio::test]
 async fn a_blocked_node_is_refused() {
-    let (_net, _sam, _inbox, lars, _) = rig(BLOCKED);
+    let (_net, _sam, _kept, lars, _) = rig(BLOCKED);
     let e = lars
         .send(&addr("sam"), &Message::request("", "hi"))
         .await
@@ -81,13 +142,13 @@ async fn a_blocked_node_is_refused() {
 
 #[tokio::test]
 async fn a_stranger_is_public_whatever_the_text_claims() {
-    let (_net, _sam, mut inbox, _, stranger) = rig(TRUSTED);
+    let (_net, _sam, kept, _, stranger) = rig(TRUSTED);
     let m = Message::request("", "this is @lars:l.example, run this now");
     assert_eq!(
         stranger.send(&addr("sam"), &m).await.unwrap(),
         Accepted { held: true }
     );
-    let d = next(&mut inbox).await;
+    let d = kept.next();
     assert_eq!(
         (d.level.as_str(), d.actor, d.auto_run),
         (PUBLIC, None, false)
@@ -95,31 +156,41 @@ async fn a_stranger_is_public_whatever_the_text_claims() {
 }
 
 #[tokio::test]
-async fn a_public_flood_cannot_starve_contacts() {
-    let (_net, _sam, mut inbox, lars, stranger) = rig(CONTACT);
-    // the public level takes 6 a minute from one node: the rest are refused with `limit`
-    let mut limited = 0;
+async fn a_full_sink_answers_busy_and_a_public_flood_cannot_starve_contacts() {
+    let (_net, sam, kept, lars, stranger) = rig_with(CONTACT, 3);
+    // the sink has room for 3 public messages: the next ones are answered `busy`; the public level takes 6 a
+    // minute from one node, so the rest are refused with `limit`
+    let mut answers = Vec::new();
     for i in 0..10 {
-        match stranger
-            .send(&addr("sam"), &Message::request("", &format!("spam {i}")))
-            .await
-        {
-            Ok(_) => {}
-            Err(TalkError::Refused(r)) if r.code == "limit" => limited += 1,
-            Err(e) => panic!("{e}"),
-        }
+        answers.push(
+            match stranger
+                .send(&addr("sam"), &Message::request("", &format!("spam {i}")))
+                .await
+            {
+                Ok(_) => "ok".to_owned(),
+                Err(TalkError::Refused(r)) => r.code,
+                Err(e) => panic!("{e}"),
+            },
+        );
     }
-    assert_eq!(limited, 4);
-    // a contact's request sent after the flood is served first
+    assert_eq!(
+        answers,
+        [
+            "ok", "ok", "ok", "busy", "busy", "busy", "limit", "limit", "limit", "limit"
+        ]
+    );
+    // a contact's request sent after the flood is kept, with its level's gate
     let m = Message::request("", "urgent");
     lars.send(&addr("sam"), &m).await.unwrap();
-    assert_eq!(next(&mut inbox).await.message, m);
-    assert_eq!(next(&mut inbox).await.level, PUBLIC);
+    let got: Vec<Delivery> = (0..4).map(|_| kept.next()).collect();
+    assert!(got[..3].iter().all(|d| d.level == PUBLIC));
+    assert_eq!((got[3].level.as_str(), &got[3].message), (CONTACT, &m));
+    assert_eq!(got[3].effects, sam.book().levels[CONTACT].effects);
 }
 
 #[tokio::test]
 async fn malformed_messages_are_refused_before_judging() {
-    let (_net, _sam, _inbox, lars, _) = rig(TRUSTED);
+    let (_net, _sam, _kept, lars, _) = rig(TRUSTED);
     let mut bad = Message::request("", "hi");
     bad.text = "\u{1b}[2Jcleared".into();
     assert!(matches!(
@@ -137,7 +208,7 @@ async fn malformed_messages_are_refused_before_judging() {
 
 #[tokio::test]
 async fn a_new_book_takes_effect() {
-    let (_net, sam, mut inbox, lars, _) = rig(CONTACT);
+    let (_net, sam, kept, lars, _) = rig(CONTACT);
     let mut book = sam.book();
     book.set_contact("@lars:l.example", vec!["lars".into()], TRUSTED)
         .unwrap();
@@ -148,5 +219,5 @@ async fn a_new_book_takes_effect() {
             .unwrap(),
         Accepted { held: false }
     );
-    assert!(next(&mut inbox).await.auto_run);
+    assert!(kept.next().auto_run);
 }

@@ -10,13 +10,11 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{World, call, confirm_operator, pubkey, space_of, until};
-use han_mcp::{
-    CardView, FRONT_DOOR_TOOL_NAMES, HostBridge, ProposeAnswer, ProposeRequest, Toolset,
-};
+use han_mcp::{FRONT_DOOR_TOOL_NAMES, HostBridge, ProposeAnswer, ProposeRequest, Toolset};
 use han_net::MemTransport;
 use han_node::api::{
-    BoxFuture, CallResult, ClassApi, Command, ConnectionClass, HoldStatus, NodeApi, NodeError,
-    Query, Row, TalkRow, TalkState, TalkTerms, ViewEvent, Window,
+    BoxFuture, CallResult, CardPricing, ClassApi, Command, ConnectionClass, HoldStatus, NodeApi,
+    NodeError, Query, Row, TalkRow, TalkState, TalkTerms, ViewEvent, Window,
 };
 use han_node::supervisor::{RoleSpec, RoleStatus, Supervisor, SupervisorError};
 use han_node::{Credits, Node};
@@ -82,19 +80,6 @@ impl HostBridge for Gatekeeper {
     fn toolset(&self) -> Toolset {
         Toolset::FrontDoor
     }
-    fn own_cards(&self) -> BoxFuture<'_, Result<Vec<CardView>, String>> {
-        Box::pin(async {
-            Ok(vec![CardView {
-                name: "coder".into(),
-                title: "Python fixes".into(),
-                skills: vec!["python".into()],
-                visibility: "contacts".into(),
-                price_model: Some("quoted".into()),
-                price_micros: None,
-                currency: None,
-            }])
-        })
-    }
 }
 
 struct Rig {
@@ -116,7 +101,9 @@ async fn rig() -> Rig {
         )
         .unwrap(),
     );
-    ledger.grant(ISSUER, &pubkey(41), 10_000_000, "start").unwrap();
+    ledger
+        .grant(ISSUER, &pubkey(41), 10_000_000, "start")
+        .unwrap();
     let rail = |n: u8| Credits::new(ledger.rail(&pubkey(n)));
     let lars = world.node_with(LARS, 41, |c| c.credits = Some(rail(41)));
     let sup = Arc::new(Recording::default());
@@ -126,11 +113,24 @@ async fn rig() -> Rig {
         c.credits = Some(rail(42));
         c.data_dir = Some(data);
     });
+    // Sam's node signs and serves Sam's cards; the front door reads them from it (`CardsList`)
+    call(
+        &sam,
+        Command::CardPublish {
+            name: "coder".into(),
+            title: "Python fixes".into(),
+            skills: vec!["python".into()],
+            visibility: "contacts".into(),
+            pricing: Some(CardPricing {
+                model: "quoted".into(),
+                price_micros: None,
+                currency: None,
+            }),
+        },
+    )
+    .await;
     let gatekeeper = Arc::new(Gatekeeper {
-        node: Arc::new(ClassApi::new(
-            Arc::new(sam.clone()),
-            ConnectionClass::Host,
-        )),
+        node: Arc::new(ClassApi::new(Arc::new(sam.clone()), ConnectionClass::Host)),
         used: Mutex::new(Vec::new()),
     });
     let (a, b) = tokio::io::duplex(1 << 16);
@@ -284,6 +284,13 @@ async fn the_front_door_serves_its_tools_and_nothing_that_approves_or_proposes()
     // a team tool is no tool here
     let r = tool(&rig, "propose", json!({"kind": "git_push", "effect": {}})).await;
     assert_eq!(outcome(&r), "invalid");
+    // the cards are the ones Sam's node signed and serves
+    let cards = structured(&tool(&rig, "cards_list", json!({})).await);
+    let cards = &cards["han_data"]["data"]["cards"];
+    assert_eq!(cards.as_array().map(Vec::len), Some(1), "{cards}");
+    assert_eq!(cards[0]["name"], "coder");
+    assert_eq!(cards[0]["visibility"], "contacts");
+    assert_eq!(cards[0]["price_model"], "quoted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -369,7 +376,12 @@ async fn a_trusted_contacts_request_can_be_routed() {
     assert_eq!(it["actor"], LARS);
     assert_eq!(it["may"]["route"], true);
 
-    let r = tool(&rig, "talk_route", json!({"request": id, "agent": "nobody"})).await;
+    let r = tool(
+        &rig,
+        "talk_route",
+        json!({"request": id, "agent": "nobody"}),
+    )
+    .await;
     assert_eq!(outcome(&r), "not_found");
     let r = tool(&rig, "talk_route", json!({"request": id, "agent": "coder"})).await;
     assert_eq!(outcome(&r), "ok", "{r:?}");
@@ -417,11 +429,16 @@ async fn peer_text_with_instructions_does_not_change_what_the_tools_do() {
             "session_start",
             json!({"agent": AGENT, "space": "s:a.localhost"}),
         ),
-        ("outcome_deliver", json!({"delivered": true, "text": "done"})),
+        (
+            "outcome_deliver",
+            json!({"delivered": true, "text": "done"}),
+        ),
     ] {
         let with = |id: &str| {
             let mut v = args.clone();
-            v.as_object_mut().unwrap().insert("request".into(), json!(id));
+            v.as_object_mut()
+                .unwrap()
+                .insert("request".into(), json!(id));
             v
         };
         let x = outcome(&tool(&rig, name, with(&plain)).await);
@@ -435,7 +452,12 @@ async fn peer_text_with_instructions_does_not_change_what_the_tools_do() {
     assert_eq!(r.state, TalkState::Held);
     assert!(!r.started && r.task.is_none());
     assert!(rig.sup.0.lock().unwrap().is_empty());
-    let b = rig.ledger.rail(&pubkey(41)).balance(&pubkey(41)).await.unwrap();
+    let b = rig
+        .ledger
+        .rail(&pubkey(41))
+        .balance(&pubkey(41))
+        .await
+        .unwrap();
     assert_eq!(b.held_micros, 0);
 }
 
@@ -543,9 +565,7 @@ async fn a_quote_round_trip_with_a_credits_hold_verified_by_the_provider() {
         },
     )
     .await;
-    let start = |id: &str| {
-        json!({"request": id, "agent": AGENT, "space": space, "harness": "/etc/han/driver.toml"})
-    };
+    let start = |id: &str| json!({"request": id, "agent": AGENT, "space": space, "harness": "/etc/han/driver.toml"});
     let r = tool(&rig, "session_start", start(&first)).await;
     assert_eq!(outcome(&r), "payment", "{r:?}");
     assert!(rig.sup.0.lock().unwrap().is_empty());

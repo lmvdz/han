@@ -9,6 +9,7 @@ import {
   actionsFor,
   approvalPlan,
   assertionJson,
+  awaitSpace,
   b64uDecode,
   b64uEncode,
   buildTimeline,
@@ -98,6 +99,11 @@ test("the composer names a contact, an agent and the text", () => {
   assert.ok(parseComposer("@sam", contacts).error);
   const dup = [{ actor: "@sam:b.example" }, { actor: "@sam:c.example" }];
   assert.match(parseComposer("@sam hi", dup).error, /ambiguous/);
+  const node = "a".repeat(42) + "A";
+  assert.deepEqual(parseComposer(`node:${node}  hello `, []), {
+    cmd: { type: "talk_send", to: node, text: "hello" },
+  });
+  assert.match(parseComposer(`node:${"a".repeat(43)} hello`, []).error, /invalid HAN node id/);
 });
 
 test("prices are exact", () => {
@@ -258,10 +264,46 @@ test("every element the page script names is in the page, Join and the Agents dr
   }
 });
 
+test("an agent's profile still on its way is waited for, with progress, within a bound", async () => {
+  const space = "profile:@exec:h.example";
+  const pending = { code: "unavailable", message: "not yet", pending: { what: "space", space } };
+  // the node answers `pending` twice, then the records are there; each answer takes 30 s of the clock
+  let t = 0;
+  let left = 2;
+  const sent = [];
+  const call = async (cmd) => {
+    sent.push(cmd);
+    t += 30_000;
+    if (left-- > 0) throw pending;
+    return { type: "space", space };
+  };
+  const told = [];
+  const ok = await awaitSpace(call, space, 300_000, (ms) => told.push(ms), () => t);
+  assert.deepEqual(ok, { type: "space", space });
+  assert.deepEqual(told, [30_000, 60_000]);
+  assert.deepEqual(
+    sent.map((c) => [c.type, c.timeout_ms]),
+    [["space_await", 300_000], ["space_await", 270_000], ["space_await", 240_000]],
+  );
+  // past the bound, the node's last answer is what the person sees
+  t = 0;
+  left = Infinity;
+  await assert.rejects(awaitSpace(call, space, 60_000, () => {}, () => t), (e) => e === pending);
+  // another error is not waited out
+  const denied = { code: "denied", message: "no" };
+  await assert.rejects(
+    awaitSpace(async () => { throw denied; }, space, 60_000),
+    (e) => e === denied,
+  );
+  // pending on another space is not this one
+  const other = { ...pending, pending: { what: "space", space: "profile:@x:h.example" } };
+  await assert.rejects(awaitSpace(async () => { throw other; }, space, 60_000), (e) => e === other);
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   try {
-    fn();
+    await fn();
     console.log(`ok   ${name}`);
   } catch (e) {
     failed++;

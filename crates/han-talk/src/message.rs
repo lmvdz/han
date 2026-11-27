@@ -1,7 +1,10 @@
 //! The frames of `han-talk/1`: one request frame and one answer frame per bidirectional stream.
 //!
-//! A frame is `han/1`'s (a 4-byte big-endian length, then UTF-8 JSON). Readers ignore members they don't know, so a
-//! later version may add members and still be understood (`v` says which version wrote it).
+//! A frame is `han/1`'s (a 4-byte big-endian length, then UTF-8 JSON); `v` says which version wrote it, and every
+//! frame of version 1 or later is read the same way (G5): the members this version defines are used and any other
+//! is ignored, so a later version may add members and still be understood by this one. A frame without `v`, or
+//! with `v` 0, is not a `han-talk` frame. A value this version does not define (a `kind` added later) can't be
+//! understood: the request is refused `invalid`, naming the version this node speaks, and nothing is delivered.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +78,38 @@ pub(crate) struct Answer {
     pub ok: Option<Accepted>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Refusal>,
+}
+
+/// Reads a request frame of any version from 1 on, as this version understands it.
+pub(crate) fn read_request(text: &str) -> Result<Envelope, Refusal> {
+    read(text)
+}
+
+/// Reads an answer frame of any version from 1 on, as this version understands it.
+pub(crate) fn read_answer(text: &str) -> Result<Answer, Refusal> {
+    read(text)
+}
+
+fn read<F: serde::de::DeserializeOwned>(text: &str) -> Result<F, Refusal> {
+    let frame: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| Refusal::new("invalid", "not a han-talk frame"))?;
+    let v = frame
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|v| *v >= 1)
+        .ok_or_else(|| Refusal::new("invalid", "v: a version from 1 on"))?;
+    serde_json::from_value(frame).map_err(|e| {
+        if v > u64::from(VERSION) {
+            Refusal::new(
+                "invalid",
+                format!(
+                    "a version {v} frame this node (han-talk version {VERSION}) can't read: {e}"
+                ),
+            )
+        } else {
+            Refusal::new("invalid", format!("not a han-talk frame: {e}"))
+        }
+    })
 }
 
 /// What the receiver did with a message it took.

@@ -9,17 +9,19 @@
 //! * [`ViewMirror`] applies those events: a snapshot plus every later diff equals a fresh read.
 
 mod bindings;
+mod cards;
 mod command;
 mod error;
 mod items;
+mod pay;
 mod preset;
 mod query;
 mod rows;
-mod pay;
 mod stream;
 mod talk;
 
 pub use bindings::typescript;
+pub use cards::{CardPricing, CardRow, CardsPeer, DirectoryNote};
 pub use command::{
     ApprovalEvidence, CallResult, Command, CommandClass, ConnectionClass, EvidenceRef, HomeRef,
 };
@@ -31,6 +33,7 @@ pub use items::{
     ItemRow, MessageRole, RecordRow, Span, ToolKind, ToolLocation, ToolStatus, ToolText,
     TurnDriver, masked_spans,
 };
+pub use pay::{BalanceInfo, HoldInfo, HoldStatus, ReceiptInfo};
 pub use preset::trusted_team_policy;
 pub use query::{
     Facets, Filter, Group, MAX_LIMIT, MAX_SESSION_LIMIT, MAX_TIMELINE_LIMIT, Query, Scope,
@@ -47,7 +50,6 @@ pub use rows::{
     TrustedSetup, ViewEvent, ViewMirror, WhoRow,
 };
 pub use stream::{BoxFuture, ClassApi, MAX_BACKLOG, NodeApi, PasskeyUnlock, ViewSink, ViewStream};
-pub use pay::{BalanceInfo, HoldInfo, HoldStatus, ReceiptInfo};
 pub use talk::{
     ContactRow, TalkDroppedRow, TalkRow, TalkState, TalkTerms, TrustBookInfo, TrustEffects,
     TrustLevel,

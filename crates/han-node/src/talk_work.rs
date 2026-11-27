@@ -39,10 +39,10 @@ impl<T: Transport> Node<T> {
                 inner.cfg.actor
             )));
         }
-        let item = inner.engine().talk_change(|t| t.claim_work(&id))?;
+        let item = inner.talk_change(|t| t.claim_work(&id))?;
         let result = self.work_claimed(&item, space, agent, repo, harness).await;
         let started = result.is_ok();
-        inner.engine().talk_change(|t| t.work_done(&id, started));
+        inner.talk_change(|t| t.work_done(&id, started));
         result
     }
 
@@ -68,11 +68,11 @@ impl<T: Transport> Node<T> {
                     .await?;
                 match created {
                     CallResult::Receipt { id: task, .. } => {
-                        self.inner.engine().talk_change(|t| t.work_task(&id, &task));
+                        self.inner.talk_change(|t| t.work_task(&id, &task));
                         task
                     }
                     CallResult::Queued { id: task, .. } => {
-                        self.inner.engine().talk_change(|t| t.work_task(&id, &task));
+                        self.inner.talk_change(|t| t.work_task(&id, &task));
                         return Err(NodeError::unavailable(format!(
                             "the space's home has not taken task {task} yet: start the work again once it has"
                         )));
@@ -111,7 +111,9 @@ fn work_ask(item: &TalkItem) -> String {
             "Accepted terms: {} micros of {}{}; done when: {}\n",
             t.price_micros,
             t.currency,
-            t.due.map(|d| format!(", due at {d} (epoch seconds)")).unwrap_or_default(),
+            t.due
+                .map(|d| format!(", due at {d} (epoch seconds)"))
+                .unwrap_or_default(),
             t.criteria
         ));
     }

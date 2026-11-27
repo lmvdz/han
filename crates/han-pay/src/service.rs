@@ -14,7 +14,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::PayError;
 use crate::ledger::{CreditsLedger, HoldRequest};
-use crate::wire::{Answer, Envelope, Reply, Request};
+use crate::wire::{Answer, Reply, Request, read_request};
 
 /// Callers whose rate windows are kept before stale ones are dropped.
 const MAX_RATE_ENTRIES: usize = 65_536;
@@ -170,8 +170,7 @@ async fn serve_conn<C: Connection>(conn: C, slot: Slot) {
 
 async fn handle(shared: &Arc<Shared>, peer: &str, text: &str) -> Result<Reply, PayError> {
     admit(shared, peer)?;
-    let env: Envelope = serde_json::from_str(text)
-        .map_err(|e| PayError::invalid(format!("not a han-pay request: {e}")))?;
+    let env = read_request(text)?;
     let ledger = Arc::clone(&shared.ledger);
     let caller = peer.to_owned();
     tokio::task::spawn_blocking(move || run(&ledger, &caller, env.request))

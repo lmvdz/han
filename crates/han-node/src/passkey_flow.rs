@@ -32,6 +32,8 @@ use han_seq::build::{EntrySpec, sign_entry};
 pub(super) enum Waiting {
     /// An entry, built and unsigned.
     Entry(Box<WaitingEntry>),
+    /// Several entries one assertion signs (G4), built and unsigned.
+    Batch(Box<WaitingBatch>),
     /// A face unlock, with its challenge.
     Unlock([u8; 32]),
 }
@@ -46,6 +48,49 @@ pub(super) struct WaitingEntry {
     subject: Option<(String, String)>,
     /// A new passkey's own `(publicKey, rpId)`, when it proves itself (the profile has no valid passkey).
     new_key: Option<(String, String)>,
+}
+
+/// Entries of one space that wait for one assertion over all of them (G4, `presence.batch`).
+pub(super) struct WaitingBatch {
+    space: String,
+    /// Each entry minus `sig`, its body without `presence`, and its content, in sending order.
+    entries: Vec<(Value, Option<Value>)>,
+    /// The approvals' proposals and plan digests, checked again before anything is signed.
+    subjects: Vec<(String, String)>,
+    /// The policy a `policy.set` among them was built on, checked again before anything is signed.
+    policy: Option<han_core::policy::PolicyDoc>,
+}
+
+/// What a batch of entries asks besides the entries (see [`Node::passkey_begin_batch`]).
+pub(super) struct BatchAsk {
+    /// What the person confirms, in words.
+    pub summary: String,
+    /// The approvals' proposals and plan digests.
+    pub subjects: Vec<(String, String)>,
+    /// The policy a `policy.set` among the entries replaces.
+    pub policy: Option<han_core::policy::PolicyDoc>,
+}
+
+/// The batch (G4) of `templates` signed by the passkey `key_id`: their own challenges, base64url and ascending,
+/// and the challenge of the list, which the one assertion signs.
+fn batch_of(
+    templates: &[(Value, Option<Value>)],
+    key_id: &str,
+) -> Result<(Vec<String>, [u8; 32]), NodeError> {
+    let mut batch = Vec::with_capacity(templates.len());
+    for (t, _) in templates {
+        let c = challenge_for(t, key_id).map_err(|e| NodeError::invalid(e.to_string()))?;
+        batch.push(base64url::encode(&c));
+    }
+    batch.sort();
+    batch.dedup();
+    if batch.len() != templates.len() {
+        return Err(NodeError::invalid(
+            "two entries of the batch are the same entry",
+        ));
+    }
+    let challenge = han_core::policy::presence::batch_challenge(&batch);
+    Ok((batch, challenge))
 }
 
 /// The store of what waits, one per node.
@@ -111,18 +156,6 @@ fn retry_read(e: &han_net::NetError) -> bool {
     !matches!(e, han_net::NetError::Remote(_))
 }
 
-#[cfg(test)]
-mod retry_tests {
-    use super::retry_read;
-    use han_net::NetError;
-
-    #[test]
-    fn a_closed_link_is_read_again_and_the_homes_refusal_is_not() {
-        assert!(retry_read(&NetError::Closed("no reply".into())));
-        assert!(!retry_read(&NetError::Remote(han_seq::WireError::denied("no"))));
-    }
-}
-
 /// What a passkey request asks, besides the entry.
 pub(super) struct Ask {
     /// What the person confirms, in words.
@@ -168,7 +201,7 @@ impl<T: Transport> Node<T> {
             )));
         };
         let seen = inner
-            .engine()
+            .ledger
             .head(space)
             .ok_or_else(|| NodeError::not_found(format!("space {space} is not followed")))?;
         let (mut template, content) = sign_entry(
@@ -222,16 +255,155 @@ impl<T: Transport> Node<T> {
         ))
     }
 
+    /// Builds several entries of `space` (`(kind, body, content)`, in sending order), keeps them, and answers what
+    /// the one passkey assertion over all of them must sign (G4): per passkey, the challenge of the batch of the
+    /// entries' own challenges with that passkey's key id.
+    pub(super) async fn passkey_begin_batch(
+        &self,
+        space: &str,
+        entries: Vec<(&str, Value, Option<Value>)>,
+        ask: BatchAsk,
+    ) -> Result<CallResult, NodeError> {
+        let inner = &self.inner;
+        let profile = self.own_profile().await?;
+        let Some(rp_id) = profile.passkeys.first().map(|p| p.rp_id.clone()) else {
+            return Err(NodeError::denied(format!(
+                "{APPROVAL_NOT_SIGNED}your profile holds no passkey: add one from a face (PasskeyAdd)"
+            )));
+        };
+        let seen = inner
+            .ledger
+            .head(space)
+            .ok_or_else(|| NodeError::not_found(format!("space {space} is not followed")))?;
+        let mut templates = Vec::with_capacity(entries.len());
+        for (kind, body, content) in entries {
+            let (mut template, content) = sign_entry(
+                EntrySpec {
+                    space: space.to_owned(),
+                    kind: kind.to_owned(),
+                    author: inner.cfg.actor.clone(),
+                    key_id: inner.cfg.key_id.clone(),
+                    body,
+                    content,
+                    refs: vec![],
+                    seen,
+                    time_secs: inner.now_secs(),
+                },
+                &inner.key,
+            )
+            .map_err(|e| NodeError::invalid(e.to_string()))?;
+            if let Value::Object(m) = &mut template {
+                m.remove("sig");
+            }
+            templates.push((template, content));
+        }
+        let mut out = Vec::new();
+        for p in profile.passkeys.iter().filter(|p| p.rp_id == rp_id) {
+            let (_, c) = batch_of(&templates, &p.key_id)?;
+            out.push(PasskeyOption {
+                key_id: p.key_id.clone(),
+                credential_id: p.credential_id.clone(),
+                challenge: base64url::encode(&c),
+            });
+        }
+        let pending = random_id(26);
+        let BatchAsk {
+            summary,
+            subjects,
+            policy,
+        } = ask;
+        inner.passkeys.insert(
+            pending.clone(),
+            Waiting::Batch(Box::new(WaitingBatch {
+                space: space.to_owned(),
+                entries: templates,
+                subjects,
+                policy,
+            })),
+            inner.cfg.presence_timeout,
+        );
+        Err(NodeError::passkey_required(
+            format!("confirm with your passkey: {summary}"),
+            PasskeyRequest {
+                pending,
+                rp_id,
+                options: out,
+                summary,
+            },
+        ))
+    }
+
+    /// The `PresenceAnswer` of a batch (G4): checks the one assertion against the batch's challenge, embeds it
+    /// with the batch in every entry, signs them and sends them in order. Nothing is signed if a proposal or the
+    /// policy changed while the person confirmed; sending stops at the first entry refused.
+    async fn passkey_answer_batch(
+        &self,
+        a: PasskeyAssertion,
+        w: WaitingBatch,
+    ) -> Result<CallResult, NodeError> {
+        let inner = &self.inner;
+        let WaitingBatch {
+            space,
+            entries,
+            subjects,
+            policy,
+        } = w;
+        let profile = self.own_profile().await?;
+        let (batch, challenge) = batch_of(&entries, &a.key_id)?;
+        let mut presence = embed(&assertion(&a), &challenge, &profile.view, None)
+            .map_err(|e| NodeError::denied(format!("{APPROVAL_NOT_SIGNED}{e}")))?;
+        presence.batch = Some(batch);
+        for (proposal, digest) in &subjects {
+            let still = inner.engine().approval_subject(&space, proposal);
+            if !still.is_some_and(|n| n.open && &n.digest == digest) {
+                return Err(NodeError::conflict(format!(
+                    "the proposal {proposal} changed while you were confirming; nothing was signed"
+                )));
+            }
+        }
+        if policy.is_some() && inner.engine().policy_of(&space) != policy {
+            return Err(NodeError::conflict(
+                "the space's policy changed while you were confirming; nothing was signed",
+            ));
+        }
+        let presence =
+            han_core::json::to_value(&presence).map_err(|e| NodeError::invalid(e.to_string()))?;
+        let mut signed = Vec::with_capacity(entries.len());
+        for (mut template, content) in entries {
+            if let Value::Object(m) = &mut template
+                && let Some(Value::Object(body)) = m.get_mut("body")
+            {
+                body.insert("presence".into(), presence.clone());
+            }
+            let id = han_seq::build::entry_id(&template)
+                .map_err(|e| NodeError::invalid(e.to_string()))?;
+            let sig = inner.key.sign(format!("{ENTRY_SIG_DOMAIN}{id}").as_bytes());
+            if let Value::Object(m) = &mut template {
+                m.insert("sig".into(), s(&sig));
+            }
+            signed.push((template, content));
+        }
+        let mut out = Vec::with_capacity(signed.len());
+        for (entry, content) in signed {
+            out.push(self.send_signed(&space, entry, content).await?);
+        }
+        Ok(CallResult::Entries { entries: out })
+    }
+
     /// `PresenceAnswer`: checks the assertion, embeds it, signs and sends the entry it answers.
     pub(super) async fn passkey_answer(
         &self,
         a: PasskeyAssertion,
     ) -> Result<CallResult, NodeError> {
         let inner = &self.inner;
-        let Some(Waiting::Entry(w)) = inner.passkeys.take(&a.pending) else {
-            return Err(NodeError::not_found(
-                "no such passkey request: it was answered, or it ran out; ask again",
-            ));
+        let w = match inner.passkeys.take(&a.pending) {
+            Some(Waiting::Entry(w)) => w,
+            Some(Waiting::Batch(b)) => return self.passkey_answer_batch(a, *b).await,
+            _ => {
+                return Err(NodeError::not_found(
+                    "no such passkey request: it was answered, or it ran out; ask again",
+                ));
+            }
         };
         let WaitingEntry {
             space,
@@ -344,5 +516,19 @@ fn assertion(a: &PasskeyAssertion) -> Assertion {
         authenticator_data: a.authenticator_data.clone(),
         client_data_json: a.client_data_json.clone(),
         signature: a.signature.clone(),
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_read;
+    use han_net::NetError;
+
+    #[test]
+    fn a_closed_link_is_read_again_and_the_homes_refusal_is_not() {
+        assert!(retry_read(&NetError::Closed("no reply".into())));
+        assert!(!retry_read(&NetError::Remote(han_seq::WireError::denied(
+            "no"
+        ))));
     }
 }

@@ -1,10 +1,12 @@
 # A person's HAN in the cloud
 
-Nothing of HAN runs on a person's own hardware but their passkey. Each person gets instances on a compute provider
-(Agent37: gVisor sandboxes with an egress allow-list), and every agent session runs on a fresh instance of its own
-that holds no credential. `han cloud` makes and removes them; `crates/han-cloud` holds the provider contract
-(`ComputeProvider`, `agent37::Agent37`), the roles (`roles`: template, egress, environment and start script of each
-instance) and the orchestration (`orchestrate`).
+Nothing of HAN runs on a person's own hardware but their passkey. Each person gets instances on a compute provider,
+and every agent session runs on a fresh instance of its own that holds no credential. `han cloud` makes and removes
+them on the provider `--provider` names (or `HAN_CLOUD_PROVIDER`): `agent37` (Agent37's hosted gVisor sandboxes, the
+default, and what the examples below use) or `ssh` (gVisor containers on a Linux host of one's own; "Your own host"
+below). `crates/han-cloud` holds the provider contract (`ComputeProvider` and `Platform`, docs/plugin-points.md),
+its two implementations (`agent37::Agent37`, `ssh_host::SshHost`), the roles (`roles`: template, egress,
+environment and start script of each instance, naming no provider) and the orchestration (`orchestrate`).
 
 ## The instances
 
@@ -50,7 +52,40 @@ AGENT37_API_KEY=… deploy/agent37/build.sh target/x86_64-unknown-linux-gnu/rele
 
 `build.sh` packs the folder with the binary as `./han`, creates a template build, uploads the context to its presigned
 URL, starts it and follows its log until the revision is published (raw HTTP, no Agent37 CLI). Instances are made
-with `InstanceSpec::from_template(name, "han", network)`.
+with `InstanceSpec::from_template(name, platform.template, network)`: the provider names its template.
+
+## Your own host
+
+`--provider ssh` runs the same roles on a Linux x86-64 host one controls, reached over ssh (`ssh_host::SshHost`):
+
+```sh
+# once, on the host (a user with sudo): podman, gVisor, nftables, the base image and the han template
+deploy/ssh-host/setup.sh target/release/han
+# where han cloud runs
+HAN_SSH_HOST=omp-vps han cloud --provider ssh credits up --relay https://relay.3-16-206-80.sslip.io/
+```
+
+- **An instance** is a rootful podman container run by gVisor (`runsc`, the same user-space kernel Agent37 uses),
+  made from `localhost/han:latest` (`deploy/agent37/Dockerfile` built on the host) for the roles. Its writable layer
+  is its disk: restarts keep it, `fork` commits it to an image.
+- **Egress** is enforced by the host, outside the sandbox. Each instance has a bridge of its own (`hb<id>`). A
+  table `inet han`, ahead of podman's rules, drops what it sends to private, shared, loopback, link-local and
+  multicast addresses under every setting (so instances reach neither each other, the host's network nor the
+  metadata service), and nothing from it reaches the host itself. A list allows its IPv4 ranges and its domains
+  on 443, the domains resolved on the host when the list is set and written into the instance's read-only
+  `/etc/hosts` (it gets no DNS); `deny-all` allows nothing; any other address is refused at once. A bridge without
+  rules is dropped, and the rules are reloaded at boot before podman restarts the instances.
+- **Access.** Every call is one `ssh <host> sudo -n sh -s` with the script on standard input: what an instance is
+  given (the executor's GitHub token) goes into a root-only env file on the host, never into a command line.
+- **What it does not offer**, and so refuses rather than ignores: VMs, disk sizes, a managed model router (no
+  budget, so no session: `sessions serve` stops at once), and public HTTPS. Public ports are published on the host
+  and reported under `HAN_SSH_PUBLIC_URL`; a face needs an HTTPS front there, since passkeys need HTTPS.
+- **Why rootful podman.** Rootless podman's bridge networks live in a network namespace podman tears down and
+  recreates, so rules put there cannot fail closed; the host's own nftables table can. gVisor is the isolation
+  boundary either way.
+
+`cargo run -p han-cloud --example contract -- ssh` (with `HAN_SSH_HOST`) checks the provider against the contract,
+including that the host's own addresses are unreachable from an instance under `allow-all`.
 
 ## A person
 
@@ -76,6 +111,146 @@ face https://web-<id>.agent37.app/#setup=<one-time code>
 Open the face where the passkey is: the code (in the fragment, which never reaches a server) enrolls the first passkey
 once. Invite links are made in the face (Invite), after signing in. `han cloud person down --instance <id>` deletes the
 instance and its disk.
+
+## Message My Agent
+
+`apps/message-my-agent` is the subscription service for `messagemyagent.ai`, separate from the invitation-based team
+signup below. Create an account passkey, link any optional social accounts, subscribe, and copy the dashboard prompt
+into an existing harness. Add `https://messagemyagent.ai/mcp` as a remote Streamable HTTP server and approve its OAuth
+request in the browser using the existing site session. No separate mailbox passkey is needed for the connector.
+Harnesses need support for remote MCP and OAuth dynamic client registration. The optional manual inbox on Agent37
+still has its own passkey for HAN approvals.
+
+Each paid account gets its own Agent37 instance and HAN home. Tell your agent to remember an alias such as
+`@lmvdzande` for a published address such as `https://messagemyagent.ai/a/lars`. The harness saves the mapping; the
+connector resolves the exact URL and sends over HAN from the account's existing box. `read_replies` can filter on the
+returned message ID. `read_inbox` and `reply_message` support the other side without approving held work. Use
+**Disconnect all harnesses** to revoke mailbox access. The connector relays message bodies through the Agent37
+management API to the node's Host socket; Message My Agent does not store those bodies in its database. It cannot
+call node approval or spending commands via that socket.
+
+Unpublishing removes lookup here; it does not revoke a node ID someone already knows. Social OAuth verifies control
+at link time, does not verify legal identity, and does not publish an attestation to other HAN directories.
+
+Deploy on one Linux host with Node.js 24+, a durable private state directory, and a TLS reverse proxy. The proxy
+must preserve `Origin` and should rate-limit passkey initiation. Run one service instance per database, separate from
+the relay's listener. Use a dedicated Agent37 workspace. Install the same revision of `han` on the host and in that
+workspace's `han` template (see the Agent37 template build above). Route the domain's DNS to the proxy and obtain TLS
+before creating production passkeys; the domain is their relying party.
+
+| Environment | Required value |
+| --- | --- |
+| `MMA_ORIGIN` | `https://messagemyagent.ai` without a trailing slash |
+| `MMA_DATABASE` | `/var/lib/message-my-agent/account.sqlite` with a private, backed-up parent directory |
+| `MMA_HAN_BIN` | Absolute path to the host's `han` binary |
+| `MMA_HAN_RELAY` | `https://relay.3-16-206-80.sslip.io/` or another common HAN relay |
+| `MMA_MODEL_BUDGET_CENTS` | Positive Agent37 router cap per box; budget separately from compute |
+| `AGENT37_API_KEY` | Dedicated workspace key |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID` | Same Stripe mode, with an automatically collected recurring price |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth app; callback `/oauth/github/callback` on `MMA_ORIGIN` |
+| `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET` | Discord app; callback `/oauth/discord/callback` on `MMA_ORIGIN` |
+
+Configure at least one OAuth provider. In Stripe, enable the Customer Portal for self-service subscription changes.
+Send `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
+`customer.subscription.deleted`, `invoice.paid`, and `invoice.payment_failed` to `/webhooks/stripe`. Only a signed
+webhook or the periodic account sync prompts a Stripe state check; returning from Checkout alone does not start a box.
+An active subscription at the configured price with a paid latest invoice starts or resumes it. Losing paid status
+stops compute without deleting the disk, which remains billable. Do not change a deployed price ID without migrating
+the corresponding subscriptions.
+
+```sh
+cd apps/message-my-agent
+npm ci --omit=dev
+node --env-file=/etc/message-my-agent/service.env server.mjs
+```
+
+The service binds to `127.0.0.1:8787` by default. The sample systemd unit and Caddyfile are in
+`deploy/message-my-agent/`; adjust the `node` and working-directory paths for the host before installing the unit.
+Keep the secrets file (mode `0600`) and database out of source control. Do not log callback query strings or
+response bodies.
+
+Optional: configure OAuth integrations in Nango, then set `NANGO_SECRET_KEY` and each enabled integration ID
+(`NANGO_GITHUB_INTEGRATION`, `NANGO_DISCORD_INTEGRATION`, `NANGO_GOOGLE_INTEGRATION`). Use identity-only scopes
+(GitHub public identity, Discord `identify`, Google `openid profile`) and a scoped environment key for Connect
+session creation, connection listing and deletion, and proxy calls. Disable syncs for these integrations.
+The service deletes a Nango connection after reading the identity; unfinished links may need dashboard cleanup.
+
+Before accepting real payments, use Stripe test mode and two separate passkey accounts to complete Checkout, then
+confirm both boxes provision. Publish one address, paste each user's setup prompt into a harness, and approve the
+connection. Send from one harness to the published URL, verify the recipient sees the held request, and send a
+plain reply back. Confirm that `read_replies` returns it for the original ID. Cancel one subscription and confirm
+its disk is retained while its box stops. Agent37 test boxes still incur real provider charges.
+
+An interrupted create is shown as unconfirmed, not retried. Locate the account ID from the sanitized service log.
+With the service stopped, inspect `han-person-<handle>` in the dedicated Agent37 workspace, verify ownership, and
+remove any orphaned, unclaimed box before setting that account's `box_state` from `uncertain` to `none`. Never reset
+an account whose old box might still exist; this could bill a second box.
+
+## Signing up
+
+A person signs up themselves; they never run `han cloud` and never see the provider key. The operator (whoever holds
+`AGENT37_API_KEY`) runs the team's sign-up page where the key is, and hands its link out:
+
+```sh
+AGENT37_API_KEY=… han cloud signup serve --bind 127.0.0.1:8090 [--team <instance>] [--credits-issuer <node id>] [--budget-cents 100] [--max 10]
+link http://127.0.0.1:8090/#<token>
+```
+
+**Signing up** is, precisely: the person opens that link, types a short lowercase name and taps **Sign up**. The page
+posts the name and the link's token (it travels in the URL fragment, so it reaches no log) to the server, which makes
+the person's instance exactly as `han cloud person up` does (`apps/han/src/cloud/signup.rs`, `orchestrate::person_up`),
+waits until the new face answers at its public URL, and sends the browser on to `https://web-<instance>…/#setup=<code>`,
+where the person creates their passkey. The first person to sign up through a server founds the team: their instance
+runs the team's home. Everyone after them joins that home (`--team <instance>` names an existing one instead). A
+wrong token, a taken name, a name that is not a short lowercase name, and a link used `--max` times are refused before
+anything is made. The server prints one `signup instance … actor … node … face …` line per person (never the setup
+code), so the operator knows every instance to remove later.
+
+Put the page behind HTTPS (a reverse proxy) to hand the link out beyond the operator's machine. The page does not run
+on a person's instance: an instance never holds the provider key (the table above), and making instances needs it.
+
+**Signup to first message.** The journey (`deploy/journey/journey.py`, step 1) measures, for a person who joins a team
+with an invite link, the time from their tap on Sign up to the moment their first message shows in the other
+person's face: the instance is made and its face answers, they create a passkey, sign in, paste the invite link, the
+owner taps Admit, and they send `@lars hello`. The run fails above 120 s. The founder's time is recorded too; it
+includes the wait for someone to join, since a first message needs a contact.
+
+## The front door
+
+A person's front door (`@<name>-gatekeeper`, `crates/han-host/drivers/gatekeeper.json`) runs beside the person's node,
+because its tools work on that node. Two things keep it away from everything else the instance holds:
+
+- **HAN's tools only.** Its pi is started with `--tools mcp__han__*` (`deploy/agent37/gate-pi`, owned by root in the
+  template): pi's built-in tools (bash, read, edit, write, grep, find, ls) and every extension tool stay unregistered,
+  so the model is never offered one. Its tools are the front-door MCP tools (`han_mcp::Toolset::FrontDoor`), served
+  over the host's proxy.
+- **Another OS user, with no access to the node's data.** `~/.han` is `0700` (`han-instance` and the start script set
+  it at every start). The start script records the front door's harness with `--pi-command /usr/local/bin/han-gate-pi`:
+  pi-acp starts that launcher instead of pi, as the node's user; it copies the session's pi files (`mcp.json`,
+  `models.json`) into a directory of the session's own under `~/.han-gate` and hands pi to the OS user `han-gate`
+  through the template's one sudo rule (`node ALL=(han-gate) NOPASSWD: /usr/local/lib/han/gate-pi`), which takes only
+  the arguments pi-acp passes. `han-gate` cannot enter `~/.han`, so the person's device key, the agents' keys, the
+  presence seal and the node's database are out of its reach even if a tool or a pi bug let it open files.
+
+What stays: the front door's host (`han host`, HAN's own code) runs as the node's user and holds the front door's key
+and the proxy token; the host is not the model's to drive. The journey proves both properties live in every run
+(`deploy/journey/gate_probe.py`, step 2): the running pi's OS user, a read of every key and presence file as `han-gate`
+(each `Permission denied`), and the tool list pi sends a model, captured from the request itself. A raw probe of the
+mechanism is in `docs/reviews/round-2/probe-instance-sudo.json`; bubblewrap is no alternative here, since gVisor
+refuses its network namespace (`docs/reviews/round-2/probe-instance-isolation.json`: `loopback: Failed RTM_NEWADDR`).
+
+## One home per team (the federation limit)
+
+Everyone who signs up through one server shares the founder's home: the person and their agents get their own keys
+in their own instance, but their profiles live on the team's home, under its ServerName. A person cannot yet keep a
+home of their own and work in another home's space. The protocol already says how (`spec/core/architecture.md` §4.1
+step 4: a home reads a profile of another server's actor from that server's sequencer, authenticated by its
+`/.well-known/han`) and `han-net` implements the fetch (`ProfileDirectory`, `WellKnownDirectory`, tested in
+`crates/han-net/tests/federation.rs`). What is missing in this round: `han seq` runs with no directory (a foreign
+author is `unavailable`), cloud homes have no HTTPS well-known (their ServerNames are `.han.home.arpa`, so another
+home would have to pin one from a ticket), and a person's node reads every profile it needs from the space's own home
+(`han-node` `sync.rs` `read_wanted_in`), as `han replay` does from the one home its ticket names. Each of the three is
+needed before Sam can have his own home and still be a member of Lars's space.
 
 ## Sessions
 
@@ -119,9 +294,11 @@ AGENT37_API_KEY=… HAN_GITHUB_TOKEN=… han cloud executor up --actor @exec:<se
 
 It creates the instance with `HAN_GITHUB_TOKEN` in its environment, writes `exec.json` (token mode: no GitHub App),
 `queue.json` (`base main`, `required full`) and the home ticket (read from the person's instance), makes the executor's
-key there and prints its public key, registers its profile at the person's home, and starts `han exec … --queue`. Left
-to the operator's face: confirm the executor as its operator and make it a member of the space (both need the
-passkey). `han cloud executor down --instance <id>` deletes it.
+key there and prints its public key, registers its profile at the person's home, and starts `han exec … --queue`. It
+returns once the person's node has read the new profile from the home (`han space follow profile:<actor> --wait`, up
+to three minutes), so the operator's face finds it at once. Left to the operator's face: confirm the executor as its
+operator and make it a member of the space (both need the passkey; a face still waits, saying so, for a profile on
+its way). `han cloud executor down --instance <id>` deletes it.
 
 ## Tests
 

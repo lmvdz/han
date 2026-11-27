@@ -1,0 +1,50 @@
+{
+  "instance": "2ma7p5geex",
+  "at": "2026-11-24T23:26:17Z",
+  "probes": [
+    {
+      "user": "root",
+      "command": "cd /tmp && curl -fsSLO https://deb.debian.org/debian/pool/main/a/apparmor/libapparmor1_3.0.8-3_amd64.deb && curl -fsSLO https://deb.debian.org/debian/pool/main/s/sudo/sudo_1.9.13p3-1+deb12u4_amd64.deb && dpkg -i libapparmor1_3.0.8-3_amd64.deb sudo_1.9.13p3-1+deb12u4_amd64.deb 2>&1 | tail -2; ls -l /usr/bin/sudo",
+      "exit_code": 0,
+      "stdout": "invoke-rc.d: policy-rc.d denied execution of start.\nProcessing triggers for libc-bin (2.36-9+deb12u14) ...\n-rwsr-xr-x 1 root root 281624 Apr 11  2026 /usr/bin/sudo\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "useradd --system --no-create-home --shell /usr/sbin/nologin han-gate && usermod -aG han-gate node && printf '#!/bin/sh\\nid; umask; echo \"dir=$PI_CODING_AGENT_DIR\"; cat /home/node/.han/person/keys/device.key 2>&1; ls /home/node/.han 2>&1; cat /home/node/.han/gate/ok 2>&1\\n' > /usr/local/lib/gate-probe && chmod 755 /usr/local/lib/gate-probe && printf 'Defaults!/usr/local/lib/gate-probe env_keep += \"PI_CODING_AGENT_DIR\"\\nnode ALL=(han-gate) NOPASSWD: /usr/local/lib/gate-probe\\n' > /etc/sudoers.d/han-gate && chmod 440 /etc/sudoers.d/han-gate && visudo -c 2>&1",
+      "exit_code": 0,
+      "stdout": "/etc/sudoers: parsed OK\n/etc/sudoers.d/README: parsed OK\n/etc/sudoers.d/han-gate: parsed OK\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "umask 007; mkdir -p /home/node/.han/person/keys && chmod 700 /home/node/.han/person/keys && echo secret > /home/node/.han/person/keys/device.key && chmod 711 /home/node/.han /home/node/.han/person && mkdir -p /home/node/.han/gate && chgrp han-gate /home/node/.han/gate && chmod 2770 /home/node/.han/gate && echo gate-file > /home/node/.han/gate/ok && ls -la /home/node/.han /home/node/.han/gate; id",
+      "exit_code": 0,
+      "stdout": "uid=1000(node) gid=1000(node) groups=1000(node)\n",
+      "stderr": "chgrp: changing group of '/home/node/.han/gate': Operation not permitted\n"
+    },
+    {
+      "user": "node",
+      "command": "PI_CODING_AGENT_DIR=/home/node/.han/gate sudo -n -u han-gate /usr/local/lib/gate-probe 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "uid=999(han-gate) gid=999(han-gate) groups=999(han-gate)\n0022\ndir=/home/node/.han/gate\ncat: /home/node/.han/person/keys/device.key: Permission denied\nls: cannot open directory '/home/node/.han': Permission denied\ncat: /home/node/.han/gate/ok: Permission denied\nexit=1\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "sudo -n -u han-gate /bin/sh -c id 2>&1; echo other_command_exit=$?",
+      "exit_code": 0,
+      "stdout": "sudo: a password is required\nother_command_exit=1\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "sudo -n -u root /usr/local/lib/gate-probe 2>&1; echo as_root_exit=$?",
+      "exit_code": 0,
+      "stdout": "sudo: a password is required\nas_root_exit=1\n",
+      "stderr": ""
+    }
+  ],
+  "deleted": "2ma7p5geex",
+  "left": []
+}

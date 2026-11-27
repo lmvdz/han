@@ -115,7 +115,31 @@ item with the highest `seq`.
   rewritten and the agent works from the text it was made with (it can ask for more context). `han-github request` has only
   the title you pass, so its ask has no body.
 
+## Webhook relay
+
+With a `[relay]` section GitHub pushes events and polling only reconciles (DECISIONS-g4, G4.9 to G4.12):
+
+```toml
+[relay]
+bind = "127.0.0.1:8787"                   # behind the TLS proxy the repository's webhook posts to (`/webhook`)
+secret_file = "/etc/han/github-webhook.secret"   # the webhook's secret, at least 16 characters
+reconcile_secs = 3600                     # a conditional poll per repository, for deliveries GitHub never made
+```
+
+- **Verified.** `X-Hub-Signature-256` must be the HMAC-SHA256 of the raw body under the secret (constant-time; 401
+  otherwise). Deliveries of other repositories and `ping` are answered 202 and dropped; a redelivered
+  `X-GitHub-Delivery` is answered 200 and not applied twice; a body over 5 MiB is refused.
+- **Fanned out, not polled per agent.** An accepted event goes to every subscriber of its repository. The process
+  applies an `issues` event from its payload as a poll would (items, tasks, cancels), with no API call, and publishes
+  every event as a `github.event/1` item on the repository's session stream, so every node and agent following the
+  space learns of it from HAN. One delivery per change, whatever the number of agents.
+- `github.event/1`: `{repo, seq, delivery, event, action?, ref?, number?, state?, title?, head_sha?, git_ref?, check?,
+  status?, conclusion?, merged?}`; the title is cut and cleaned as in `github.issue/1`, and nothing else of the
+  payload's text is carried. Like `github.issue/1`, it is a profile, not authority.
+- Measured: `cargo run -p han-github --example api_calls -- 100 10 1 6` (100 agents, 10 repositories, an hour,
+  6 changes per repository per hour): `docs/reviews/round-2/github-api-calls.txt`.
+
 ## Not here
 
-Writes (comments, labels, PRs) and the finish flow are han-exec actions. The webhook relay is later; polling
-with ETags is the MVP. Rate limits: this client does not read `Retry-After` yet; a failed poll is logged and retried on the next interval.
+Writes (comments, labels, PRs) and the finish flow are han-exec actions. Rate limits: this client does not read
+`Retry-After` yet; a failed poll is logged and retried on the next interval.

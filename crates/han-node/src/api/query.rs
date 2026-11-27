@@ -735,8 +735,9 @@ pub enum Query {
         window: Window,
     },
     /// The messages other nodes sent to this one (`han-talk/1`), oldest first: held requests wait for the
-    /// person; runnable ones may be started by the agent they are for. The node keeps the last 1,000; a
-    /// `TalkDropped` row (key empty, first) counts the ones it let go.
+    /// person; runnable ones may be started by the agent they are for. The node keeps at most 256 messages of the
+    /// public and 1,000 of each other level; to make room it lets the oldest settled message of the same level
+    /// go, counted by a `TalkDropped` row (key empty, first), and when none is settled the sender hears `busy`.
     Talk {
         /// The window.
         #[serde(default)]

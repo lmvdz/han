@@ -121,6 +121,11 @@ bidirectional stream, `han/1` framing (4-byte big-endian length, UTF-8 JSON):
 {"v":1,"error":{"code":"insufficient","availableMicros":0,"requestedMicros":5000000}}
 ```
 
+**Versions.** `v` says which version wrote a frame. Both sides read a frame of any `v` from 1 on for the members their
+version defines and ignore the rest. An `op` the issuer's version doesn't have is refused `invalid` with a message
+naming that version (`han-pay version 1`). An error code the client's version doesn't know becomes `unavailable` with
+the issuer's code in the message: the outcome is unknown, so retry with the same key (`spec/decisions/DECISIONS-g5.md`).
+
 **The caller's account is the node id its connection proved**; no request names it, and readers ignore members they
 don't know, so a `payer` member changes nothing. The issuer's node may grant (over the wire, or in process through
 `LedgerRail`). Bounds: requests per node per minute (`requests_per_minute`, default 600), connections in all (1024)

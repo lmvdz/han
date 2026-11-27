@@ -2861,12 +2861,32 @@ def signed(vec):
         o = dict(p["$sign"]); key = o.pop("key")
         if "replay" in o:
             e["body"]["presence"] = copy.deepcopy(made[vec["ids"][o["replay"]]])
+        elif "batch" in o:
+            e["body"]["presence"] = assertion_batch(vec, key, o)
         else:
             e["body"]["presence"] = {"keyId": key}
             chal = hashlib.sha256(o.pop("challenge").encode()).digest() if "challenge" in o else challenge_of(e)
             e["body"]["presence"] = assertion(key, chal, **o)
         made[e["id"]] = e["body"]["presence"]
     return vec
+
+def assertion_batch(vec, key, o):
+    """G4: one assertion by `key` over sha256("han-presence-batch-v1\\n" ‖ JCS(batch)), batch = the ascending own challenges of the
+    entries labelled in o["batch"] (each with body.presence = {keyId}). o["field"] (tests only) rewrites the `batch` member after
+    signing: "desc" reverses it, "drop" keeps only its first digest, "add" lists one more 32-byte digest."""
+    o = dict(o)
+    labels, field = o.pop("batch"), o.pop("field", None)
+    by_id = {st["entry"]["id"]: st["entry"] for st in vec["steps"] if st.get("entry")}
+    def own(label):
+        m = copy.deepcopy(by_id[vec["ids"][label]]); m["body"]["presence"] = {"keyId": key}
+        return b64e(challenge_of(m))
+    batch = sorted({own(l) for l in labels})
+    chal = hashlib.sha256(b"han-presence-batch-v1\n" + json.dumps(batch, separators=(",", ":")).encode("ascii")).digest()
+    out = dict(assertion(key, chal, **o), batch=batch)
+    if field == "desc": out["batch"] = batch[::-1]
+    if field == "drop": out["batch"] = batch[:1]
+    if field == "add": out["batch"] = sorted(batch + [b64e(hashlib.sha256(b"another entry").digest())])
+    return out
 
 v = V("passkey-approvals", ["P-18", "P-08", "R-12", "R-01"], "G2: a passkey-bound human's approval carries a WebAuthn assertion over its own entry; the node's device key alone, a replay onto another plan or another entry, a wrong challenge or rpId, UP or UV unset, a high-S or non-canonical signature, an unknown passkey, or a passkey signing the entry are all refused")
 team(v, policy(approvals=[{"action": "*", "approvers": ["owner"]}]))
@@ -2947,6 +2967,26 @@ v.step(E("h0", "key.add", O, {"keyId": "pkH", "publicKey": pk_public("pkH"), "al
 v.step(kadd("s0", SA, "pkS", PO), "allow", note="the server's account recovery needs no presence (§7.5)")
 v.step(E("P1", "space.create", SB, {"policy": policy(visibility="public"), "profile": {"actorKind": "agent", "operator": OP, "key": {"keyId": "k1", "publicKey": "pk"}}}, space=PS), "allow")
 v.step(kadd("b0", BOT, "pkB", PS, pres("pkB")), "invalid", note="only a human holds a passkey")
+add(signed(v.done()))
+
+v = V("passkey-batch", ["P-18", "P-08", "P-04", "R-12"], "G4: one passkey assertion signs several entries (a grouped approval, or an approval and the policy.set that remembers it): each entry carries the ascending list of the batch's own challenges, which must hold its own; a copy onto an entry outside the list, a tampered list, a list of one or out of order are refused")
+team(v, policy(approvals=[{"action": "*", "approvers": ["owner"]}]))
+v.step(prop("pr1"), "allow", profiles={O: bound("pkO")})
+v.step(prop("pr2"), "allow")
+v.step(prop("pr3"), "allow")
+v.step(appr_p("b1", "pr1", batch=["b1", "b2", "b3"]), "allow", check={"effects.pr1.approvals.0.presence": "pkO"}, note="three plans, one tap")
+v.step(appr_p("b2", "pr2", batch=["b1", "b2", "b3"]), "allow")
+v.step(appr_p("b3", "pr3", batch=["b1", "b2", "b3"]), "allow")
+v.step(prop("pr4"), "allow")
+v.step(appr_p("x1", "pr4", replay="b1"), "denied", note="the batch's assertion copied onto an entry it does not list")
+v.step(appr_p("x2", "pr4", batch=["x2", "b1"], field="add"), "denied", note="the list was changed after the tap: the challenge it signed is another")
+v.step(appr_p("x3", "pr4", batch=["x3", "b1"], field="drop"), "invalid", note="a batch of one")
+v.step(appr_p("x4", "pr4", batch=["x4", "b1"], field="desc"), "invalid", note="not in ascending order")
+v.step(appr_p("x5", "pr4", batch=["b1", "b2"]), "denied", note="a fresh list that leaves this entry out")
+v.step(appr_p("a4", "pr4", batch=["a4", "pol"]), "allow", note="approve and remember: the approval and the rule it adds, one tap")
+pol = E("pol", "policy.set", O, {"policy": policy(approvals=[{"action": "git.push", "approvers": ["owner", "member"]}, {"action": "*", "approvers": ["owner"]}]), "presence": pres("pkO", batch=["a4", "pol"])})
+v.step(pol, "allow", check={"policy.approvals.0.action": "git.push"})
+v.step(claim("c1", "pr1"), "allow", check={"effects.pr1.claims.0.approval": "b1"})
 add(signed(v.done()))
 
 if __name__ == "__main__":

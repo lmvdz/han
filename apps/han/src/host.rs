@@ -217,17 +217,14 @@ pub async fn run(args: HostArgs) -> Result<(), Box<dyn std::error::Error>> {
         signer: Some((spec.agent.clone(), spec.key_id.clone(), seed)),
         proxy_hook: None,
         // A front-door driver (the person's gatekeeper) works on the node that started it, through the host
-        // endpoint the spawner gave it: agent-class commands only.
+        // endpoint the spawner gave it: agent-class commands only. The person's cards are the node's own.
         front_door: if cfg.driver.toolset == han_host::driver::gatekeeper().toolset {
-            let endpoint = spec
-                .node_endpoint
-                .as_deref()
-                .ok_or("a front-door driver needs the person's node: its host endpoint (nodeEndpoint)")?;
+            let endpoint = spec.node_endpoint.as_deref().ok_or(
+                "a front-door driver needs the person's node: its host endpoint (nodeEndpoint)",
+            )?;
             let client = han_node::rpc::RpcClient::connect(endpoint).await?;
-            let cards = spec.dirs.state.join("cards.json");
             Some(han_host::front_door::FrontDoor {
                 api: Arc::new(client),
-                cards: cards.exists().then_some(cards),
             })
         } else {
             None

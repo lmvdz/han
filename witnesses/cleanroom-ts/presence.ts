@@ -20,11 +20,27 @@ export function b64d(s: unknown): Uint8Array | null {
   return enc(raw) === s ? raw : null;
 }
 
+/** G4: 2 to 32 own challenges (canonical base64url of 32 bytes), strictly ascending. */
+function badBatch(b: A): boolean {
+  if (!Array.isArray(b) || b.length < 2 || b.length > 32) return true;
+  for (let i = 0; i < b.length; i++) {
+    const d = b64d(b[i]);
+    if (!d || d.length !== 32 || (i > 0 && !(b[i - 1] < b[i]))) return true;
+  }
+  return false;
+}
+
+/** G4: sha256("han-presence-batch-v1\n" ‖ JCS(batch)), what one assertion signs for every entry of a grouped approval. */
+export function batchChallenge(batch: string[]): Uint8Array {
+  return sha(Buffer.concat([Buffer.from("han-presence-batch-v1\n"), Buffer.from(jcs(batch), "utf8")]));
+}
+
 /** han.ts Presence: canonical base64url of 37–1024, 1–1024 and 1–72 bytes. */
 export function badPresence(p: A, isKeyId: (x: unknown) => boolean): string | null {
   if (typeof p !== "object" || p === null || Array.isArray(p)) return "presence";
-  const keys = Object.keys(p).sort().join(",");
+  const keys = Object.keys(p).filter((k) => k !== "batch").sort().join(",");
   if (keys !== "authenticatorData,clientDataJSON,keyId,signature" || !isKeyId(p.keyId)) return "presence fields";
+  if ("batch" in p && badBatch(p.batch)) return "presence.batch";
   const ad = b64d(p.authenticatorData), cd = b64d(p.clientDataJSON), sig = b64d(p.signature);
   if (!ad || ad.length < 37 || ad.length > 1024) return "presence.authenticatorData";
   if (!cd || cd.length < 1 || cd.length > 1024) return "presence.clientDataJSON";
@@ -112,7 +128,12 @@ export function presenceCheck(e: A, view: A): string | null {
     key = valid[pres.keyId];
     if (!key) return "presence names no valid passkey of the author (P-18)";
   }
-  const why = verifyPresence(key, challenge(e), pres);
+  let chal = challenge(e);
+  if (pres.batch !== undefined) {   // G4: the batch holds this entry's own challenge, and the assertion is over the batch
+    if (!pres.batch.includes(enc(chal))) return "presence: the batch does not hold this entry (G4)";
+    chal = batchChallenge(pres.batch);
+  }
+  const why = verifyPresence(key, chal, pres);
   return why ? `presence: ${why} (P-18)` : null;
 }
 

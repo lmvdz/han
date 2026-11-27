@@ -44,7 +44,7 @@ pub use doc::{
     OwnerRule, PathClass, PathRule, PolicyDoc, ProfileDoc, Role, ServersDoc, SessionLevel,
     SessionsDoc, SteerMode, Visibility,
 };
-pub use fold::fold;
+pub use fold::{fold, fold_into};
 pub use gate::{
     Change, ChangeFile, Evidence, FileKind, Gate, MAX_CHANGE_BYTES, MAX_CHANGE_FILES,
     MAX_GATE_RULES, MAX_PATH_OWNERS, NEVER_AUTO, PATH_OWNER, change_tier, glob_match,

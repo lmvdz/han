@@ -34,6 +34,10 @@ pub const TALK_ALPN: &[u8] = b"han-talk/1";
 /// The ALPN of the credits rail between nodes and an issuer's ledger (`han-pay`).
 pub const PAY_ALPN: &[u8] = b"han-pay/1";
 
+/// The ALPN of agent cards and directories between nodes (`han-cards`): a node serving its own cards to peers,
+/// and a public directory.
+pub const CARDS_ALPN: &[u8] = b"han-cards/1";
+
 /// Concurrent streams of each kind a peer may open: one unidirectional stream per live call, at most
 /// `maxFollows` of them, and some for the control stream.
 const STREAMS: u32 = 1024;
@@ -66,6 +70,11 @@ pub struct IrohOptions {
     pub talk: bool,
     /// Also accept [`PAY_ALPN`] connections, for [`IrohTransport::pay`] (an issuer serving its ledger).
     pub pay: bool,
+    /// Also accept [`CARDS_ALPN`] connections, for [`IrohTransport::cards`].
+    pub cards: bool,
+    /// Send only through the relay: no IP transport, so no direct path and no hole punching (a relayed dial,
+    /// for measuring it). Needs a relay.
+    pub relay_only: bool,
 }
 
 impl IrohOptions {
@@ -78,12 +87,14 @@ impl IrohOptions {
             incoming_filter: None,
             talk: false,
             pay: false,
+            cards: false,
+            relay_only: false,
         }
     }
 }
 
 /// A QUIC endpoint speaking `han/1` (or, from [`IrohTransport::talk`], `han-talk/1`; from
-/// [`IrohTransport::pay`], `han-pay/1`).
+/// [`IrohTransport::pay`], `han-pay/1`; from [`IrohTransport::cards`], `han-cards/1`).
 #[derive(Clone)]
 pub struct IrohTransport {
     endpoint: Endpoint,
@@ -91,6 +102,7 @@ pub struct IrohTransport {
     incoming: Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>,
     talk: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
     pay: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
+    cards: Option<Arc<Mutex<mpsc::UnboundedReceiver<IrohConnection>>>>,
 }
 
 type Queue = (
@@ -140,22 +152,32 @@ impl IrohTransport {
             if opts.pay {
                 alpns.push(PAY_ALPN.to_vec());
             }
+            if opts.cards {
+                alpns.push(CARDS_ALPN.to_vec());
+            }
             alpns
         })
         .transport_config(config);
         if let Some(addr) = opts.bind {
             builder = builder.bind_addr(addr).map_err(dial_err)?;
         }
+        if opts.relay_only {
+            builder = builder.clear_ip_transports();
+        }
         let endpoint = builder.bind().await.map_err(dial_err)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (talk_tx, talk_rx) = queue(opts.talk);
         let (pay_tx, pay_rx) = queue(opts.pay);
+        let (cards_tx, cards_rx) = queue(opts.cards);
         tokio::spawn(pump(
             endpoint.clone(),
             opts.incoming_filter,
             tx,
-            talk_tx,
-            pay_tx,
+            Routes {
+                talk: talk_tx,
+                pay: pay_tx,
+                cards: cards_tx,
+            },
         ));
         Ok(IrohTransport {
             endpoint,
@@ -163,6 +185,7 @@ impl IrohTransport {
             incoming: Arc::new(Mutex::new(rx)),
             talk: talk_rx,
             pay: pay_rx,
+            cards: cards_rx,
         })
     }
 
@@ -176,6 +199,7 @@ impl IrohTransport {
             incoming: Arc::clone(&talk),
             talk: Some(talk),
             pay: self.pay.clone(),
+            cards: self.cards.clone(),
         })
     }
 
@@ -190,6 +214,22 @@ impl IrohTransport {
             incoming: Arc::clone(&pay),
             talk: self.talk.clone(),
             pay: Some(pay),
+            cards: self.cards.clone(),
+        })
+    }
+
+    /// The same endpoint as a [`Transport`] of `han-cards/1`: it dials with that ALPN (a node reaching a peer's
+    /// cards or a directory) and accepts the cards connections (serving its own, or a directory). `None` unless
+    /// bound with [`IrohOptions::cards`].
+    pub fn cards(&self) -> Option<IrohTransport> {
+        let cards = self.cards.clone()?;
+        Some(IrohTransport {
+            endpoint: self.endpoint.clone(),
+            alpn: CARDS_ALPN,
+            incoming: Arc::clone(&cards),
+            talk: self.talk.clone(),
+            pay: self.pay.clone(),
+            cards: Some(cards),
         })
     }
 
@@ -203,6 +243,7 @@ impl IrohTransport {
             incoming: Arc::new(Mutex::new(rx)),
             talk: self.talk.clone(),
             pay: self.pay.clone(),
+            cards: self.cards.clone(),
         }
     }
 
@@ -235,15 +276,36 @@ impl IrohTransport {
     }
 }
 
+/// Where connections of the ALPNs besides `han/1` go, when the endpoint accepts them.
+struct Routes {
+    talk: Option<mpsc::UnboundedSender<IrohConnection>>,
+    pay: Option<mpsc::UnboundedSender<IrohConnection>>,
+    cards: Option<mpsc::UnboundedSender<IrohConnection>>,
+}
+
+impl Routes {
+    fn of(&self, alpn: &[u8]) -> Option<&mpsc::UnboundedSender<IrohConnection>> {
+        if alpn == TALK_ALPN {
+            self.talk.as_ref()
+        } else if alpn == PAY_ALPN {
+            self.pay.as_ref()
+        } else if alpn == CARDS_ALPN {
+            self.cards.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
 /// Accepts incoming connections: filters them before the handshake, finishes handshakes concurrently, and
 /// hands each to the queue of its ALPN.
 async fn pump(
     endpoint: Endpoint,
     filter: Option<IncomingFilter>,
     out: mpsc::UnboundedSender<IrohConnection>,
-    talk: Option<mpsc::UnboundedSender<IrohConnection>>,
-    pay: Option<mpsc::UnboundedSender<IrohConnection>>,
+    routes: Routes,
 ) {
+    let routes = Arc::new(routes);
     let in_flight = Arc::new(AtomicUsize::new(0));
     while let Some(incoming) = endpoint.accept().await {
         let verdict = filter
@@ -276,8 +338,7 @@ async fn pump(
                 continue;
             }
         }
-        let (out, talk, pay, in_flight) =
-            (out.clone(), talk.clone(), pay.clone(), Arc::clone(&in_flight));
+        let (out, routes, in_flight) = (out.clone(), Arc::clone(&routes), Arc::clone(&in_flight));
         in_flight.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             if let Ok(accepting) = incoming.accept()
@@ -285,14 +346,8 @@ async fn pump(
             {
                 if conn.alpn() == ALPN {
                     let _ = out.send(conn);
-                } else if conn.alpn() == TALK_ALPN
-                    && let Some(talk) = talk
-                {
-                    let _ = talk.send(conn);
-                } else if conn.alpn() == PAY_ALPN
-                    && let Some(pay) = pay
-                {
-                    let _ = pay.send(conn);
+                } else if let Some(route) = routes.of(conn.alpn()) {
+                    let _ = route.send(conn);
                 }
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -362,6 +417,21 @@ impl Transport for IrohTransport {
 /// A QUIC connection.
 #[derive(Clone)]
 pub struct IrohConn(IrohConnection);
+
+impl IrohConn {
+    /// The path application data takes now: `relay <url>` or `direct <ip:port>`; `None` before one is chosen.
+    pub fn network_path(&self) -> Option<String> {
+        self.0
+            .paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map(|p| match p.remote_addr() {
+                TransportAddr::Relay(url) => format!("relay {url}"),
+                TransportAddr::Ip(sa) => format!("direct {sa}"),
+                other => format!("{other:?}"),
+            })
+    }
+}
 
 /// The sending half of a QUIC stream.
 pub struct IrohSendStream(IrohSend);

@@ -144,18 +144,10 @@ async fn call(cmd: Command) -> Result<CallResult, NodeError>;   // ends as a rec
 fn view(q: Query) -> impl Stream<Item = ViewEvent>;              // a snapshot of the window, then diffs
 ```
 
-- **`Command`:**
-  - `SpaceCreate`, `SpaceJoin{ticket}`, `Invite`;
-  - `MemberSet`;
-  - `AgentCreate`, `AgentStart{agent, harness, repo, issue?}`, `AgentStop`;
-  - `TaskCreate{external?}`, `TaskUpdate`, `TaskCancel`;
-  - `SessionInput`, `Ask{session, question}` (next);
-  - `EffectApprove`, `EffectCancel`.
-- **`Query`:**
-  - `Board{space, filter, group}`, `Session{id}`, `Timeline{session, at?}`;
-  - `WhoIsOn{issue|path}`, `Overlaps{space}`;
-  - `Approvals{actor}`, `SpaceStatus{space}`, `Cost{space|session}`;
-  - later `Search`.
+- **`Command` and `Query`:** every variant, its class (who may send it) and why it exists are in
+  [`docs/node-api.md`](docs/node-api.md); `crates/han-node/tests/api_surface.rs` fails when the enums and that page
+  differ. Commands are grouped by area: spaces and membership, agents and sessions, devices, effects and the executor,
+  trust and `han-talk`, credits, agent cards. Queries are the face views (board, session, approvals, talk, ...).
 - **Every `Query` takes a window** (filter, limit, cursor); faces scroll by moving it.
 - **Errors are a closed set** mirroring the protocol's verdicts: denied, invalid, not_found, unavailable, conflict.
 - **Serde enums with JSON at the boundary**, so the same surface works in-process, over JSON-RPC and over uniffi. New features add variants; the two methods never change.
@@ -482,7 +474,6 @@ HAN works beside software factories (the agentbaseline.org reference architectur
 
 - A scratch benchmark of CBOR against postcard on real op shapes (optional).
 - Verify that a Tailscale exit node can't be used to reach its own LAN with the planned access rules.
-- Design the webhook relay. It comes before agents work at scale, not after the MVP: liveness (below) needs GitHub's events pushed to HAN, because polling per agent runs into GitHub's rate limits (5,000 requests an hour per token) at around a hundred agents.
 - Whether overlap tiers should feed task assignment (the pool hands work away from leased or conflicting paths) rather than only alert, once agents number in the hundreds.
 
 | Topic | Decision |

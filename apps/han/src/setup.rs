@@ -61,8 +61,8 @@ enum SetupCmd {
     ServeExecutor,
 }
 
+/// `setup.json`, as this program writes it: a member of a later version is ignored (G5); `version` says the format.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct State {
     version: u32,
     actor: String,
@@ -72,8 +72,8 @@ struct State {
     public_key: String,
 }
 
+/// The setup service's answer: a member of a later version is ignored (G5).
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Status {
     actor: String,
     ready: bool,

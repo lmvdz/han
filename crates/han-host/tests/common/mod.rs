@@ -152,6 +152,16 @@ impl World {
     }
 
     pub fn node(&self, actor: &str, n: u8) -> Node<MemTransport> {
+        self.node_on(actor, n, None)
+    }
+
+    /// As [`World::node`], also speaking `han-talk/1` on `talk` (a network of its own, as an iroh endpoint's
+    /// second ALPN is).
+    pub fn node_talking(&self, actor: &str, n: u8, talk: &MemNetwork) -> Node<MemTransport> {
+        self.node_on(actor, n, Some(talk))
+    }
+
+    fn node_on(&self, actor: &str, n: u8, talk: Option<&MemNetwork>) -> Node<MemTransport> {
         let store = FileKeyStore::new(self.dir.join(format!("keys-{n}")));
         store.store(DEVICE_KEY, seed(n)).unwrap();
         let mut config = NodeConfig::new(actor);
@@ -170,7 +180,8 @@ impl World {
             keys: Arc::new(store),
             server_keys: self.keys.clone(),
             supervisor: Arc::new(NoSupervisor),
-            talk: None,
+            talk: talk.map(|t| MemTransport::new(t, &pubkey(n))),
+            cards: None,
         })
         .unwrap()
     }
@@ -234,6 +245,7 @@ pub fn fake_driver(script: &Path) -> DriverConfig {
         session_log_dir: None,
         toolset: han_mcp::Toolset::Team,
         system_prompt: None,
+        pi_command: None,
     }
 }
 

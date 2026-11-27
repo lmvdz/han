@@ -155,6 +155,7 @@ pub fn embed(
         authenticator_data: assertion.authenticator_data.clone(),
         client_data_json: assertion.client_data_json.clone(),
         signature: base64url::encode(&der),
+        batch: None,
     };
     let checked = match new_key {
         Some((public_key, rp_id)) => presence

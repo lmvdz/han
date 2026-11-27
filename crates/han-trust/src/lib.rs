@@ -25,9 +25,11 @@ pub enum EffectGate {
     Policy,
 }
 
-/// What a peer at a level may do. Every member is required: a level states all of its capabilities.
+/// What a peer at a level may do. Every member is required: a level states all of its capabilities. A member of a
+/// later version is ignored (G5): a later version adds only grants a reader that ignores them reads as "not
+/// allowed", so an older node denies more, never less.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Level {
     /// See the agent cards shared at this level.
     pub find: bool,
@@ -45,6 +47,19 @@ pub struct Level {
     pub spend_micros_per_day: u64,
     /// Requests accepted per minute from one peer at this level; 0 is none.
     pub requests_per_minute: u32,
+    /// Questions the person's front door may put to the person (`ask_owner`) per day about the requests of one
+    /// peer at this level; at `public`, of all unknown peers together, since anyone can be a new one. 0 is none:
+    /// the front door answers the peer itself. A book written before this member existed reads
+    /// [`DEFAULT_ASKS_PER_DAY`].
+    #[serde(default = "default_asks_per_day")]
+    pub asks_per_day: u32,
+}
+
+/// The ask budget of a level a stored book names without one.
+pub const DEFAULT_ASKS_PER_DAY: u32 = 5;
+
+fn default_asks_per_day() -> u32 {
+    DEFAULT_ASKS_PER_DAY
 }
 
 /// The built-in level names.
@@ -60,20 +75,31 @@ pub const GROUP: &str = "group";
 /// The owner's own devices.
 pub const OWN: &str = "own";
 
+/// Whether a node is a device of a fellow member of one of the owner's groups (a space both hold a member role
+/// in). The owner's node knows its spaces and their members; the book does not.
+pub type InGroup<'a> = &'a dyn Fn(&str) -> bool;
+
+/// The group predicate of an owner who shares no group with anyone.
+pub fn no_groups(_node: &str) -> bool {
+    false
+}
+
 /// The six built-in levels, as a new book has them.
 pub fn builtin_levels() -> BTreeMap<String, Level> {
     use EffectGate::{Ask, Deny, Policy};
-    // name, [find, message, auto_run, watch, steer], effects, spend per day, requests per minute
-    let rows: [(&str, [bool; 5], EffectGate, u64, u32); 6] = [
-        (BLOCKED, [false, false, false, false, false], Deny, 0, 0),
-        (PUBLIC, [true, true, false, false, false], Deny, 0, 6),
-        (CONTACT, [true, true, false, false, false], Ask, 0, 30),
+    type Builtin = (&'static str, [bool; 5], EffectGate, u64, u32, u32);
+    // name, [find, message, auto_run, watch, steer], effects, spend per day, requests per minute, asks per day
+    let rows: [Builtin; 6] = [
+        (BLOCKED, [false, false, false, false, false], Deny, 0, 0, 0),
+        (PUBLIC, [true, true, false, false, false], Deny, 0, 6, 5),
+        (CONTACT, [true, true, false, false, false], Ask, 0, 30, 5),
         (
             TRUSTED,
             [true, true, true, true, false],
             Ask,
             5_000_000,
             120,
+            20,
         ),
         (
             GROUP,
@@ -81,12 +107,20 @@ pub fn builtin_levels() -> BTreeMap<String, Level> {
             Policy,
             20_000_000,
             600,
+            20,
         ),
-        (OWN, [true, true, true, true, true], Ask, u64::MAX, u32::MAX),
+        (
+            OWN,
+            [true, true, true, true, true],
+            Ask,
+            u64::MAX,
+            u32::MAX,
+            u32::MAX,
+        ),
     ];
     rows.into_iter()
         .map(
-            |(name, [find, message, auto_run, watch, steer], effects, spend, rate)| {
+            |(name, [find, message, auto_run, watch, steer], effects, spend, rate, asks)| {
                 let level = Level {
                     find,
                     message,
@@ -96,6 +130,7 @@ pub fn builtin_levels() -> BTreeMap<String, Level> {
                     effects,
                     spend_micros_per_day: spend,
                     requests_per_minute: rate,
+                    asks_per_day: asks,
                 };
                 (name.to_owned(), level)
             },
@@ -105,7 +140,7 @@ pub fn builtin_levels() -> BTreeMap<String, Level> {
 
 /// Someone the owner knows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Contact {
     /// Their actor, `@name:server`.
     pub actor: String,
@@ -113,12 +148,30 @@ pub struct Contact {
     pub nodes: Vec<String>,
     /// The level they are at.
     pub level: String,
+    /// Members of a later version this one doesn't read, kept so that writing the book back loses nothing.
+    #[serde(flatten)]
+    pub later: BTreeMap<String, serde_json::Value>,
+}
+
+/// The format of the trust book this crate reads and writes.
+pub const BOOK_VERSION: u32 = 1;
+
+fn book_version() -> u32 {
+    BOOK_VERSION
 }
 
 /// A person's trust book.
+///
+/// Versions (G5): a book of a later version that keeps `v` 1 is read for the members this version defines; the
+/// rest are kept (`later`) and written back unchanged. Such members may only be ones an older reader can safely
+/// ignore (a grant it doesn't give, a preference it doesn't apply); a change an older node must not ignore raises
+/// `v`, and a book with a `v` this version doesn't read is refused rather than read wrongly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TrustBook {
+    /// The book's format, [`BOOK_VERSION`]; a book written before it was recorded is version 1.
+    #[serde(default = "book_version")]
+    pub v: u32,
     /// Every level by name: the built-in ones (possibly changed) and the owner's own.
     pub levels: BTreeMap<String, Level>,
     /// The owner's own devices.
@@ -127,15 +180,20 @@ pub struct TrustBook {
     pub contacts: BTreeMap<String, Contact>,
     /// The level a new contact made by invite starts at.
     pub invite_level: String,
+    /// Members of a later version this one doesn't read, kept so that writing the book back loses nothing.
+    #[serde(flatten)]
+    pub later: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for TrustBook {
     fn default() -> Self {
         TrustBook {
+            v: BOOK_VERSION,
             levels: builtin_levels(),
             own: Vec::new(),
             contacts: BTreeMap::new(),
             invite_level: CONTACT.to_owned(),
+            later: BTreeMap::new(),
         }
     }
 }
@@ -158,6 +216,9 @@ pub enum BookError {
     /// The JSON is not a book.
     #[error("not a trust book: {0}")]
     Json(String),
+    /// A book of a format this version does not read.
+    #[error("trust book version {0}: this node reads version {BOOK_VERSION}")]
+    Version(u32),
 }
 
 fn name_ok(n: &str) -> bool {
@@ -180,9 +241,12 @@ impl TrustBook {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    /// Checks the book: every built-in level present, names in grammar, every reference resolvable, and `blocked`
-    /// allowing nothing.
+    /// Checks the book: a format this version reads, every built-in level present, names in grammar, every
+    /// reference resolvable, and `blocked` allowing nothing.
     pub fn validate(&self) -> Result<(), BookError> {
+        if self.v != BOOK_VERSION {
+            return Err(BookError::Version(self.v));
+        }
         for b in [BLOCKED, PUBLIC, CONTACT, TRUSTED, GROUP, OWN] {
             if !self.levels.contains_key(b) {
                 return Err(BookError::MissingBuiltin(b.to_owned()));
@@ -224,12 +288,18 @@ impl TrustBook {
         if !self.levels.contains_key(level) {
             return Err(BookError::UnknownLevel(level.to_owned()));
         }
+        let later = self
+            .contacts
+            .remove(actor)
+            .map(|c| c.later)
+            .unwrap_or_default();
         self.contacts.insert(
             actor.to_owned(),
             Contact {
                 actor: actor.to_owned(),
                 nodes,
                 level: level.to_owned(),
+                later,
             },
         );
         Ok(())
@@ -238,7 +308,12 @@ impl TrustBook {
     /// The level of the peer whose connection proved `node`, and the actor the book knows it as. The owner's own
     /// devices are `own`; a node no contact lists is `public`; a node listed by two contacts takes the lower of the
     /// two (the one that allows less), so a shared device never gains by being shared.
-    pub fn level_of(&self, node: &str) -> (&str, Option<&str>) {
+    ///
+    /// `in_group` says whether `node` is a device of a fellow member of one of the owner's groups (a space both
+    /// hold a member role in), which only the owner's node knows. Such a peer is at least at `group`: a contact at
+    /// a level that allows less is raised to it, one at a level that allows more keeps theirs, and a peer at a level
+    /// that allows nothing (`blocked`) stays there, so blocking always wins over membership.
+    pub fn level_of(&self, node: &str, in_group: InGroup<'_>) -> (&str, Option<&str>) {
         if self.own.iter().any(|n| n == node) {
             return (OWN, None);
         }
@@ -256,7 +331,13 @@ impl TrustBook {
                 best = Some((c.level.as_str(), c.actor.as_str()));
             }
         }
-        best.map_or((PUBLIC, None), |(l, a)| (l, Some(a)))
+        let raise = |level: &str| self.rank(level) > 0 && self.rank(level) < self.rank(GROUP);
+        match best {
+            Some((l, a)) if raise(l) && in_group(node) => (GROUP, Some(a)),
+            Some((l, a)) => (l, Some(a)),
+            None if in_group(node) => (GROUP, None),
+            None => (PUBLIC, None),
+        }
     }
 
     /// How much a level allows, to order levels: blocked is 0; otherwise one point per capability.
@@ -277,9 +358,10 @@ impl TrustBook {
         .sum()
     }
 
-    /// The decision for one action of the peer whose connection proved `node`.
-    pub fn decide(&self, node: &str, action: Action) -> Decision {
-        let (name, actor) = self.level_of(node);
+    /// The decision for one action of the peer whose connection proved `node`; `in_group` as for
+    /// [`TrustBook::level_of`].
+    pub fn decide(&self, node: &str, action: Action, in_group: InGroup<'_>) -> Decision {
+        let (name, actor) = self.level_of(node, in_group);
         let level = &self.levels[name];
         let (verdict, reason) = verdict(level, action);
         Decision {
@@ -313,6 +395,22 @@ pub enum Action {
         /// The amount spent so far today.
         spent: u64,
     },
+    /// The front door asks the person about this peer's request, `asked` questions already put today from the
+    /// peer's [`ask_bucket`].
+    AskOwner {
+        /// Questions asked so far today.
+        asked: u32,
+    },
+}
+
+/// Whose ask budget a question about a peer's request draws on: at `public`, the one budget of every unknown
+/// peer (anyone can make a new node id, so a per-peer budget would bound nothing); otherwise the peer's own, by
+/// the contact it is or, unknown, its node id.
+pub fn ask_bucket(level: &str, actor: Option<&str>, node: &str) -> String {
+    if level == PUBLIC {
+        return PUBLIC.to_owned();
+    }
+    format!("{level}/{}", actor.unwrap_or(node))
 }
 
 /// The answer.
@@ -339,6 +437,14 @@ pub struct Decision {
     pub reason: &'static str,
 }
 
+impl Level {
+    /// The verdict of this level on `action` and why, for a caller that already knows the peer's level (a
+    /// message judged on arrival).
+    pub fn judge(&self, action: Action) -> (Verdict, &'static str) {
+        verdict(self, action)
+    }
+}
+
 fn verdict(l: &Level, action: Action) -> (Verdict, &'static str) {
     use Verdict::{Allow, Ask, Deny};
     let yes = |b: bool, no: &'static str| if b { (Allow, "allowed") } else { (Deny, no) };
@@ -362,6 +468,16 @@ fn verdict(l: &Level, action: Action) -> (Verdict, &'static str) {
                 (Deny, "no spending at this level")
             } else {
                 (Ask, "over the daily limit: the owner decides")
+            }
+        }
+        Action::AskOwner { asked } => {
+            if asked < l.asks_per_day {
+                (Allow, "within the daily ask budget")
+            } else {
+                (
+                    Deny,
+                    "the person was asked as often today as this level allows",
+                )
             }
         }
     }

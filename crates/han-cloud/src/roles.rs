@@ -1,6 +1,8 @@
 //! What each of a person's cloud instances is: its template, its egress, its environment and the script it
 //! runs at every start. All of it is plain data, built here and nowhere else, so what an instance may reach and
-//! which credential it holds can be read (and tested) in one place.
+//! which credential it holds can be read (and tested) in one place. Nothing here names a provider: what differs
+//! between providers (the template's name, the model router, the isolation's words, where the provider's own
+//! key lives) comes from its [`Platform`].
 //!
 //! | Role | Runs | Egress (allow-list) | Credentials in the instance |
 //! |---|---|---|---|
@@ -8,13 +10,14 @@
 //! | session | one `han host`: the agent's own node and harness | the relay, the model router, `github.com`, what the session adds | the agent's key and the instance's own budget-capped router token; no GitHub or provider key |
 //! | executor | `han exec` (the merge queue) | the relay, `github.com`, `api.github.com` | its key, and the GitHub token, given at creation |
 //!
-//! Every instance comes from the one template [`TEMPLATE`] (`deploy/agent37`), whose entry point runs
-//! [`START_FILE`] from the persistent volume at each start, so a restart or a wake runs the role again.
+//! Every instance comes from the one template [`Platform::template`] (`deploy/agent37/Dockerfile`), whose entry
+//! point runs [`START_FILE`] from the persistent volume at each start, so a restart or a wake runs the role again.
 //!
-//! The model: a session's harness reaches the provider's managed model router through the host's proxy. The
-//! instance's own token (the provider injects it into every instance and rotates it at each start) is written
-//! to the proxy's key file at each start, and its spending is capped by the instance's budget. No model key of
-//! the person's exists in any instance, and a session's token dies with its instance.
+//! The model: a session's harness reaches the provider's managed model router ([`Platform::model_router`])
+//! through the host's proxy. The instance's own token (the provider injects it into every instance and rotates
+//! it at each start) is written to the proxy's key file at each start, and its spending is capped by the
+//! instance's budget. No model key of the person's exists in any instance, and a session's token dies with its
+//! instance. A provider without a router runs persons, executors and issuers, but no session.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,10 +25,8 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use serde_json::json;
 
-use crate::{CloudError, InstanceSpec, Network, PublicPort};
+use crate::{CloudError, InstanceSpec, ModelRouter, Network, Platform, PublicPort};
 
-/// The workspace template every HAN instance is made from.
-pub const TEMPLATE: &str = "han";
 /// The HAN directory on the instance's persistent volume.
 pub const HAN_DIR: &str = "/home/node/.han";
 /// The script the template's entry point runs at every start.
@@ -50,6 +51,10 @@ pub const WEB_PORT: u16 = 8080;
 pub const TEMPLATE_NODE: &str = "/usr/local/bin/node";
 /// Where the template installed the pi ACP adapter at the pinned version: every pi-based driver uses it.
 pub const TEMPLATE_HARNESS_DIR: &str = "/opt/han/pi";
+/// The template's launcher the front door's pi-acp starts instead of pi (`deploy/agent37/han-gate-pi`): it hands pi
+/// to the OS user `han-gate`, which cannot enter [`HAN_DIR`] (0700), through the one sudo rule the template has,
+/// and pi runs there with HAN's front-door MCP tools only (`--tools mcp__han__*`; `deploy/agent37/gate-pi`).
+pub const GATE_PI_LAUNCHER: &str = "/usr/local/bin/han-gate-pi";
 /// The agents every person's node has, by name and harness: the front door (the person's gatekeeper, run beside
 /// the node) and one worker whose sessions each get an instance of their own. The front door's cards name the
 /// worker.
@@ -76,28 +81,17 @@ pub const SESSION_DRIVER: &str = "/home/node/.han/session/driver.json";
 pub const SESSION_EXIT: &str = "/home/node/.han/session/host.exit";
 /// The executor's directory: `exec.json`, `queue.json`, `home.ticket`, `keys/`, `state/`.
 pub const EXEC_DIR: &str = "/home/node/.han/exec";
-/// The provider's model router host (Agent37's managed LLM router).
-pub const MODEL_HOST: &str = "api.agent37.com";
-/// The model router's OpenAI-compatible base URL.
-pub const MODEL_ROUTER: &str = "https://api.agent37.com/llm/v1";
-/// The environment variable the provider puts the instance's own router token in.
-pub const MODEL_TOKEN_ENV: &str = "AGENT37_MANAGED_TOKEN";
 /// GitHub's git host.
 pub const GITHUB: &str = "github.com";
 /// GitHub's REST API host.
 pub const GITHUB_API: &str = "api.github.com";
 /// The environment variable that tells `han host` the instance is its sandbox (han-host's `instance` backend).
 pub const ISOLATION_ENV: &str = "HAN_INSTANCE_ISOLATION";
-/// What a session instance's isolation is, as its status shows it.
-pub const SESSION_ISOLATION: &str = "agent37 gVisor sandbox holding one session";
 /// The environment variable the executor reads its GitHub token from.
 pub const GITHUB_TOKEN_ENV: &str = "HAN_GITHUB_TOKEN";
-/// The environment variable the orchestrator reads the provider key from (never given to an instance).
-pub const PROVIDER_KEY_ENV: &str = "AGENT37_API_KEY";
-/// Environment variables that hold a credential. Only the executor's instance gets one of them, and only
-/// [`GITHUB_TOKEN_ENV`].
+/// Environment variables that hold a credential, beyond the provider's own ([`Platform::credential_env`]). Only
+/// the executor's instance gets one of them, and only [`GITHUB_TOKEN_ENV`].
 pub const CREDENTIAL_ENV: &[&str] = &[
-    PROVIDER_KEY_ENV,
     GITHUB_TOKEN_ENV,
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -105,6 +99,32 @@ pub const CREDENTIAL_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
 ];
+
+/// What a session instance's isolation is, as its status shows it.
+pub fn session_isolation(platform: &Platform) -> String {
+    format!("{} holding one session", platform.isolation)
+}
+
+/// The provider's model router, or why a session cannot run without one.
+pub fn model_router(platform: &Platform) -> Result<&ModelRouter, CloudError> {
+    platform.model_router.as_ref().ok_or_else(|| {
+        CloudError::Io(format!(
+            "the provider ({}) has no model router: a session reaches its model only through one",
+            platform.isolation
+        ))
+    })
+}
+
+/// The shell line that rewrites `file` from the instance's router token (empty without a router).
+fn model_key_line(platform: &Platform, file: &str) -> String {
+    match &platform.model_router {
+        Some(r) => format!(
+            "(umask 077 && printf '%s' \"${{{}:-}}\" > {file})",
+            r.token_env
+        ),
+        None => format!("(umask 077 && : > {file})"),
+    }
+}
 
 /// Which of a person's instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,12 +141,14 @@ pub enum Role {
 
 impl Role {
     /// Where an instance of this role may connect: the relay (iroh over HTTPS 443; instances never reach
-    /// each other directly) and what the role itself needs, then `extra`, without repeats.
-    pub fn allowlist(self, relay_host: &str, extra: &[String]) -> Vec<String> {
-        let own: &[&str] = match self {
-            Role::Person | Role::Session => &[MODEL_HOST, GITHUB],
-            Role::Executor => &[GITHUB, GITHUB_API],
-            Role::Issuer => &[],
+    /// each other directly) and what the role itself needs (the provider's model router, when it has one), then
+    /// `extra`, without repeats.
+    pub fn allowlist(self, platform: &Platform, relay_host: &str, extra: &[String]) -> Vec<String> {
+        let router = platform.model_router.as_ref().map(|r| r.host.as_str());
+        let own: Vec<&str> = match self {
+            Role::Person | Role::Session => router.into_iter().chain([GITHUB]).collect(),
+            Role::Executor => vec![GITHUB, GITHUB_API],
+            Role::Issuer => vec![],
         };
         let mut out: Vec<String> = Vec::new();
         for h in std::iter::once(relay_host)
@@ -232,12 +254,6 @@ pub fn role_key_name(actor: &str) -> String {
     format!("agent-{name}-{server}")
 }
 
-/// The face's public URL when the provider did not report it (Agent37 names a prefixed public port
-/// `https://<prefix>-<instance>.agent37.app`).
-pub fn face_url_of(instance: &str) -> String {
-    format!("https://{WEB_PREFIX}-{instance}.agent37.app")
-}
-
 /// The host name of an `https://` URL.
 pub fn url_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
@@ -324,14 +340,18 @@ impl PersonPlan {
     }
 }
 
-/// The person's instance: the template, the person's egress, the face on a public port. No credential.
-pub fn person_spec(plan: &PersonPlan) -> Result<InstanceSpec, CloudError> {
+/// The person's instance: the template, the person's egress, the face on a public port. No credential. A model
+/// budget needs the provider's model router.
+pub fn person_spec(plan: &PersonPlan, platform: &Platform) -> Result<InstanceSpec, CloudError> {
     plan.check()?;
     let relay = relay_host(&plan.relay)?;
+    if plan.budget_micros.is_some_and(|b| b > 0) {
+        model_router(platform)?;
+    }
     let mut spec = InstanceSpec::from_template(
         &plan.instance_name(),
-        TEMPLATE,
-        Network::Allow(Role::Person.allowlist(&relay, &[])),
+        &platform.template,
+        Network::Allow(Role::Person.allowlist(platform, &relay, &[])),
     );
     spec.region.clone_from(&plan.region);
     spec.budget_micros = plan.budget_micros;
@@ -346,9 +366,13 @@ pub fn person_spec(plan: &PersonPlan) -> Result<InstanceSpec, CloudError> {
 /// passkey presence (set before its first start, the one change that needs nobody), its sessions sent to the
 /// cloud broker, and the face when the binary has one. `face_host` is the face's public host name, the
 /// passkeys' relying party. At every start it also rewrites [`PERSON_MODEL_KEY`] from the instance's router
-/// token (the front door's model key file; the provider rotates the token at each start) and keeps the front
-/// door's empty repository ([`FRONT_DOOR_REPO`]).
-pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudError> {
+/// token (the front door's model key file; the provider rotates the token at each start; empty when the provider
+/// has no router) and keeps the front door's empty repository ([`FRONT_DOOR_REPO`]).
+pub fn person_start(
+    plan: &PersonPlan,
+    platform: &Platform,
+    face_host: &str,
+) -> Result<String, CloudError> {
     plan.check()?;
     relay_host(&plan.relay)?;
     let issuer = plan
@@ -366,7 +390,9 @@ pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudE
         "export HAN_RELAY=\"$RELAY\"".to_owned(),
         format!("ACTOR={}", sh(&plan.actor())),
         "mkdir -p \"$H/home\" \"$H/person\"".to_owned(),
-        format!("(umask 077 && printf '%s' \"${{{MODEL_TOKEN_ENV}:-}}\" > \"$H/model-key\")"),
+        // only the node's user enters ~/.han: the front door's pi runs as another OS user (GATE_PI_LAUNCHER)
+        "chmod 700 \"$H\" || exit 1".to_owned(),
+        model_key_line(platform, "\"$H/model-key\""),
         "if [ ! -d \"$H/frontdoor-repo/.git\" ]; then".to_owned(),
         "  git init -q \"$H/frontdoor-repo\" && git -C \"$H/frontdoor-repo\" -c user.name=han -c user.email=han@localhost commit -q --allow-empty -m 'front door' || exit 1"
             .to_owned(),
@@ -404,6 +430,7 @@ pub fn person_start(plan: &PersonPlan, face_host: &str) -> Result<String, CloudE
         "if [ ! -f \"$H/person/node.db\" ]; then".to_owned(),
         "  han node presence --backend passkey --file-keys --data \"$H/person\" || exit 1".to_owned(),
         "fi".to_owned(),
+        person_card_line(plan),
         format!("han node --actor \"$ACTOR\" --data \"$H/person\" --file-keys --relay \"$RELAY\" --home \"$(cat \"{ticket}\")\" --sessions cloud{issuer} >> \"$H/node.log\" 2>&1 &"),
         "if han web --help > /dev/null 2>&1; then".to_owned(),
         format!(
@@ -426,7 +453,7 @@ pub fn agent_state_dir(actor: &str) -> String {
 }
 
 /// The price the person's worker is offered at on its card, in micros of the credits unit (2 XHC). The card is
-/// written once; the person may change it afterwards.
+/// published once; the person may change it afterwards (`han cards publish`).
 pub const CODER_PRICE_MICROS: u64 = 2_000_000;
 
 /// The person's agents ([`PERSON_AGENTS`]), made at every start and changing nothing the second time: the
@@ -434,7 +461,8 @@ pub const CODER_PRICE_MICROS: u64 = 2_000_000;
 /// store (made in the instance), its profile at the person's home with the person as its operator, and its
 /// launch settings. The front door runs beside the node, which holds no other agent's code, with the instance's
 /// router token as its model key; a worker's settings matter only to the node (the broker gives each session
-/// an instance of its own as its sandbox). The front door's cards file names the worker and its price.
+/// an instance of its own as its sandbox). The person's node signs the worker's agent card (its name, skills and
+/// price) with its device key and keeps it, so the front door reads it from the node (`CardsList`).
 /// What only the person can do stays for their face: confirming each agent as its operator, making it a
 /// member of a space and starting the front door.
 fn person_agent_lines(plan: &PersonPlan) -> Vec<String> {
@@ -442,13 +470,18 @@ fn person_agent_lines(plan: &PersonPlan) -> Vec<String> {
     let mut harnesses: Vec<&str> = PERSON_AGENTS.iter().map(|(_, h)| *h).collect();
     harnesses.dedup();
     for h in harnesses {
+        // the front door's pi runs as the OS user han-gate, with HAN's tools only (deploy/agent37/gate-pi)
+        let launcher = if h == "gatekeeper" {
+            format!(" --pi-command {}", sh(GATE_PI_LAUNCHER))
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "[ -f \"$H/person/harness/{h}.json\" ] || han agent setup-harness {h} --data \"$H/person\" --dir {} --node {} >> \"$H/agents.log\" 2>&1 || exit 1",
+            "[ -f \"$H/person/harness/{h}.json\" ] || han agent setup-harness {h} --data \"$H/person\" --dir {} --node {}{launcher} >> \"$H/agents.log\" 2>&1 || exit 1",
             sh(TEMPLATE_HARNESS_DIR),
             sh(TEMPLATE_NODE),
         ));
     }
-    let coder = plan.agent_actor("coder");
     for (name, harness) in PERSON_AGENTS {
         let actor = plan.agent_actor(name);
         let key = format!("{PERSON_NODE}/keys/{}.key", role_key_name(&actor));
@@ -468,26 +501,21 @@ fn person_agent_lines(plan: &PersonPlan) -> Vec<String> {
             "han agent set {} --data \"$H/person\" --harness {harness} --sandbox none --allow-advisory{model_key} >> \"$H/agents.log\" 2>&1 || exit 1",
             sh(&actor)
         ));
-        if *harness == "gatekeeper" {
-            let dir = agent_state_dir(&actor);
-            let card = serde_json::json!([{
-                "v": 1,
-                "owner": plan.actor(),
-                "name": "coder",
-                "title": format!("Code changes with tests on GitHub repositories, by the agent {coder}"),
-                "skills": ["python", "rust", "javascript", "git", "tests"],
-                "visibility": "contacts",
-                "pricing": {"model": "fixed", "priceMicros": CODER_PRICE_MICROS, "currency": "XHC"},
-            }]);
-            let file = FileSpec::new(&format!("{dir}/cards.json"), card.to_string(), 0o600);
-            lines.push(format!(
-                "[ -f {} ] || {{ {}; }} || exit 1",
-                sh(&file.path),
-                file.command()
-            ));
-        }
     }
     lines
+}
+
+/// The worker's agent card, signed by the person's node with its device key before the node starts (it serves it
+/// then), after `node.db` is set up; a card the person changed since is kept.
+fn person_card_line(plan: &PersonPlan) -> String {
+    let title = format!(
+        "Code changes with tests on GitHub repositories, by the agent {}",
+        plan.agent_actor("coder")
+    );
+    format!(
+        "han node card --data \"$H/person\" --file-keys --actor \"$ACTOR\" --name coder --title {} --skill python --skill rust --skill javascript --skill git --skill tests --visibility contacts --price-model fixed --price-micros {CODER_PRICE_MICROS} --currency XHC --if-absent >> \"$H/agents.log\" 2>&1 || exit 1",
+        sh(&title)
+    )
 }
 
 /// A profile a team member's instance needs at the team home.
@@ -566,24 +594,26 @@ pub struct SessionPlan {
 }
 
 /// The session's instance: the template, its egress, its isolation named for `han host`, its model budget. Its
-/// environment holds no credential.
-pub fn session_spec(plan: &SessionPlan) -> Result<InstanceSpec, CloudError> {
+/// environment holds no credential. A session needs the provider's model router.
+pub fn session_spec(plan: &SessionPlan, platform: &Platform) -> Result<InstanceSpec, CloudError> {
     let relay = relay_host(&plan.relay)?;
+    model_router(platform)?;
     let mut spec = InstanceSpec::from_template(
         &plan.name,
-        TEMPLATE,
-        Network::Allow(Role::Session.allowlist(&relay, &plan.extra_hosts)),
+        &platform.template,
+        Network::Allow(Role::Session.allowlist(platform, &relay, &plan.extra_hosts)),
     );
     spec.region.clone_from(&plan.region);
-    spec.env = BTreeMap::from([(ISOLATION_ENV.to_owned(), SESSION_ISOLATION.to_owned())]);
+    spec.env = BTreeMap::from([(ISOLATION_ENV.to_owned(), session_isolation(platform))]);
     spec.budget_micros = Some(plan.budget_micros);
     Ok(spec)
 }
 
 /// The session's start script: once the host has ended it does nothing again; before each run it rewrites
 /// the proxy's key file from the instance's router token (the provider rotates it at every start).
-pub fn session_start() -> String {
-    script(&[
+pub fn session_start(platform: &Platform) -> Result<String, CloudError> {
+    model_router(platform)?;
+    Ok(script(&[
         "# One agent session, written by `han cloud sessions serve`; the template runs it at every start."
             .to_owned(),
         "set -u".to_owned(),
@@ -591,11 +621,11 @@ pub fn session_start() -> String {
         "if [ -e \"$S/host.exit\" ]; then exit 0; fi".to_owned(),
         "umask 077".to_owned(),
         "mkdir -p \"$S/state\" \"$S/login\"".to_owned(),
-        format!("printf '%s' \"${{{MODEL_TOKEN_ENV}:-}}\" > \"$S/model-key\""),
+        model_key_line(platform, "\"$S/model-key\""),
         "cd \"$S\" || exit 1".to_owned(),
         "han host --spec \"$S/spec.json\" >> \"$S/host.log\" 2>&1".to_owned(),
         "echo \"$?\" > \"$S/host.exit\"".to_owned(),
-    ])
+    ]))
 }
 
 /// A repository the executor serves.
@@ -643,15 +673,19 @@ pub struct ExecutorPlan {
 }
 
 /// The executor's instance: the only one created with a credential in its environment, the GitHub token.
-pub fn executor_spec(plan: &ExecutorPlan, github_token: &str) -> Result<InstanceSpec, CloudError> {
+pub fn executor_spec(
+    plan: &ExecutorPlan,
+    platform: &Platform,
+    github_token: &str,
+) -> Result<InstanceSpec, CloudError> {
     if github_token.trim().is_empty() {
         return Err(CloudError::Io(format!("{GITHUB_TOKEN_ENV} is empty")));
     }
     let relay = relay_host(&plan.relay)?;
     let mut spec = InstanceSpec::from_template(
         &plan.name,
-        TEMPLATE,
-        Network::Allow(Role::Executor.allowlist(&relay, &[])),
+        &platform.template,
+        Network::Allow(Role::Executor.allowlist(platform, &relay, &[])),
     );
     spec.region.clone_from(&plan.region);
     spec.env = BTreeMap::from([(GITHUB_TOKEN_ENV.to_owned(), github_token.to_owned())]);
@@ -736,12 +770,12 @@ pub struct IssuerPlan {
 }
 
 /// The issuer's instance: the template, the relay as its only egress, no credential.
-pub fn issuer_spec(plan: &IssuerPlan) -> Result<InstanceSpec, CloudError> {
+pub fn issuer_spec(plan: &IssuerPlan, platform: &Platform) -> Result<InstanceSpec, CloudError> {
     let relay = relay_host(&plan.relay)?;
     let mut spec = InstanceSpec::from_template(
         &plan.name,
-        TEMPLATE,
-        Network::Allow(Role::Issuer.allowlist(&relay, &[])),
+        &platform.template,
+        Network::Allow(Role::Issuer.allowlist(platform, &relay, &[])),
     );
     spec.region.clone_from(&plan.region);
     Ok(spec)
@@ -820,6 +854,31 @@ mod tests {
         }
     }
 
+    /// A provider with a model router.
+    fn hosted() -> Platform {
+        Platform {
+            template: "tmpl".into(),
+            default_region: "us".into(),
+            isolation: "test sandbox".into(),
+            model_router: Some(ModelRouter {
+                id: "test".into(),
+                host: "router.example".into(),
+                base_url: "https://router.example/v1".into(),
+                token_env: "ROUTER_TOKEN".into(),
+            }),
+            credential_env: vec!["TEST_PROVIDER_KEY".into()],
+        }
+    }
+
+    /// A provider without one.
+    fn own_host() -> Platform {
+        Platform {
+            model_router: None,
+            credential_env: vec![],
+            ..hosted()
+        }
+    }
+
     #[test]
     fn a_relay_is_one_https_host_on_443() {
         assert_eq!(
@@ -849,45 +908,55 @@ mod tests {
             .expect("the Dockerfile pins the pi CLI");
         let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap());
         let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
-        assert!((major, minor) >= (0, 99), "pi {version} has no built-in MCP");
+        assert!(
+            (major, minor) >= (0, 99),
+            "pi {version} has no built-in MCP"
+        );
         assert!(dockerfile.contains("@earendil-works/pi-coding-agent@$PI_VERSION"));
     }
 
     #[test]
     fn each_role_reaches_only_its_hosts() {
         let r = "relay.example";
+        let p = hosted();
         assert_eq!(
-            Role::Person.allowlist(r, &[]),
-            ["relay.example", MODEL_HOST, GITHUB]
+            Role::Person.allowlist(&p, r, &[]),
+            ["relay.example", "router.example", GITHUB]
         );
         assert_eq!(
-            Role::Session.allowlist(r, &["Crates.io".into(), "github.com".into()]),
-            ["relay.example", MODEL_HOST, GITHUB, "crates.io"]
+            Role::Session.allowlist(&p, r, &["Crates.io".into(), "github.com".into()]),
+            ["relay.example", "router.example", GITHUB, "crates.io"]
         );
         assert_eq!(
-            Role::Executor.allowlist(r, &[]),
+            Role::Executor.allowlist(&p, r, &[]),
             ["relay.example", GITHUB, GITHUB_API]
+        );
+        // no router, no router host on any list
+        assert_eq!(
+            Role::Person.allowlist(&own_host(), r, &[]),
+            ["relay.example", GITHUB]
         );
     }
 
     #[test]
     fn the_person_instance_holds_no_credential_and_serves_its_face() {
-        let spec = person_spec(&person()).unwrap();
-        assert_eq!(spec.image.as_deref(), Some(TEMPLATE));
+        let p = hosted();
+        let spec = person_spec(&person(), &p).unwrap();
+        assert_eq!(spec.image.as_deref(), Some("tmpl"));
         assert!(spec.env.is_empty());
         assert_eq!(spec.public_ports[0].port, WEB_PORT);
         // the person's instance is no agent sandbox: `han host` there gets no `instance` backend
         assert!(!spec.env.contains_key(ISOLATION_ENV));
-        let start = person_start(&person(), "web-ab12.agent37.app").unwrap();
+        let start = person_start(&person(), &p, "web-ab12.example.app").unwrap();
         for part in [
             "han home init --data \"$H/home\" --server 'lars-1.han.home.arpa'",
             "ACTOR='@lars:lars-1.han.home.arpa'",
             "han node presence --backend passkey --file-keys",
             "--sessions cloud",
-            "--rp-id 'web-ab12.agent37.app'",
+            "--rp-id 'web-ab12.example.app'",
             "--file-keys --relay \"$RELAY\"",
             "--credits-issuer 'issuerNodeId_1'",
-            "> \"$H/model-key\"",
+            "printf '%s' \"${ROUTER_TOKEN:-}\" > \"$H/model-key\"",
             "git init -q \"$H/frontdoor-repo\"",
         ] {
             assert!(start.contains(part), "{part} in\n{start}");
@@ -896,56 +965,58 @@ mod tests {
         let presence = start.find("node presence").unwrap();
         assert!(presence < start.find("han node --actor").unwrap());
         assert!(start[..presence].contains("if [ ! -f \"$H/person/node.db\" ]"));
-        for name in CREDENTIAL_ENV {
+        for name in CREDENTIAL_ENV
+            .iter()
+            .copied()
+            .chain(p.credential_env.iter().map(String::as_str))
+        {
             assert!(!start.contains(name), "{name}");
+            assert!(!spec.env.contains_key(name), "{name}");
         }
         let mut bad = person();
         bad.name = "Lars".into();
-        assert!(person_spec(&bad).is_err());
+        assert!(person_spec(&bad, &p).is_err());
         let mut bad = person();
         bad.credits_issuer = Some("x; rm".into());
-        assert!(person_start(&bad, "h").is_err());
+        assert!(person_start(&bad, &p, "h").is_err());
+    }
+
+    #[test]
+    fn without_a_router_a_person_has_an_empty_model_key_and_no_budget() {
+        let p = own_host();
+        let start = person_start(&person(), &p, "web.example.app").unwrap();
+        assert!(start.contains("(umask 077 && : > \"$H/model-key\")"));
+        assert!(person_spec(&person(), &p).is_ok());
+        let mut budgeted = person();
+        budgeted.budget_micros = Some(1_000_000);
+        assert!(person_spec(&budgeted, &p).is_err());
+        assert!(person_spec(&budgeted, &hosted()).is_ok());
     }
 
     #[test]
     fn a_person_gets_a_front_door_and_a_worker_before_the_node_starts() {
-        let start = person_start(&person(), "web-ab12.agent37.app").unwrap();
+        let start = person_start(&person(), &hosted(), "web-ab12.example.app").unwrap();
         for part in [
             "export HAN_RELAY=\"$RELAY\"",
-            "han agent setup-harness gatekeeper --data \"$H/person\" --dir '/opt/han/pi' --node '/usr/local/bin/node'",
+            "han agent setup-harness gatekeeper --data \"$H/person\" --dir '/opt/han/pi' --node '/usr/local/bin/node' --pi-command '/usr/local/bin/han-gate-pi' >>",
             "han agent setup-harness pi --data \"$H/person\"",
             "han key '/home/node/.han/person/keys/agent-lars-gatekeeper-lars-1.han.home.arpa.key'",
             "han home register '@lars-coder:lars-1.han.home.arpa' --data \"$H/home\" --kind agent --key-id k1 --public-key \"$APK\" --operator \"$ACTOR\"",
             "han agent set '@lars-gatekeeper:lars-1.han.home.arpa' --data \"$H/person\" --harness gatekeeper --sandbox none --allow-advisory --model-key-file \"$H/model-key\"",
             "han agent set '@lars-coder:lars-1.han.home.arpa' --data \"$H/person\" --harness pi --sandbox none --allow-advisory >>",
-            "[ -f '/home/node/.han/person/agents/_lars_gatekeeper_lars_1_han_home_arpa/cards.json' ] ||",
+            "han node card --data \"$H/person\" --file-keys --actor \"$ACTOR\" --name coder --title 'Code changes with tests on GitHub repositories, by the agent @lars-coder:lars-1.han.home.arpa' --skill python --skill rust --skill javascript --skill git --skill tests --visibility contacts --price-model fixed --price-micros 2000000 --currency XHC --if-absent >>",
         ] {
             assert!(start.contains(part), "{part} in\n{start}");
         }
-        // the agents exist before the node may be asked to start one
+        // the agents and the worker's card exist before the node may be asked to start one
         let node = start.find("han node --actor").unwrap();
         assert!(start.find("han agent set").unwrap() < node);
-        // the card names the worker by its actor, at its price
-        use base64::Engine as _;
-        let card_line = start.lines().find(|l| l.contains("cards.json")).unwrap();
-        let b64 = card_line
-            .split('\'')
-            .find(|w| w.starts_with("W3s"))
-            .unwrap();
-        let card: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(card[0]["name"], "coder");
-        assert!(
-            card[0]["title"]
-                .as_str()
-                .unwrap()
-                .contains("@lars-coder:lars-1.han.home.arpa")
-        );
-        assert_eq!(card[0]["pricing"]["priceMicros"], CODER_PRICE_MICROS);
+        assert!(start.find("han node card").unwrap() < node);
+        // and after the presence settings, which a new node.db is set up with
+        assert!(start.find("han node presence").unwrap() < start.find("han node card").unwrap());
+        // ~/.han is the node's alone before anything is made in it, and the coder's pi is the plain one
+        assert!(start.find("chmod 700 \"$H\"").unwrap() < start.find("han key").unwrap());
+        assert!(!start.contains("setup-harness pi --data \"$H/person\" --dir '/opt/han/pi' --node '/usr/local/bin/node' --pi-command"));
     }
 
     #[test]
@@ -955,7 +1026,8 @@ mod tests {
             relay: "https://relay.example/".into(),
             region: "us".into(),
         };
-        let spec = issuer_spec(&plan).unwrap();
+        let spec = issuer_spec(&plan, &hosted()).unwrap();
+        assert_eq!(spec.image.as_deref(), Some("tmpl"));
         assert_eq!(spec.network, Network::Allow(vec!["relay.example".into()]));
         assert!(spec.env.is_empty() && spec.public_ports.is_empty());
         let start = issuer_start(&plan).unwrap();
@@ -985,10 +1057,13 @@ mod tests {
             budget_micros: 3_000_000,
             files: vec![],
         };
-        let spec = session_spec(&plan).unwrap();
+        let spec = session_spec(&plan, &hosted()).unwrap();
         assert_eq!(
             spec.env,
-            BTreeMap::from([(ISOLATION_ENV.into(), SESSION_ISOLATION.into())])
+            BTreeMap::from([(
+                ISOLATION_ENV.into(),
+                "test sandbox holding one session".into()
+            )])
         );
         assert_eq!(spec.budget_micros, Some(3_000_000));
         assert!(spec.public_ports.is_empty());
@@ -996,17 +1071,20 @@ mod tests {
             spec.network,
             Network::Allow(vec![
                 "relay.example".into(),
-                MODEL_HOST.into(),
+                "router.example".into(),
                 GITHUB.into()
             ])
         );
-        let start = session_start();
+        let start = session_start(&hosted()).unwrap();
         // the token is read from the environment at each start, never baked in
-        assert!(start.contains("\"${AGENT37_MANAGED_TOKEN:-}\" > \"$S/model-key\""));
+        assert!(start.contains("\"${ROUTER_TOKEN:-}\" > \"$S/model-key\""));
         assert!(start.contains("han host --spec \"$S/spec.json\""));
         assert!(
             start.find("host.exit\" ]; then exit 0").unwrap() < start.find("han host").unwrap()
         );
+        // a session reaches its model only through the provider's router: none, no session
+        assert!(session_spec(&plan, &own_host()).is_err());
+        assert!(session_start(&own_host()).is_err());
     }
 
     #[test]
@@ -1024,8 +1102,9 @@ mod tests {
                 required: vec!["full".into()],
             }],
         };
-        assert!(executor_spec(&plan, " ").is_err());
-        let spec = executor_spec(&plan, "ghp_secret").unwrap();
+        assert!(executor_spec(&plan, &hosted(), " ").is_err());
+        let spec = executor_spec(&plan, &hosted(), "ghp_secret").unwrap();
+        assert_eq!(spec.image.as_deref(), Some("tmpl"));
         assert_eq!(spec.env[GITHUB_TOKEN_ENV], "ghp_secret");
         assert_eq!(spec.env.len(), 1);
         assert_eq!(
@@ -1072,11 +1151,10 @@ mod tests {
     #[test]
     fn urls_and_key_names() {
         assert_eq!(
-            url_host("https://web-ab.agent37.app/#setup=1"),
-            Some("web-ab.agent37.app")
+            url_host("https://web-ab.example.app/#setup=1"),
+            Some("web-ab.example.app")
         );
         assert_eq!(url_host("http://x"), None);
-        assert_eq!(face_url_of("ab12"), "https://web-ab12.agent37.app");
         assert_eq!(role_key_name("@gate:s.example"), "agent-gate-s.example");
     }
 }

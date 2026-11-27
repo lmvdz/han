@@ -39,3 +39,17 @@ relay list alone turns n0's relays and n0's discovery off; a key-only ticket the
 The team relay `https://relay.3-16-206-80.sslip.io/` (AWS us-east-2, iroh-relay 1.3.0): a `han dial --home-ticket … hello`
 from Windows to a home that advertised only that relay connected through it (`network_path=Relay(https://relay.3-16-206-80.sslip.io/)`)
 in 0.55 s per process including endpoint start, and through a direct path once hole punching succeeded (0.08–0.1 s).
+
+## Dial benchmark (Round 2)
+
+`cargo run --release -p han-net --example dial_bench --locked -j 1 -- --samples 50`
+uses fresh dialers for each sample. The direct leg uses same-host loopback; the
+relayed leg disables direct IP transport and uses the team relay.
+
+| Path | Dial p50 | Dial p95 | Relay readiness p50 |
+|---|---:|---:|---:|
+| Direct loopback | 1.3 ms | 2.5 ms | — |
+| Forced team relay | 98.3 ms | 99.9 ms | 654.4 ms |
+
+Dial timing excludes relay readiness. These results do not measure WAN-direct latency
+or signup time. See [raw samples](reviews/round-2/p1-dial-loopback.txt).

@@ -22,11 +22,15 @@ const FRAME_RESERVE: usize = 256;
 
 /// The order in which the items of each paged map are sent. Section 3 says only that they are taken "in
 /// order"; the reference model sends them in insertion order, oldest first, which is what this tracks: a key
-/// joins the end of its list when a record adds it to the map and leaves it when a record removes it.
-#[derive(Clone, Debug, Default)]
+/// joins the end of its list when a record adds it to the map and leaves it when a record removes it. It is
+/// not a function of the state, so a snapshot keeps it with the state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MapOrder {
     lists: [Vec<String>; 7],
 }
+
+/// The sizes of the paged maps of a state, before a record is folded.
+pub type Sizes = [usize; 7];
 
 fn keys_of(state: &SpaceState, map: usize) -> Vec<&str> {
     match map {
@@ -44,26 +48,50 @@ fn keys_of(state: &SpaceState, map: usize) -> Vec<&str> {
     }
 }
 
+fn size_of(state: &SpaceState, map: usize) -> usize {
+    match map {
+        0 => state.roles.len(),
+        1 => state.role_history.len(),
+        2 => state.tasks.len(),
+        3 => state.effects.len(),
+        4 => state.sessions.len(),
+        5 => state.guarded.0.len(),
+        _ => state.profile.as_ref().map_or(0, |p| p.keys.len()),
+    }
+}
+
+/// The sizes of the paged maps of `state` (all zero before the first record).
+pub fn sizes(state: Option<&SpaceState>) -> Sizes {
+    std::array::from_fn(|m| state.map_or(0, |s| size_of(s, m)))
+}
+
 impl MapOrder {
-    /// Updates the order for the record that took the state from `old` to `new`.
-    pub fn advance(&mut self, old: Option<&SpaceState>, new: &SpaceState) {
+    /// Updates the order for the record that took the state from one whose maps had `before` items to `new`.
+    pub fn advance(&mut self, before: Sizes, new: &SpaceState) {
         for (map, list) in self.lists.iter_mut().enumerate() {
-            let now = keys_of(new, map);
-            let before = old.map_or(0, |o| keys_of(o, map).len());
-            if now.len() > before {
+            let now = size_of(new, map);
+            if now > before[map] {
                 let known: std::collections::HashSet<&str> =
                     list.iter().map(String::as_str).collect();
-                let added: Vec<String> = now
+                let added: Vec<String> = keys_of(new, map)
                     .into_iter()
                     .filter(|k| !known.contains(k))
                     .map(str::to_owned)
                     .collect();
                 list.extend(added);
-            } else if now.len() < before {
-                let keep: std::collections::HashSet<&str> = now.into_iter().collect();
+            } else if now < before[map] {
+                let keep: std::collections::HashSet<&str> = keys_of(new, map).into_iter().collect();
                 list.retain(|k| keep.contains(k.as_str()));
             }
         }
+    }
+
+    /// Whether every list holds exactly the keys of its map in `state` (a stored order is checked so).
+    pub fn matches(&self, state: &SpaceState) -> bool {
+        self.lists.iter().enumerate().all(|(map, list)| {
+            let keys: std::collections::HashSet<&str> = keys_of(state, map).into_iter().collect();
+            list.len() == keys.len() && list.iter().all(|k| keys.contains(k.as_str()))
+        })
     }
 }
 

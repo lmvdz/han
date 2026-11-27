@@ -113,7 +113,7 @@ impl Home {
         let public = PublicKey::from_base64url(&key.public_key).map_err(|_| denied())?;
         auth::verify_hello(&public, proof, challenge, &self.server, nodes.map(|n| n.0))
             .map_err(|_| denied())?;
-        let heads = self.heads_for(&g, who, known_heads.unwrap_or(&Value::Array(vec![])))?;
+        let heads = self.heads_for(who, known_heads.unwrap_or(&Value::Array(vec![])))?;
         Ok(jv::obj([
             ("limits", self.limits_value(&g)),
             (
@@ -129,7 +129,7 @@ impl Home {
     }
 
     /// R-15: the latest receipt of each space the asker named and may read.
-    fn heads_for(&self, g: &Inner, who: &str, known: &Value) -> Result<Vec<Value>> {
+    fn heads_for(&self, who: &str, known: &Value) -> Result<Vec<Value>> {
         let list = known
             .as_array()
             .filter(|l| l.len() <= MAX_FOLLOWS)
@@ -140,24 +140,14 @@ impl Home {
             let Some(sp) = h.get("space").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(s) = g.spaces.get(sp) else {
+            let Some(head) = self.head_of(sp) else {
                 continue;
             };
-            if seen.insert(sp) && can_read(&s.state, who, s.state.head) {
-                let last = s.records.last().map(|r| &r.receipt);
-                if let Some(r) = last {
-                    out.push(json::to_value(r).map_err(WireError::from_json)?);
-                }
+            if seen.insert(sp) && can_read(&head.state, who, head.state.head) {
+                out.push(json::to_value(&head.receipt).map_err(WireError::from_json)?);
             }
         }
         Ok(out)
-    }
-
-    pub(crate) fn held<'a>(&self, g: &'a Inner, space: &str) -> Result<&'a Space> {
-        self.route(g, space)?;
-        g.spaces
-            .get(space)
-            .ok_or_else(|| WireError::not_found("no such space"))
     }
 
     /// `read`: the records after `after` that the reader may read, at most `limit`; with `follow`, the live
@@ -179,44 +169,47 @@ impl Home {
         if !(1..=1000).contains(&limit) {
             return Err(WireError::invalid("limit"));
         }
-        let mut g = self.lock();
-        let s = self.held(&g, space)?;
-        if !readable_any(&s.state, who) {
-            return Err(WireError::not_found("no such space"));
-        }
-        let mut items = Vec::new();
-        if let Some(known) = known_heads {
-            let heads = self.heads_for(&g, who, known)?;
-            items.push(jv::obj([
-                ("type", jv::s("heads")),
-                ("heads", Value::Array(heads)),
-            ]));
-        }
-        let state = &s.state;
-        let start = usize::try_from(after)
-            .unwrap_or(usize::MAX)
-            .min(s.records.len());
-        for rec in s.records[start..]
-            .iter()
-            .filter(|r| can_read(state, who, r.receipt.seq))
-            .take(usize::try_from(limit).unwrap_or(1000))
-        {
-            items.push(record_item(rec)?);
-        }
-        let head = state.head;
-        let live = if follow {
-            let (sub, live) = g.subs.make(who, head, false, conn);
-            let id = SubId(sub.id);
-            g.subs
-                .by_space
-                .entry(space.to_owned())
-                .or_default()
-                .push(sub);
-            Some((id, live))
-        } else {
-            None
-        };
-        Ok(Feed { items, live })
+        self.with_log(
+            space,
+            || WireError::not_found("no such space"),
+            |s, head, g| {
+                let state = &head.state;
+                if !readable_any(state, who) {
+                    return Err(WireError::not_found("no such space"));
+                }
+                let mut items = Vec::new();
+                if let Some(known) = known_heads {
+                    let heads = self.heads_for(who, known)?;
+                    items.push(jv::obj([
+                        ("type", jv::s("heads")),
+                        ("heads", Value::Array(heads)),
+                    ]));
+                }
+                let start = usize::try_from(after)
+                    .unwrap_or(usize::MAX)
+                    .min(s.records.len());
+                for rec in s.records[start..]
+                    .iter()
+                    .filter(|r| can_read(state, who, r.receipt.seq))
+                    .take(usize::try_from(limit).unwrap_or(1000))
+                {
+                    items.push(record_item(rec)?);
+                }
+                let live = if follow {
+                    let (sub, live) = g.subs.make(who, state.head, false, conn);
+                    let id = SubId(sub.id);
+                    g.subs
+                        .by_space
+                        .entry(space.to_owned())
+                        .or_default()
+                        .push(sub);
+                    Some((id, live))
+                } else {
+                    None
+                };
+                Ok(Feed { items, live })
+            },
+        )
     }
 
     /// `subscribe`: records and signals; with `after`, the records after it replayed atomically with
@@ -228,52 +221,51 @@ impl Home {
         space: &str,
         after: Option<u64>,
     ) -> Result<Feed> {
-        let mut g = self.lock();
-        self.route(&g, space)?;
-        let Some(s) = g.spaces.get(space) else {
-            return Err(if space.starts_with("profile:") {
+        let missing = || {
+            if space.starts_with("profile:") {
                 WireError::denied("cannot follow this space")
             } else {
                 WireError::not_found("no such space")
-            });
-        };
-        if !can_read(&s.state, who, s.state.head) {
-            return Err(WireError::denied("cannot follow this space"));
-        }
-        let state = &s.state;
-        let mut items = Vec::new();
-        if let Some(after) = after {
-            let start = usize::try_from(after)
-                .unwrap_or(usize::MAX)
-                .min(s.records.len());
-            for rec in s.records[start..]
-                .iter()
-                .filter(|r| can_read(state, who, r.receipt.seq))
-            {
-                items.push(record_item(rec)?);
             }
-        }
-        let head = state.head;
-        let own_profile = space == format!("profile:{who}");
-        let signals = !space.starts_with("profile:") || own_profile;
-        let (sub, live) = g.subs.make(who, head, signals, conn);
-        let id = SubId(sub.id);
-        if own_profile {
-            // G-03: the notices of the actor's own profile go to this subscription, and only to it.
+        };
+        self.with_log(space, missing, |s, head, g| {
+            let state = &head.state;
+            if !can_read(state, who, state.head) {
+                return Err(WireError::denied("cannot follow this space"));
+            }
+            let mut items = Vec::new();
+            if let Some(after) = after {
+                let start = usize::try_from(after)
+                    .unwrap_or(usize::MAX)
+                    .min(s.records.len());
+                for rec in s.records[start..]
+                    .iter()
+                    .filter(|r| can_read(state, who, r.receipt.seq))
+                {
+                    items.push(record_item(rec)?);
+                }
+            }
+            let own_profile = space == format!("profile:{who}");
+            let signals = !space.starts_with("profile:") || own_profile;
+            let (sub, live) = g.subs.make(who, state.head, signals, conn);
+            let id = SubId(sub.id);
+            if own_profile {
+                // G-03: the notices of the actor's own profile go to this subscription, and only to it.
+                g.subs
+                    .notices
+                    .entry(who.to_owned())
+                    .or_default()
+                    .push(sub.duplicate());
+            }
             g.subs
-                .notices
-                .entry(who.to_owned())
+                .by_space
+                .entry(space.to_owned())
                 .or_default()
-                .push(sub.duplicate());
-        }
-        g.subs
-            .by_space
-            .entry(space.to_owned())
-            .or_default()
-            .push(sub);
-        Ok(Feed {
-            items,
-            live: Some((id, live)),
+                .push(sub);
+            Ok(Feed {
+                items,
+                live: Some((id, live)),
+            })
         })
     }
 
@@ -301,7 +293,7 @@ impl Home {
             if !notice {
                 return Err(WireError::denied("only server notices on profile spaces"));
             }
-            if !g.spaces.contains_key(space) {
+            if !self.hosts(space) {
                 return Err(WireError::not_found("no such profile"));
             }
             let item = signal_item(actor, body);
@@ -310,7 +302,7 @@ impl Home {
             }
             return Ok(());
         }
-        let Some(s) = g.spaces.get(space) else {
+        let Some(head) = self.head_of(space) else {
             return Err(WireError::not_found(space));
         };
         if let Some(relay) = relayed_by
@@ -320,10 +312,10 @@ impl Home {
                 "a server may relay signals only from its own actors",
             ));
         }
-        if !can_read(&s.state, actor, s.state.head) {
+        if !can_read(&head.state, actor, head.state.head) {
             return Err(WireError::denied("cannot read this space"));
         }
-        let state = Arc::clone(&s.state);
+        let state = Arc::clone(&head.state);
         let item = signal_item(actor, body);
         if let Some(subs) = g.subs.by_space.get_mut(space) {
             subs.retain(|sub| {
@@ -351,13 +343,16 @@ impl Home {
                     .map(|(a, v)| (a.clone(), v.for_policy()))
                     .collect(),
             )?;
-            let new = han_core::policy::fold(
-                state.as_ref(),
-                &han_core::policy::Record::from_log_record(rec)?,
-                &ctx,
-            )?;
-            order.advance(state.as_ref(), &new);
-            state = Some(new);
+            let record = han_core::policy::Record::from_log_record(rec)?;
+            let before = paging::sizes(state.as_ref());
+            let now = match state.as_mut() {
+                Some(st) => {
+                    han_core::policy::fold_into(st, &record, &ctx)?;
+                    st
+                }
+                None => state.insert(han_core::policy::fold(None, &record, &ctx)?),
+            };
+            order.advance(before, now);
         }
         state
             .map(|st| (st, order))
@@ -366,9 +361,22 @@ impl Home {
 
     /// `state` (section 3): one page of the `StateView`, or the effect or agent view.
     pub(crate) fn state(&self, who: &str, space: &str, sel: &StateSel<'_>) -> Result<Value> {
-        let g = self.lock();
-        let s = self.held(&g, space)?;
-        let head = s.state.head;
+        self.with_log(
+            space,
+            || WireError::not_found("no such space"),
+            |s, head, g| self.state_in(who, s, &head.state, g, sel),
+        )
+    }
+
+    fn state_in(
+        &self,
+        who: &str,
+        s: &Space,
+        current: &Arc<SpaceState>,
+        g: &Inner,
+        sel: &StateSel<'_>,
+    ) -> Result<Value> {
+        let head = current.head;
         let n_exclusive = [sel.cursor, sel.effect, sel.agent].iter().flatten().count();
         if n_exclusive > 1 || (sel.at.is_some() && (sel.cursor.is_some() || sel.effect.is_some())) {
             return Err(WireError::invalid(
@@ -401,15 +409,15 @@ impl Home {
         {
             return Err(WireError::invalid("agent must be an ActorId"));
         }
-        if !can_read(&s.state, who, at) {
-            return Err(if readable_any(&s.state, who) {
+        if !can_read(current, who, at) {
+            return Err(if readable_any(current, who) {
                 WireError::denied("state needs read rights at that seq")
             } else {
                 WireError::not_found("no such space")
             });
         }
         let (state, order) = if at == head {
-            (SpaceState::clone(&s.state), s.order.clone())
+            (SpaceState::clone(current), s.order.clone())
         } else {
             self.state_at(s, at)?
         };

@@ -1,30 +1,34 @@
-//! `han cloud`: a person's HAN on a compute provider (Agent37), with nothing on their own hardware but a
-//! passkey (docs/cloud.md).
+//! `han cloud`: a person's HAN on a compute provider, with nothing on their own hardware but a passkey
+//! (docs/cloud.md). The provider is `--provider` (or `HAN_CLOUD_PROVIDER`), one of `han_cloud::provider::NAMES`,
+//! configured from its own environment variables (docs/plugin-points.md); nothing below names one.
 //!
 //! * `han cloud person up|down`: the person's instance: their home, their node (passkey presence, file keys,
 //!   sessions sent to the cloud) and their face on a public URL.
-//! * `han cloud sessions serve`: the broker: each session the person's node queues runs on a fresh gVisor
+//! * `han cloud sessions serve`: the broker: each session the person's node queues runs on a fresh sandboxed
 //!   instance of its own, with no credential, and its instance is deleted when it ends.
 //! * `han cloud executor up|down`: the executor, the only instance with the GitHub token.
 //! * `han cloud local …` (hidden): what the broker runs inside the person's instance to read and answer the queue.
 //!
-//! The provider key is read from `AGENT37_API_KEY` and the GitHub token from `HAN_GITHUB_TOKEN`, in this process
-//! only; neither is written anywhere, and only the executor's instance is given the token.
+//! The provider's credential is read from its environment and the GitHub token from `HAN_GITHUB_TOKEN`, in this
+//! process only; neither is written anywhere, and only the executor's instance is given the token.
 
 mod broker;
 pub mod queue;
+mod signup;
 pub mod spawner;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clap::builder::PossibleValuesParser;
 use clap::{Args, Subcommand};
-use han_cloud::agent37::Agent37;
 use han_cloud::orchestrate;
+use han_cloud::provider::{NAMES, PROVIDER_ENV, Provider};
 use han_cloud::roles::{
-    self, ExecRepo, ExecutorPlan, GITHUB_TOKEN_ENV, MODEL_ROUTER, PERSON_HOME, PersonPlan,
-    SESSION_DRIVER, SESSION_KEYS, SESSION_LOGIN, SESSION_MODEL_KEY, SESSION_STATE, sh,
+    self, ExecRepo, ExecutorPlan, GITHUB_TOKEN_ENV, PERSON_HOME, PersonPlan, SESSION_DRIVER,
+    SESSION_KEYS, SESSION_LOGIN, SESSION_MODEL_KEY, SESSION_STATE, sh,
 };
+use han_cloud::{ComputeProvider, ModelRouter};
 use han_host::driver::{CredentialMode, KeyHeader, builtin};
 use han_registry::{Dirs, HarnessSpec, HostSpec, SandboxPolicy};
 
@@ -36,10 +40,17 @@ pub const TEMPLATE_NODE: &str = roles::TEMPLATE_NODE;
 pub const TEMPLATE_PI_ADAPTER: &str = "/opt/han/pi/node_modules/pi-acp";
 /// The team relay.
 const TEAM_RELAY: &str = "https://relay.3-16-206-80.sslip.io/";
+/// How long `executor up` waits for the person's node to read the executor's new profile from the home.
+const PROFILE_WAIT_SECS: u64 = 180;
 
 /// Options of `han cloud`.
 #[derive(Args)]
 pub struct CloudArgs {
+    /// The compute provider: `agent37` (hosted gVisor sandboxes) or `ssh` (gVisor containers on a host of one's
+    /// own, prepared by `deploy/ssh-host/setup.sh`). Each reads its configuration from its environment
+    /// (docs/cloud.md).
+    #[arg(long, global = true, env = PROVIDER_ENV, default_value = "agent37", value_parser = PossibleValuesParser::new(NAMES))]
+    provider: String,
     #[command(subcommand)]
     cmd: CloudCmd,
 }
@@ -66,11 +77,53 @@ enum CloudCmd {
         #[command(subcommand)]
         cmd: CreditsCmd,
     },
+    /// The sign-up page: a person opens its link, types a name and taps Sign up; their instance is made with the
+    /// provider key held here, and their browser goes on to their face to create a passkey.
+    Signup {
+        #[command(subcommand)]
+        cmd: SignupCmd,
+    },
     /// Inside a person's instance: the session queue, for the broker.
     #[command(hide = true)]
     Local {
         #[command(subcommand)]
         cmd: LocalCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SignupCmd {
+    /// Serves the sign-up page until stopped. Prints `link <url>` (hand it to the people who may sign up) and one
+    /// `signup instance … actor … node … face …` line per person.
+    Serve {
+        /// Where the page listens (put it behind HTTPS to hand the link out beyond this machine).
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        bind: std::net::SocketAddr,
+        /// The team's home: a person's instance that runs it. Without it, the first person to sign up founds it.
+        #[arg(long)]
+        team: Option<String>,
+        /// The ServerName of the home the first person founds (default `<name>-<random>.han.home.arpa`).
+        #[arg(long, conflicts_with = "team")]
+        server: Option<String>,
+        /// The team relay (one `https://` URL).
+        #[arg(long, default_value = TEAM_RELAY)]
+        relay: String,
+        /// The provider region (default: the provider's own).
+        #[arg(long)]
+        region: Option<String>,
+        /// Model budget of each person's own instance (their front door), in US cents.
+        #[arg(long, default_value_t = 0)]
+        budget_cents: u64,
+        /// The node id of the credits issuer.
+        #[arg(long, env = "HAN_CREDITS_ISSUER")]
+        credits_issuer: Option<String>,
+        /// How many people may sign up through this server.
+        #[arg(long, default_value_t = 10)]
+        max: usize,
+        /// How long to wait for a new person's face to answer at its public URL before their browser is sent
+        /// there, in seconds (0: do not wait).
+        #[arg(long, default_value_t = 180)]
+        face_wait_secs: u64,
     },
 }
 
@@ -92,9 +145,9 @@ enum PersonCmd {
         /// the person and their agents are registered at the team's (its ServerName is theirs).
         #[arg(long)]
         team: Option<String>,
-        /// The provider region.
-        #[arg(long, default_value = "us")]
-        region: String,
+        /// The provider region (default: the provider's own).
+        #[arg(long)]
+        region: Option<String>,
         /// Model budget of the person's own instance, in US cents (its front-door agent).
         #[arg(long, default_value_t = 0)]
         budget_cents: u64,
@@ -120,9 +173,9 @@ enum SessionsCmd {
         /// The team relay (one `https://` URL).
         #[arg(long, default_value = TEAM_RELAY)]
         relay: String,
-        /// The provider region of session instances.
-        #[arg(long, default_value = "us")]
-        region: String,
+        /// The provider region of session instances (default: the provider's own).
+        #[arg(long)]
+        region: Option<String>,
         /// The model router's model (`default` is the router's own pick).
         #[arg(long, default_value = "default")]
         model: String,
@@ -145,7 +198,8 @@ enum SessionsCmd {
 #[allow(clippy::large_enum_variant)]
 enum ExecutorCmd {
     /// Creates the executor's instance with `HAN_GITHUB_TOKEN` in its environment, makes its key there and
-    /// starts `han exec` with the merge queue. With `--person`, registers its profile at the person's home.
+    /// starts `han exec` with the merge queue. With `--person` and `--operator`, registers its profile at the
+    /// person's home and returns once the person's node has read it (so the operator's face can confirm it).
     Up {
         /// The executor actor (`@exec:<server>`).
         #[arg(long)]
@@ -175,9 +229,9 @@ enum ExecutorCmd {
         /// The team relay (one `https://` URL).
         #[arg(long, default_value = TEAM_RELAY)]
         relay: String,
-        /// The provider region.
-        #[arg(long, default_value = "us")]
-        region: String,
+        /// The provider region (default: the provider's own).
+        #[arg(long)]
+        region: Option<String>,
     },
     /// Deletes the executor's instance.
     Down {
@@ -195,9 +249,9 @@ enum CreditsCmd {
         /// The team relay (one `https://` URL).
         #[arg(long, default_value = TEAM_RELAY)]
         relay: String,
-        /// The provider region.
-        #[arg(long, default_value = "us")]
-        region: String,
+        /// The provider region (default: the provider's own).
+        #[arg(long)]
+        region: Option<String>,
         /// The instance's name.
         #[arg(long, default_value = "han-credits")]
         name: String,
@@ -298,7 +352,7 @@ pub fn session_host_spec(spec: &HostSpec, relay: &str) -> Result<HostSpec, Strin
 
 /// The pi driver pointed at the provider's OpenAI-compatible model router: the proxy holds the instance's token
 /// and sends it as a bearer; the agent sees a dummy.
-pub fn router_driver(model: &str) -> Result<String, String> {
+pub fn router_driver(router: &ModelRouter, model: &str) -> Result<String, String> {
     broker::check_model(model)?;
     let mut d = builtin("pi").ok_or("the pi driver is not built in")?;
     let dummy_key = match &d.credentials {
@@ -306,11 +360,11 @@ pub fn router_driver(model: &str) -> Result<String, String> {
         CredentialMode::Subscription { .. } => "han-dummy-key-not-a-secret".into(),
     };
     d.credentials = CredentialMode::ApiKey {
-        provider_base: MODEL_ROUTER.into(),
+        provider_base: router.base_url.clone(),
         header: KeyHeader::Bearer,
         dummy_key,
         paths: vec!["/chat/completions".into(), "/models".into()],
-        provider_id: Some("agent37".into()),
+        provider_id: Some(router.id.clone()),
         api: Some("openai-completions".into()),
         models: vec![model.to_owned()],
         ca_file: None,
@@ -328,19 +382,59 @@ fn cents_to_micros(cents: u64) -> u64 {
     cents.saturating_mul(10_000)
 }
 
-fn provider() -> Res<Agent37> {
-    Ok(Agent37::from_env()?)
+/// The provider `name` (`--provider`), configured from its environment.
+fn provider(name: &str) -> Res<Provider> {
+    Ok(Provider::from_env(name)?)
+}
+
+/// `region`, or the provider's own; checked either way.
+fn region_of(p: &impl ComputeProvider, region: Option<String>) -> Res<String> {
+    let region = region.unwrap_or_else(|| p.platform().default_region);
+    broker::check_region(&region)?;
+    Ok(region)
 }
 
 /// `han cloud`.
 pub async fn run(args: CloudArgs) -> Res<()> {
+    let name = args.provider.as_str();
     match args.cmd {
         CloudCmd::Local { cmd } => local(cmd),
-        CloudCmd::Person { cmd } => person(cmd).await,
-        CloudCmd::Sessions { cmd } => sessions(cmd).await,
-        CloudCmd::Executor { cmd } => executor(cmd).await,
-        CloudCmd::Credits { cmd } => credits(cmd).await,
+        CloudCmd::Person { cmd } => person(name, cmd).await,
+        CloudCmd::Sessions { cmd } => sessions(name, cmd).await,
+        CloudCmd::Executor { cmd } => executor(name, cmd).await,
+        CloudCmd::Credits { cmd } => credits(name, cmd).await,
+        CloudCmd::Signup { cmd } => signup_cmd(name, cmd).await,
     }
+}
+
+async fn signup_cmd(provider_name: &str, cmd: SignupCmd) -> Res<()> {
+    let SignupCmd::Serve {
+        bind,
+        team,
+        server,
+        relay,
+        region,
+        budget_cents,
+        credits_issuer,
+        max,
+        face_wait_secs,
+    } = cmd;
+    let p = provider(provider_name)?;
+    let region = region_of(&p, region)?;
+    let team = match team {
+        Some(instance) => Some(signup::team_of(&p, &instance).await?),
+        None => None,
+    };
+    let terms = signup::Terms {
+        relay,
+        region,
+        budget_micros: Some(cents_to_micros(budget_cents)).filter(|b| *b > 0),
+        credits_issuer,
+        server,
+        max,
+        face_wait: (face_wait_secs > 0).then(|| Duration::from_secs(face_wait_secs)),
+    };
+    signup::serve(signup::Signups::new(p, terms, random_hex(16)?, team), bind).await
 }
 
 fn local(cmd: LocalCmd) -> Res<()> {
@@ -362,7 +456,7 @@ fn local(cmd: LocalCmd) -> Res<()> {
 }
 
 /// The ServerName of the home the person's instance `home` runs (its `home.json`).
-async fn team_server(p: &Agent37, home: &str) -> Res<String> {
+async fn team_server(p: &impl ComputeProvider, home: &str) -> Res<String> {
     let text = orchestrate::run_ok(
         p,
         home,
@@ -382,7 +476,7 @@ fn server_of_settings(text: &str) -> Res<String> {
         .ok_or_else(|| "the team's home names no ServerName".into())
 }
 
-async fn person(cmd: PersonCmd) -> Res<()> {
+async fn person(provider_name: &str, cmd: PersonCmd) -> Res<()> {
     match cmd {
         PersonCmd::Up {
             name,
@@ -393,8 +487,8 @@ async fn person(cmd: PersonCmd) -> Res<()> {
             budget_cents,
             credits_issuer,
         } => {
-            broker::check_region(&region)?;
-            let p = provider()?;
+            let p = provider(provider_name)?;
+            let region = region_of(&p, region)?;
             let server = match (server, &team) {
                 (Some(s), _) => s,
                 (None, Some(home)) => team_server(&p, home).await?,
@@ -426,14 +520,14 @@ async fn person(cmd: PersonCmd) -> Res<()> {
             Ok(())
         }
         PersonCmd::Down { instance } => {
-            orchestrate::person_down(&provider()?, &instance).await?;
+            orchestrate::person_down(&provider(provider_name)?, &instance).await?;
             println!("deleted {instance}");
             Ok(())
         }
     }
 }
 
-async fn sessions(cmd: SessionsCmd) -> Res<()> {
+async fn sessions(provider_name: &str, cmd: SessionsCmd) -> Res<()> {
     let SessionsCmd::Serve {
         person,
         relay,
@@ -445,8 +539,11 @@ async fn sessions(cmd: SessionsCmd) -> Res<()> {
         once,
     } = cmd;
     broker::check_relay(&relay)?;
-    broker::check_region(&region)?;
     broker::check_model(&model)?;
+    let p = provider(provider_name)?;
+    let region = region_of(&p, region)?;
+    // a session reaches its model only through the provider's router: none, no broker
+    roles::model_router(&p.platform())?;
     let b = broker::Broker {
         person,
         relay,
@@ -455,7 +552,6 @@ async fn sessions(cmd: SessionsCmd) -> Res<()> {
         budget_micros: cents_to_micros(budget_cents),
         extra_hosts: allow_hosts,
     };
-    let p = provider()?;
     let every = Duration::from_secs(every_secs.clamp(2, 600));
     loop {
         match b.once(&p).await {
@@ -473,20 +569,20 @@ async fn sessions(cmd: SessionsCmd) -> Res<()> {
     }
 }
 
-async fn credits(cmd: CreditsCmd) -> Res<()> {
+async fn credits(provider_name: &str, cmd: CreditsCmd) -> Res<()> {
+    let p = provider(provider_name)?;
     match cmd {
         CreditsCmd::Up {
             relay,
             region,
             name,
         } => {
-            broker::check_region(&region)?;
             let plan = roles::IssuerPlan {
                 name,
                 relay,
-                region,
+                region: region_of(&p, region)?,
             };
-            let up = orchestrate::credits_up(&provider()?, &plan).await?;
+            let up = orchestrate::credits_up(&p, &plan).await?;
             println!("instance {}", up.instance);
             println!("issuer {}", up.issuer);
             Ok(())
@@ -498,29 +594,24 @@ async fn credits(cmd: CreditsCmd) -> Res<()> {
             key,
         } => {
             let command = roles::grant_command(&account, amount_micros, &key)?;
-            print!(
-                "{}",
-                orchestrate::run_ok(&provider()?, &instance, &command).await?
-            );
+            print!("{}", orchestrate::run_ok(&p, &instance, &command).await?);
             Ok(())
         }
         CreditsCmd::Balance { instance, account } => {
             let command = roles::balance_command(&account)?;
-            print!(
-                "{}",
-                orchestrate::run_ok(&provider()?, &instance, &command).await?
-            );
+            print!("{}", orchestrate::run_ok(&p, &instance, &command).await?);
             Ok(())
         }
         CreditsCmd::Down { instance } => {
-            han_cloud::ComputeProvider::delete(&provider()?, &instance).await?;
+            p.delete(&instance).await?;
             println!("deleted {instance}");
             Ok(())
         }
     }
 }
 
-async fn executor(cmd: ExecutorCmd) -> Res<()> {
+async fn executor(provider_name: &str, cmd: ExecutorCmd) -> Res<()> {
+    let p = provider(provider_name)?;
     match cmd {
         ExecutorCmd::Up {
             actor,
@@ -534,10 +625,9 @@ async fn executor(cmd: ExecutorCmd) -> Res<()> {
             relay,
             region,
         } => {
-            broker::check_region(&region)?;
+            let region = region_of(&p, region)?;
             let token = std::env::var(GITHUB_TOKEN_ENV)
                 .map_err(|_| format!("{GITHUB_TOKEN_ENV} is not set"))?;
-            let p = provider()?;
             let home_ticket = match (&person, home_ticket) {
                 (_, Some(t)) => t,
                 (Some(id), None) => {
@@ -579,19 +669,10 @@ async fn executor(cmd: ExecutorCmd) -> Res<()> {
             println!("public key {}", up.public_key);
             match (&person, &operator) {
                 (Some(id), Some(op)) => {
-                    orchestrate::run_ok(
-                        &p,
-                        id,
-                        &format!(
-                            "han home register {} --data {} --kind service --key-id k1 --public-key {} --operator {}",
-                            sh(&actor),
-                            sh(PERSON_HOME),
-                            sh(&up.public_key),
-                            sh(op)
-                        ),
-                    )
-                    .await?;
-                    println!("registered {actor} at the home, operated by {op}");
+                    register_executor(&p, id, &actor, &up.public_key, op).await?;
+                    println!(
+                        "registered {actor} at the home, operated by {op}; the person's node has read its profile"
+                    );
                 }
                 _ => println!(
                     "to do: the home's admin registers it: han home register {actor} --kind service --key-id k1 --public-key {} --operator <person>",
@@ -604,11 +685,46 @@ async fn executor(cmd: ExecutorCmd) -> Res<()> {
             Ok(())
         }
         ExecutorCmd::Down { instance } => {
-            han_cloud::ComputeProvider::delete(&provider()?, &instance).await?;
+            p.delete(&instance).await?;
             println!("deleted {instance}");
             Ok(())
         }
     }
+}
+
+/// Registers the executor `actor` (key `public_key`, operated by `operator`) at the home on the person's instance
+/// `person`, and returns once the person's node there has read the profile from the home: the operator confirms
+/// it from the face on that node, which then finds it at once.
+async fn register_executor(
+    p: &impl ComputeProvider,
+    person: &str,
+    actor: &str,
+    public_key: &str,
+    operator: &str,
+) -> Res<()> {
+    orchestrate::run_ok(
+        p,
+        person,
+        &format!(
+            "han home register {} --data {} --kind service --key-id k1 --public-key {} --operator {}",
+            sh(actor),
+            sh(PERSON_HOME),
+            sh(public_key),
+            sh(operator)
+        ),
+    )
+    .await?;
+    orchestrate::run_ok(
+        p,
+        person,
+        &format!(
+            "han space follow {} --data {} --wait {PROFILE_WAIT_SECS}",
+            sh(&format!("profile:{actor}")),
+            sh(roles::PERSON_NODE)
+        ),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The supervisor of a cloud person's node over its data directory `data` (`han node --sessions cloud`): working
@@ -650,7 +766,13 @@ mod tests {
 
     #[test]
     fn the_router_driver_is_pi_with_a_bearer_key_held_by_the_proxy() {
-        let text = router_driver("default").unwrap();
+        let router = ModelRouter {
+            id: "rtr".into(),
+            host: "router.example".into(),
+            base_url: "https://router.example/llm/v1".into(),
+            token_env: "ROUTER_TOKEN".into(),
+        };
+        let text = router_driver(&router, "default").unwrap();
         let d: han_host::driver::DriverConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(
             d.name, "pi",
@@ -662,16 +784,18 @@ mod tests {
                 header,
                 paths,
                 models,
+                provider_id,
                 ..
             } => {
-                assert_eq!(provider_base, MODEL_ROUTER);
+                assert_eq!(provider_base, router.base_url);
+                assert_eq!(provider_id.as_deref(), Some("rtr"));
                 assert_eq!(header, KeyHeader::Bearer);
                 assert!(paths.contains(&"/chat/completions".to_owned()));
                 assert_eq!(models, ["default"]);
             }
             CredentialMode::Subscription { .. } => panic!("not API-key mode"),
         }
-        assert!(router_driver("bad model").is_err());
+        assert!(router_driver(&router, "bad model").is_err());
     }
 
     #[test]
@@ -699,5 +823,55 @@ mod tests {
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(server_of_settings(&text).unwrap(), "lars-1.han.home.arpa");
         assert!(server_of_settings("{}").is_err());
+    }
+
+    /// A person's instance whose node reads the executor's profile only when `readable`.
+    async fn person_instance(readable: bool) -> (han_cloud::memory::Memory, String) {
+        use han_cloud::ComputeProvider as _;
+        let m = han_cloud::memory::Memory::with_responder(move |_, cmd| {
+            (cmd.starts_with("han space follow") && !readable).then(|| {
+                han_cloud::memory::failed(
+                    1,
+                    "han space: unavailable: the records of profile:@exec:h.example have not arrived yet",
+                )
+            })
+        });
+        let id = m
+            .create(&han_cloud::InstanceSpec::sandbox(
+                "person",
+                han_cloud::Network::AllowAll,
+            ))
+            .await
+            .unwrap()
+            .id;
+        (m, id)
+    }
+
+    #[tokio::test]
+    async fn executor_up_returns_once_the_persons_node_has_read_the_profile() {
+        let (m, id) = person_instance(true).await;
+        register_executor(&m, &id, "@exec:h.example", "PK", "@lars:h.example")
+            .await
+            .unwrap();
+        let ran: Vec<String> = m.execs(&id).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert!(
+            ran[0].starts_with(&format!("han home register {}", sh("@exec:h.example"))),
+            "{ran:?}"
+        );
+        assert_eq!(
+            ran[1],
+            format!(
+                "han space follow {} --data {} --wait {PROFILE_WAIT_SECS}",
+                sh("profile:@exec:h.example"),
+                sh(roles::PERSON_NODE)
+            )
+        );
+        // a profile the person's node cannot read in time fails `executor up`, saying so
+        let (m, id) = person_instance(false).await;
+        let e = register_executor(&m, &id, "@exec:h.example", "PK", "@lars:h.example")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("have not arrived yet"), "{e}");
     }
 }

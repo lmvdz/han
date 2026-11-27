@@ -315,7 +315,11 @@ async fn scenario() {
         .await
         .unwrap();
     assert_eq!(
-        m.hello(carol, "d1", &key(34)).await.unwrap_err().wire().map(|w| w.code),
+        m.hello(carol, "d1", &key(34))
+            .await
+            .unwrap_err()
+            .wire()
+            .map(|w| w.code),
         Some(Code::Denied)
     );
     let e = c.call("enroll", enroll(carol)).await.unwrap_err();

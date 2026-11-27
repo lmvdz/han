@@ -40,8 +40,8 @@ def check_control(v, fail):
         if ("ok" if r is None else "denied") != c["expect"]: fail("binding " + c["name"], c["expect"], r)
     for c in v["challenges"]:
         r = C.challenge_verdict(c["frames"], c["dialed"], c["node"], c["nodes"])
-        got = "ok" if r == "ok" else r[0]
-        if got != c["expect"]: fail(c["name"], c["expect"], r)
+        if r[0] != c["expect"]: fail(c["name"], c["expect"], r)
+        elif "version" in c and r[1] != c["version"]: fail(c["name"] + ": version", c["version"], r[1])
     for c in v["proofs"]:
         m = C.hello_message(c["challenge"], c["dialed"], c["node"])
         if m.hex() != c["message"]: fail("proof bytes " + c["dialed"], c["message"], m.hex())

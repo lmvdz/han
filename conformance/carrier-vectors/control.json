@@ -7,7 +7,7 @@
   "Z4",
   "SR-13"
  ],
- "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
+ "description": "the client's checks before it says hello: a hint's node is only a hint, confirmed against the server's /.well-known/han (`dials`, round 32 Z4; a ticket pins its node and keys instead, round 33 G1); one bare Challenge (exactly challenge, server, versions, time), its versions sharing one with the client's (a version-1 client speaks [1]; `version`, when given, is the highest shared one, the version its hello names, G5), its server equal to the dialed ServerName, the node reached one of dialed's well-known nodes (`challenges`); the bytes a han/1 hello proof signs, \"han-hello-v2\\n\" challenge \"\\n\" dialed \"\\n\" the server's node id (`proofs`); and the server's check that a hello is bound to the connection (`bindings`, SR-13)",
  "dials": [
   {
    "name": "a hint's node listed in the server's well-known",
@@ -234,7 +234,7 @@
    "expect": "ok"
   },
   {
-   "name": "no version 1",
+   "name": "no common version: only version 2",
    "frames": [
     "{\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"server\":\"a.example\",\"versions\":[2],\"time\":\"2026-10-10T12:00:00Z\"}"
    ],
@@ -255,7 +255,33 @@
    "nodes": [
     "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU"
    ],
-   "expect": "ok"
+   "expect": "ok",
+   "version": 1
+  },
+  {
+   "name": "no common version: versions 2 and 3",
+   "frames": [
+    "{\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"server\":\"a.example\",\"versions\":[2,3],\"time\":\"2026-10-10T12:00:00Z\"}"
+   ],
+   "dialed": "a.example",
+   "node": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+   "nodes": [
+    "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU"
+   ],
+   "expect": "abort"
+  },
+  {
+   "name": "versions listed newest first",
+   "frames": [
+    "{\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"server\":\"a.example\",\"versions\":[3,2,1],\"time\":\"2026-10-10T12:00:00Z\"}"
+   ],
+   "dialed": "a.example",
+   "node": "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU",
+   "nodes": [
+    "WYdd9334TlAkLJFjK8_QEHETa6Lbpd2WejHS1yFb8tU"
+   ],
+   "expect": "ok",
+   "version": 1
   },
   {
    "name": "no challenge yet",

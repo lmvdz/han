@@ -35,9 +35,9 @@ api() { # api <method> <path> [json body]: the key goes in curl's config on stdi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/context"
-cp "$HERE/Dockerfile" "$HERE/han-instance" "$work/context/"
+cp "$HERE/Dockerfile" "$HERE/han-instance" "$HERE/han-gate-pi" "$HERE/gate-pi" "$HERE/sudoers-han-gate" "$work/context/"
 cp "$BIN" "$work/context/han"
-chmod 755 "$work/context/han" "$work/context/han-instance"
+chmod 755 "$work/context/han" "$work/context/han-instance" "$work/context/han-gate-pi" "$work/context/gate-pi"
 tar -czf "$work/context.tar.gz" -C "$work/context" .
 size=$(wc -c < "$work/context.tar.gz" | tr -d ' ')
 echo "context: $size bytes"

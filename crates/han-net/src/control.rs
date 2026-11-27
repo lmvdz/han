@@ -14,8 +14,16 @@ pub struct Challenge {
     pub server: String,
     /// The versions it speaks.
     pub versions: Vec<u64>,
+    /// The version this client says `hello` with: the highest of `versions` it speaks too ([`highest_common`]).
+    pub version: u64,
     /// Its clock.
     pub time: String,
+}
+
+/// The highest version both sides speak, or `None` when they share none (R-08: then the client aborts, as a
+/// server refuses a `hello` naming a version it does not list).
+pub fn highest_common(offered: &[u64], ours: &[u64]) -> Option<u64> {
+    offered.iter().copied().filter(|v| ours.contains(v)).max()
 }
 
 fn challenge_chars(s: &str) -> bool {
@@ -25,10 +33,11 @@ fn challenge_chars(s: &str) -> bool {
 }
 
 /// What a client checks before it says `hello`: `frames` are the texts of the control stream so far. There is
-/// exactly one, the bare Challenge `{challenge, server, versions, time}`; its `server` equals `dialed`; and
-/// the node reached is one of `nodes`: `dialed`'s `sequencer` nodes in its well-known document (a ticket's
-/// node counts only once [`crate::dial::dial_verdict`] confirmed it). Any further control frame is a protocol
-/// error. Returns the Challenge, or why to abort.
+/// exactly one, the bare Challenge `{challenge, server, versions, time}`; `versions` shares one with this
+/// client's [`han_seq::VERSIONS`], and the highest shared one is the version of the `hello`; its `server` equals
+/// `dialed`; and the node reached is one of `nodes`: `dialed`'s `sequencer` nodes in its well-known document (a
+/// ticket's node counts only once [`crate::dial::dial_verdict`] confirmed it). Any further control frame is a
+/// protocol error. Returns the Challenge, or why to abort.
 pub fn challenge_verdict(
     frames: &[String],
     dialed: &str,
@@ -60,8 +69,8 @@ pub fn challenge_verdict(
     let versions: Vec<u64> = c["versions"]
         .as_array()
         .and_then(|l| l.iter().map(Value::as_u64).collect())
-        .filter(|v: &Vec<u64>| v.contains(&1))
-        .ok_or("no version 1")?;
+        .ok_or("versions")?;
+    let version = highest_common(&versions, han_seq::VERSIONS).ok_or("no common version")?;
     let time = c["time"]
         .as_str()
         .filter(|t| grammar::is_time(t))
@@ -77,6 +86,7 @@ pub fn challenge_verdict(
         challenge: challenge.to_owned(),
         server: server.to_owned(),
         versions,
+        version,
         time: time.to_owned(),
     })
 }

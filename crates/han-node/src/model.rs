@@ -351,6 +351,8 @@ pub(crate) struct SpaceModel {
     pub approval_rules: Vec<han_core::policy::ApprovalRule>,
     /// Repositories of the exact Trusted team preset, absent for custom policies.
     pub trusted_setup_repos: Option<Vec<String>>,
+    /// The policy in force, whole: what an approve-and-remember changes (one rule more) in the `policy.set` it signs.
+    pub policy: Option<PolicyDoc>,
     /// Who may steer sessions, by the policy.
     pub steer: Option<SessionLevel>,
     /// Who may watch and who may read sessions, by the policy.
@@ -434,6 +436,7 @@ impl SpaceModel {
             gates: None,
             approval_rules: Vec::new(),
             trusted_setup_repos: None,
+            policy: None,
             steer: None,
             watch: None,
             read: None,
@@ -458,6 +461,7 @@ impl SpaceModel {
     }
 
     fn set_policy(&mut self, policy: PolicyDoc) {
+        self.policy = Some(policy.clone());
         let repos: Vec<String> = policy
             .approvals
             .iter()
@@ -2141,33 +2145,91 @@ impl SpaceModel {
         let s = self.sessions.get(session)?;
         let rights = self.rights(s);
         if !rights.watch {
-            return Some(Err("this space does not let you watch that session".into()));
+            return Some(Err(NOT_WATCHED.into()));
         }
         let rows = s
             .items
             .items
             .values()
-            .filter_map(|it| {
-                let body = visible(&it.body, rights.read)?;
-                let text = item_text(&body);
-                Some((
-                    Facets {
-                        text,
-                        ..Facets::default()
-                    },
-                    Row::Item(ItemRow {
-                        key: format!("{:012}", it.seq),
-                        session: session.to_owned(),
-                        id: it.id.clone(),
-                        seq_in_session: it.seq,
-                        turn: it.turn,
-                        updated_ms: it.updated_ms,
-                        item: body,
-                    }),
-                ))
-            })
+            .filter_map(|it| item_row(session, it, rights.read))
             .collect();
         Some(Ok(rows))
+    }
+
+    /// The window `w` of a session's items (at most `max_limit` rows), built from the items inside it alone:
+    /// what [`SpaceModel::item_rows`] paged gives when the window's filter takes every item row (the caller
+    /// checks). A streaming session's view costs its window, not its whole stream, on every item. `None` if
+    /// the session is unknown; `Err` text if the actor may not watch it.
+    pub fn item_window(
+        &self,
+        session: &str,
+        w: &crate::api::Window,
+        max_limit: u32,
+    ) -> Option<Result<ItemWindow, String>> {
+        let s = self.sessions.get(session)?;
+        let rights = self.rights(s);
+        if !rights.watch {
+            return Some(Err(NOT_WATCHED.into()));
+        }
+        let items = &s.items.items;
+        // Only the reasoning is left out, for an actor without the read right (see `visible`).
+        let shown = |it: &&ItemInfo| rights.read || !matches!(it.body, ItemBody::Reasoning { .. });
+        let total = if rights.read {
+            items.len()
+        } else {
+            items.values().filter(shown).count()
+        };
+        let limit = w.limit.clamp(1, max_limit) as usize;
+        // Keys are the zero-padded seqs, so key order is seq order and a key bound is a prefix count.
+        let key = |it: &ItemInfo| format!("{:012}", it.seq);
+        let (start, end) = if let Some(b) = w.before.as_deref() {
+            let end = items
+                .values()
+                .filter(shown)
+                .take_while(|it| key(it).as_str() < b)
+                .count();
+            (end.saturating_sub(limit), end)
+        } else if let Some(c) = w.cursor.as_deref() {
+            let start = items
+                .values()
+                .filter(shown)
+                .take_while(|it| key(it).as_str() <= c)
+                .count();
+            (start, (start + limit).min(total))
+        } else if w.from_end {
+            (total.saturating_sub(limit), total)
+        } else {
+            (0, limit.min(total))
+        };
+        let rows: Vec<Row> = if end == total {
+            // The end of the stream, the window a live view sits at: read from the back.
+            let mut rows: Vec<Row> = items
+                .values()
+                .rev()
+                .filter(shown)
+                .take(end - start)
+                .filter_map(|it| item_row(session, it, rights.read).map(|(_, r)| r))
+                .collect();
+            rows.reverse();
+            rows
+        } else {
+            items
+                .values()
+                .filter(shown)
+                .skip(start)
+                .take(end - start)
+                .filter_map(|it| item_row(session, it, rights.read).map(|(_, r)| r))
+                .collect()
+        };
+        let next = (end < total && end > start)
+            .then(|| rows.last().map(|r| r.key().to_owned()))
+            .flatten();
+        Some(Ok(ItemWindow {
+            rows,
+            total,
+            offset: start,
+            next,
+        }))
     }
 
     /// The entries of the log that are about a session, oldest first.
@@ -2417,6 +2479,43 @@ impl SpaceModel {
             })
             .collect()
     }
+}
+
+/// Why a session's items or record are not shown.
+const NOT_WATCHED: &str = "this space does not let you watch that session";
+
+/// A window of a session's items (see [`SpaceModel::item_window`]).
+pub(crate) struct ItemWindow {
+    /// The rows in the window, ordered by key.
+    pub rows: Vec<Row>,
+    /// How many items the actor may see in all.
+    pub total: usize,
+    /// Where the window starts among them.
+    pub offset: usize,
+    /// The key to page on from, when more rows follow the window.
+    pub next: Option<String>,
+}
+
+/// The row of one item of `session`, as an actor with or without the read right sees it; `None` if it may not
+/// see it.
+fn item_row(session: &str, it: &ItemInfo, read: bool) -> Option<(Facets, Row)> {
+    let body = visible(&it.body, read)?;
+    let text = item_text(&body);
+    Some((
+        Facets {
+            text,
+            ..Facets::default()
+        },
+        Row::Item(ItemRow {
+            key: format!("{:012}", it.seq),
+            session: session.to_owned(),
+            id: it.id.clone(),
+            seq_in_session: it.seq,
+            turn: it.turn,
+            updated_ms: it.updated_ms,
+            item: body,
+        }),
+    ))
 }
 
 /// `text` cut to `n` characters, with an ellipsis when it was longer.

@@ -23,6 +23,9 @@ use crate::github::{Fetched, GhError, Issue, Reader};
 /// The profile name of the items.
 pub const PROFILE: &str = "github.issue/1";
 
+/// The profile name of a relayed webhook event (README, "Webhook relay").
+pub const EVENT_PROFILE: &str = "github.event/1";
+
 /// The most issues in one item (an item is at most 64 KiB with its envelope).
 const CHUNK: usize = 50;
 
@@ -102,6 +105,15 @@ pub struct Tick {
     pub tasks: Vec<String>,
     /// Tasks cancelled because their issue was closed or lost the trigger label before anyone accepted them.
     pub cancelled: Vec<String>,
+}
+
+/// What one relayed event did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EventTick {
+    /// The event was published as a `github.event/1` item.
+    pub relayed: bool,
+    /// What applying an `issues` event's issue did (as a poll would have, with no API call).
+    pub applied: Tick,
 }
 
 /// The state of every repository and the means to poll them.
@@ -191,6 +203,16 @@ impl<S: Source> Syncer<S> {
             }
         }
 
+        let tick = self.apply(repo, seen).await?;
+        let state = self.repos.get_mut(repo).expect("configured");
+        state.etag = new_etag;
+        Ok(tick)
+    }
+
+    /// Publishes the issues of `seen` that are new or changed, reconciles tasks with every known agent-ready
+    /// issue, cancels this process's tasks whose issue closed or lost the label, and moves the watermark: the
+    /// part of a poll after the read, and all of a relayed `issues` event.
+    async fn apply(&mut self, repo: &str, seen: Vec<Issue>) -> Result<Tick, SyncError> {
         let state = &self.repos[repo];
         let changed: Vec<Issue> = seen
             .into_iter()
@@ -228,7 +250,6 @@ impl<S: Source> Syncer<S> {
         let cancelled = self.cancel_stale(&stale).await?;
 
         let state = self.repos.get_mut(repo).expect("configured");
-        state.etag = new_etag;
         if let Some(max) = changed.iter().map(|i| i.updated_at.clone()).max()
             && state.watermark.as_ref().is_none_or(|w| *w < max)
         {
@@ -239,6 +260,40 @@ impl<S: Source> Syncer<S> {
             published: changed.len(),
             tasks,
             cancelled,
+        })
+    }
+
+    /// Takes one event the webhook relay verified: publishes it as a `github.event/1` item on the repository's
+    /// session stream (every node and agent following the space gets it from there, not from GitHub), and
+    /// applies an `issues` event's issue as a poll that saw it would, with no API call.
+    pub async fn on_event(&mut self, ev: &crate::relay::Event) -> Result<EventTick, SyncError> {
+        if !self.repos.contains_key(&ev.repo) {
+            return Err(SyncError::Node(format!(
+                "not a configured repo: {}",
+                ev.repo
+            )));
+        }
+        let session = self.session(&ev.repo).await?;
+        let seq = {
+            let state = self.repos.get_mut(&ev.repo).expect("configured");
+            state.seq += 1;
+            state.seq
+        };
+        self.api
+            .call(Command::StreamPublish {
+                space: self.space.clone(),
+                session,
+                name: EVENT_PROFILE.into(),
+                body: event_body(ev, seq).to_string(),
+            })
+            .await?;
+        let applied = match ev.payload.get("issue").and_then(Issue::from_json) {
+            Some(issue) if ev.kind == "issues" => self.apply(&ev.repo, vec![issue]).await?,
+            _ => Tick::default(),
+        };
+        Ok(EventTick {
+            relayed: true,
+            applied,
         })
     }
 
@@ -504,6 +559,82 @@ fn item_body(repo: &str, issues: &[Issue], seq: u64, trigger: &str) -> Value {
         })
         .collect();
     json!({"repo": format!("github:{repo}"), "seq": seq, "issues": issues})
+}
+
+/// The `github.event/1` item of a relayed event: what happened, to what, never the payload's free text beyond a
+/// cut and cleaned title. Every field but `repo`, `seq`, `delivery` and `event` is present only when the event
+/// carries it.
+pub fn event_body(ev: &crate::relay::Event, seq: u64) -> Value {
+    let p = &ev.payload;
+    let text = |ptr: &str, max: usize| {
+        p.pointer(ptr)
+            .and_then(Value::as_str)
+            .map(|s| clean(s, max))
+    };
+    let mut out = json!({
+        "repo": format!("github:{}", ev.repo),
+        "seq": seq,
+        "delivery": clean(&ev.delivery, 128),
+        "event": clean(&ev.kind, 64),
+    });
+    let o = out.as_object_mut().expect("an object");
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            o.insert(k.to_owned(), v);
+        }
+    };
+    put("action", ev.action.as_deref().map(|a| json!(clean(a, 64))));
+    // the issue or pull request it is about: `ref` joins it with a task's `external`, as in github.issue/1
+    let number = p
+        .pointer("/issue/number")
+        .or_else(|| p.pointer("/pull_request/number"))
+        .and_then(Value::as_u64);
+    put(
+        "ref",
+        number.map(|n| json!(format!("github:{}#{n}", ev.repo))),
+    );
+    put("number", number.map(|n| json!(n)));
+    put(
+        "state",
+        text("/issue/state", 16)
+            .or_else(|| text("/pull_request/state", 16))
+            .map(Value::from),
+    );
+    put(
+        "title",
+        text("/issue/title", MAX_TITLE)
+            .or_else(|| text("/pull_request/title", MAX_TITLE))
+            .map(Value::from),
+    );
+    put(
+        "head_sha",
+        text("/pull_request/head/sha", 64)
+            .or_else(|| text("/check_run/head_sha", 64))
+            .or_else(|| text("/check_suite/head_sha", 64))
+            .or_else(|| text("/after", 64))
+            .map(Value::from),
+    );
+    put("git_ref", text("/ref", 256).map(Value::from));
+    put("check", text("/check_run/name", 128).map(Value::from));
+    put(
+        "status",
+        text("/check_run/status", 32)
+            .or_else(|| text("/check_suite/status", 32))
+            .map(Value::from),
+    );
+    put(
+        "conclusion",
+        text("/check_run/conclusion", 32)
+            .or_else(|| text("/check_suite/conclusion", 32))
+            .map(Value::from),
+    );
+    put(
+        "merged",
+        p.pointer("/pull_request/merged")
+            .and_then(Value::as_bool)
+            .map(Value::from),
+    );
+    out
 }
 
 /// Text without control characters, at most `max` characters.

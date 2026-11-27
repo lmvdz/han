@@ -7,7 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-client-protocol = "=3.3.0"
+# `session/fork` (unstable in ACP): a busy session's aside runs in a fork of its context.
+agent-client-protocol = { version = "=3.3.0", features = ["unstable_session_fork"] }
 async-trait = "0.1"
 base64.workspace = true
 futures = "0.3"

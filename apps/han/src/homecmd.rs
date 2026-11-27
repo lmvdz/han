@@ -74,9 +74,8 @@ enum HomeCmd {
     },
 }
 
-/// What `han home init` keeps in `home.json` for `han seq`.
+/// What `han home init` keeps in `home.json` for `han seq`. A member of a later version is ignored (G5).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HomeSettings {
     /// The ServerName.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -59,6 +59,9 @@ fn control_vectors() {
             "{}: {got:?}",
             s(c, "name")
         );
+        if let (Ok(ch), Some(want)) = (&got, c.get("version")) {
+            assert_eq!(Some(ch.version), want.as_u64(), "{}: version", s(c, "name"));
+        }
     }
 }
 

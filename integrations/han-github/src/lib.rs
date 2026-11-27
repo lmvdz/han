@@ -8,9 +8,11 @@
 pub mod config;
 pub mod github;
 pub mod mint;
+pub mod relay;
 pub mod sync;
 
 pub use config::{Config, ConfigError};
 pub use github::{Fetched, GhError, Issue, Reader};
 pub use mint::{JwtSource, ReadMinter, RsaJwt};
-pub use sync::{PROFILE, Source, SyncError, Syncer, Tick};
+pub use relay::{Event, Fanout, Inbox, Taken};
+pub use sync::{EVENT_PROFILE, EventTick, PROFILE, Source, SyncError, Syncer, Tick};

@@ -14,9 +14,10 @@ const REQUEST: &str = "request.json";
 const PROGRESS: &str = "progress.json";
 const STOP: &str = "stop";
 
-/// A session the node asked for.
+/// A session the node asked for. A member of a later version is ignored (G5); the host spec inside is an
+/// instruction and stays closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Request {
     /// The role's name (`host-<agent>#<work>`).
     pub name: String,
@@ -40,9 +41,9 @@ pub enum Phase {
     Failed,
 }
 
-/// The broker's answer to a request.
+/// The broker's answer to a request. A member of a later version is ignored (G5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Progress {
     /// The phase.
     pub phase: Phase,
@@ -57,9 +58,9 @@ pub struct Progress {
     pub detail: String,
 }
 
-/// One queued session with everything known of it.
+/// One queued session with everything known of it. A member of a later version is ignored (G5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Entry {
     /// The entry's directory name.
     pub entry: String,

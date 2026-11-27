@@ -257,62 +257,64 @@ impl Home {
         if length == Some(0) {
             return Err(WireError::invalid("length is at least 1"));
         }
-        let g = self.lock();
-        self.route(&g, space)?;
-        let not_found = || WireError::not_found("blob not available"); // never confirms that a blob exists
-        let sp = g
-            .spaces
-            .get(space)
-            .ok_or_else(|| WireError::not_found("no such space"))?;
-        let state = &sp.state;
-        // access (1): a record the caller may read references it, or it is a context blob of a live session
-        // the caller may read, or it is the caller's own recent upload
-        let referenced = sp.records.iter().any(|rec| {
-            !rec.redacted
-                && blob_refs(&rec.entry.kind, rec.content.as_ref())
-                    .iter()
-                    .any(|b| b.hash == r.hash && b.size == r.size)
-                && can_read(state, who, rec.receipt.seq)
-        });
-        let context = g
-            .streams
-            .context
-            .get(&(space.to_owned(), r.hash.clone()))
-            .into_iter()
-            .flatten()
-            .any(|sid| {
-                state
-                    .sessions
-                    .get(sid)
-                    .is_some_and(|s| g.blobs.uploaded_by(&r.hash, &s.actor))
-                    && session_access(state, who, sid).read
-            });
-        let own = g
-            .blobs
-            .uploads
-            .get(&r.hash)
-            .and_then(|m| m.get(who))
-            .is_some_and(|at| self.clock.now_ms().saturating_sub(*at) < OWN_BLOB_MS)
-            && can_read(state, who, state.head);
-        // supply (2): this home holds the bytes for that space: fetched for it, or uploaded by the author of
-        // a record of it that references them, whether the upload came before or after that record
-        let supplied = g
-            .blobs
-            .supplied
-            .contains(&(space.to_owned(), r.hash.clone()))
-            || sp.records.iter().any(|rec| {
-                !rec.redacted
-                    && g.blobs.uploaded_by(&r.hash, &rec.entry.author)
-                    && blob_refs(&rec.entry.kind, rec.content.as_ref())
-                        .iter()
-                        .any(|b| b.hash == r.hash && b.size == r.size)
-            });
-        if !((referenced && supplied) || context || own) {
-            return Err(not_found());
-        }
-        if !g.blobs.held.contains(&r.hash) {
-            return Err(WireError::unavailable("the bytes are missing"));
-        }
+        self.with_log(
+            space,
+            || WireError::not_found("no such space"),
+            |log, head, g| {
+                let not_found = || WireError::not_found("blob not available"); // never confirms that a blob exists
+                let state = &head.state;
+                // access (1): a record the caller may read references it, or it is a context blob of a live
+                // session the caller may read, or it is the caller's own recent upload
+                let referenced = log.records.iter().any(|rec| {
+                    !rec.redacted
+                        && blob_refs(&rec.entry.kind, rec.content.as_ref())
+                            .iter()
+                            .any(|b| b.hash == r.hash && b.size == r.size)
+                        && can_read(state, who, rec.receipt.seq)
+                });
+                let context = g
+                    .streams
+                    .context
+                    .get(&(space.to_owned(), r.hash.clone()))
+                    .into_iter()
+                    .flatten()
+                    .any(|sid| {
+                        state
+                            .sessions
+                            .get(sid)
+                            .is_some_and(|s| g.blobs.uploaded_by(&r.hash, &s.actor))
+                            && session_access(state, who, sid).read
+                    });
+                let own = g
+                    .blobs
+                    .uploads
+                    .get(&r.hash)
+                    .and_then(|m| m.get(who))
+                    .is_some_and(|at| self.clock.now_ms().saturating_sub(*at) < OWN_BLOB_MS)
+                    && can_read(state, who, state.head);
+                // supply (2): this home holds the bytes for that space: fetched for it, or uploaded by the
+                // author of a record of it that references them, whether the upload came before or after
+                // that record
+                let supplied = g
+                    .blobs
+                    .supplied
+                    .contains(&(space.to_owned(), r.hash.clone()))
+                    || log.records.iter().any(|rec| {
+                        !rec.redacted
+                            && g.blobs.uploaded_by(&r.hash, &rec.entry.author)
+                            && blob_refs(&rec.entry.kind, rec.content.as_ref())
+                                .iter()
+                                .any(|b| b.hash == r.hash && b.size == r.size)
+                    });
+                if !((referenced && supplied) || context || own) {
+                    return Err(not_found());
+                }
+                if !g.blobs.held.contains(&r.hash) {
+                    return Err(WireError::unavailable("the bytes are missing"));
+                }
+                Ok(())
+            },
+        )?;
         let data = self
             .store
             .get(NS_BLOB, &r.hash)
@@ -345,11 +347,10 @@ impl Home {
         );
         let mut g = self.lock();
         self.route(&g, space)?;
-        let sp = g
-            .spaces
-            .get(space)
+        let head = self
+            .head_of(space)
             .ok_or_else(|| WireError::not_found("no such session"))?;
-        let sess = sp
+        let sess = head
             .state
             .sessions
             .get(session)
@@ -357,10 +358,10 @@ impl Home {
         if sess.actor != who {
             return Err(WireError::denied("only the session's actor publishes"));
         }
-        if !session_access(&sp.state, who, session).watch {
+        if !session_access(&head.state, who, session).watch {
             return Err(WireError::denied("session not live"));
         }
-        let state = std::sync::Arc::clone(&sp.state);
+        let state = std::sync::Arc::clone(&head.state);
         let key = (space.to_owned(), session.to_owned());
         let n = item["n"].as_u64().unwrap_or(0);
         let last = g.streams.last.get(&key).map_or(0, |(n, _)| *n);
@@ -414,17 +415,16 @@ impl Home {
     pub(crate) fn watch(&self, who: &str, conn: u64, space: &str, session: &str) -> Result<Feed> {
         let mut g = self.lock();
         self.route(&g, space)?;
-        let sp = g
-            .spaces
-            .get(space)
+        let head = self
+            .head_of(space)
             .ok_or_else(|| WireError::not_found("no such session"))?;
-        if !sp.state.sessions.contains_key(session) {
+        if !head.state.sessions.contains_key(session) {
             return Err(WireError::not_found("no such session"));
         }
-        if !session_access(&sp.state, who, session).watch {
+        if !session_access(&head.state, who, session).watch {
             return Err(WireError::denied("no watch right on this session"));
         }
-        let head = sp.state.head;
+        let head = head.state.head;
         let (sub, live) = g.subs.make(who, head, false, conn);
         let id = SubId(sub.id);
         g.subs
@@ -447,14 +447,11 @@ impl Home {
         expires_at: &str,
     ) -> Result<()> {
         let g = self.lock();
-        self.route(&g, space)?;
-        let sp = g
-            .spaces
-            .get(space)
-            .ok_or_else(|| WireError::not_found("no such space"))?;
-        let may = match sp.state.roles.get(who) {
+        let head = self.held_head(&g, space)?;
+        drop(g);
+        let may = match head.state.roles.get(who) {
             Some(Role::Owner) => true,
-            Some(Role::Member) => sp.state.policy.members_may_invite,
+            Some(Role::Member) => head.state.policy.members_may_invite,
             _ => false,
         };
         if !may {
@@ -494,17 +491,20 @@ impl Home {
         if !grammar::is_actor_id(actor) || actor.starts_with("@:") || !ours {
             return Err(WireError::invalid("actor: a user of this server"));
         }
-        if let Some(state) = self.state_of(&format!("profile:{actor}"))
-            && state
+        let existing = self.state_of(&format!("profile:{actor}"));
+        if existing.as_ref().is_some_and(|state| {
+            state
                 .profile
                 .as_ref()
                 .and_then(|p| p.keys.get("d1"))
                 .is_none_or(|k| k.public_key != node)
-        {
+        }) {
             return Err(WireError::denied("the actor is taken"));
         }
         self.use_invite(space, secret)?;
-        self.register(actor, "human", "d1", node, None)?;
+        if existing.is_none() {
+            self.register(actor, "human", "d1", node, None)?;
+        }
         self.signal_join(space, actor);
         Ok(())
     }
@@ -513,7 +513,8 @@ impl Home {
     fn use_invite(&self, space: &str, secret: &[u8]) -> Result<()> {
         let g = self.lock();
         self.route(&g, space)?;
-        if !g.spaces.contains_key(space) {
+        drop(g);
+        if !self.hosts(space) {
             return Err(WireError::not_found("no such space"));
         }
         let key = format!("{space}|{}", ids::sha256_hex(secret));
@@ -537,10 +538,10 @@ impl Home {
     /// Tells the owners of `space` who are subscribed with signals that `who` joined by ticket.
     fn signal_join(&self, space: &str, who: &str) {
         let mut g = self.lock();
-        let Some(sp) = g.spaces.get(space) else {
+        let Some(head) = self.head_of(space) else {
             return;
         };
-        let state = std::sync::Arc::clone(&sp.state);
+        let state = std::sync::Arc::clone(&head.state);
         let item = jv::obj([
             ("type", jv::s("signal")),
             ("from", jv::s(&format!("@:{}", self.server))),

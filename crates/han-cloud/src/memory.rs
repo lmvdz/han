@@ -8,8 +8,12 @@ use std::sync::Mutex;
 use base64::Engine as _;
 
 use crate::{
-    CloudError, ComputeProvider, ExecOptions, ExecResult, Instance, InstanceSpec, Network,
+    CloudError, ComputeProvider, ExecOptions, ExecResult, Instance, InstanceSpec, ModelRouter,
+    Network, Platform,
 };
+
+/// The model router the in-memory provider names (its host is on allow-lists like any provider's).
+pub const ROUTER_HOST: &str = "router.memory.test";
 
 type Responder = Box<dyn Fn(&str, &str) -> Option<ExecResult> + Send + Sync>;
 
@@ -27,6 +31,7 @@ struct State {
 pub struct Memory {
     state: Mutex<State>,
     responder: Option<Responder>,
+    no_router: bool,
 }
 
 /// A command that ran to the end with `stdout` and exit code 0.
@@ -58,8 +63,16 @@ impl Memory {
         respond: impl Fn(&str, &str) -> Option<ExecResult> + Send + Sync + 'static,
     ) -> Self {
         Memory {
-            state: Mutex::default(),
             responder: Some(Box::new(respond)),
+            ..Memory::default()
+        }
+    }
+
+    /// The same provider without a managed model router (like a host of one's own).
+    pub fn without_router(self) -> Self {
+        Memory {
+            no_router: true,
+            ..self
         }
     }
 
@@ -158,6 +171,21 @@ fn parse_write(command: &str) -> Option<(String, Vec<u8>, u32)> {
 impl ComputeProvider for Memory {
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn platform(&self) -> Platform {
+        Platform {
+            template: "han".to_owned(),
+            default_region: "us".to_owned(),
+            isolation: "memory sandbox".to_owned(),
+            model_router: (!self.no_router).then(|| ModelRouter {
+                id: "memory".to_owned(),
+                host: ROUTER_HOST.to_owned(),
+                base_url: format!("https://{ROUTER_HOST}/v1"),
+                token_env: "MEMORY_ROUTER_TOKEN".to_owned(),
+            }),
+            credential_env: vec!["MEMORY_PROVIDER_KEY".to_owned()],
+        }
     }
 
     async fn create(&self, spec: &InstanceSpec) -> Result<Instance, CloudError> {

@@ -2,8 +2,13 @@
 //! frame (a 4-byte big-endian length, then UTF-8 JSON).
 //!
 //! The caller's account is the node id the connection proved: no request names the account it acts for, and a
-//! member that tried to would be ignored, as readers ignore members they don't know (`v` says which version wrote
-//! a frame, so a later version may add members and still be understood).
+//! member that tried to would be ignored, as readers ignore members they don't know.
+//!
+//! Versions (G5): `v` says which version wrote a frame, and a frame of any version from 1 on is read as this
+//! version reads it ([`read_request`], [`read_answer`]): the members it defines are used and the others ignored,
+//! so a later version may add members and still be understood. A request this version can't read (an `op` it
+//! doesn't define) is refused `invalid`, naming the version it speaks; an answer it can't read (an error code it
+//! doesn't know) is `unavailable`, an unknown outcome, which the caller retries with the same idempotency key.
 //!
 //! ```text
 //! {"v":1,"request":{"op":"hold","payee":"…","amountMicros":5000000,"currency":"XHC","memo":"…","key":"…"}}
@@ -122,5 +127,54 @@ impl Answer {
                 error: Some(e),
             },
         }
+    }
+}
+
+fn version(frame: &serde_json::Value) -> Option<u64> {
+    frame
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|v| *v >= 1)
+}
+
+/// Reads a request frame of any version from 1 on, as this version understands it.
+pub fn read_request(text: &str) -> Result<Envelope, PayError> {
+    let frame: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| PayError::invalid(format!("not a han-pay request: {e}")))?;
+    let v = version(&frame).ok_or_else(|| PayError::invalid("v: a version from 1 on"))?;
+    serde_json::from_value(frame).map_err(|e| {
+        PayError::invalid(if v > u64::from(VERSION) {
+            format!("a version {v} request han-pay version {VERSION} can't read: {e}")
+        } else {
+            format!("not a han-pay request: {e}")
+        })
+    })
+}
+
+/// Reads an answer frame of any version from 1 on, as this version understands it. One it can't read is
+/// `Err(unavailable)`; one whose error it can't read is an answer with an `unavailable` error that says what the
+/// issuer wrote.
+pub fn read_answer(text: &str) -> Result<Answer, PayError> {
+    let frame: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| PayError::unavailable(format!("unreadable answer: {e}")))?;
+    let v = version(&frame)
+        .ok_or_else(|| PayError::unavailable("an answer without a version from 1 on"))?;
+    let unknown_error = frame.get("error").map(|e| {
+        let code = e.get("code").and_then(serde_json::Value::as_str);
+        format!(
+            "the issuer answered {} (version {v}), which han-pay version {VERSION} doesn't know",
+            code.unwrap_or("an error without a code")
+        )
+    });
+    match serde_json::from_value::<Answer>(frame) {
+        Ok(answer) => Ok(answer),
+        Err(e) => match unknown_error {
+            Some(why) => Ok(Answer {
+                v: VERSION,
+                ok: None,
+                error: Some(PayError::unavailable(why)),
+            }),
+            None => Err(PayError::unavailable(format!("unreadable answer: {e}"))),
+        },
     }
 }

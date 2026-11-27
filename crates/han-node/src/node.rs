@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use han_core::json::{self, Value};
@@ -30,13 +30,16 @@ use crate::retry::{Disposition, Via, disposition, node_error as map_net_error, s
 use crate::supervisor::{RoleSpec, RoleStatus, Supervisor, SupervisorError};
 use crate::sync::{LinkCmd, LinkHandle, ServerKeys, run_link};
 pub use crate::views::Freshness;
-use crate::views::{Engine, NodeInfo};
+use crate::views::{Engine, EngineCell, Ledger, NodeInfo};
 
 #[path = "passkey_flow.rs"]
 mod passkey_flow;
 
 #[path = "talk_work.rs"]
 mod talk_work;
+
+#[path = "approve_many.rs"]
+mod approve_many;
 
 /// How a node is set up.
 #[derive(Clone, Debug)]
@@ -144,6 +147,10 @@ pub struct NodeParts<T: Transport> {
     /// with the same node id), for messages between people's nodes with no home in between. Absent, the node
     /// keeps its trust book but sends and takes no messages.
     pub talk: Option<T>,
+    /// The same endpoint speaking `han-cards/1` (`IrohTransport::cards`; in tests, a node of another network
+    /// with the same node id): it serves the person's agent cards to peers and reaches peers' cards and the
+    /// public directory. Absent, the node keeps the person's cards but neither serves nor fetches any.
+    pub cards: Option<T>,
 }
 
 pub(crate) struct Inner<T: Transport> {
@@ -152,7 +159,11 @@ pub(crate) struct Inner<T: Transport> {
     pub transport: T,
     pub clock: Arc<dyn Clock>,
     pub db: NodeDb,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<EngineCell>,
+    /// The `Talk` and `Contacts` views, on an engine of their own: messages never wait for the space views.
+    talk_views: Arc<EngineCell>,
+    /// The followed spaces as stored: what signing and sending read, so they never wait for the views.
+    pub ledger: Ledger,
     pub server_keys: Arc<dyn ServerKeys>,
     pub key_cache: Mutex<HashMap<String, Vec<ServerKey>>>,
     /// Homes joined by ticket (ticket-pinned trust), by ServerName; their keys stand in for the well-known.
@@ -185,8 +196,10 @@ pub(crate) struct Inner<T: Transport> {
     pub talk: Option<han_talk::Talk<T>>,
     /// The person's trust book, as kept in `node.db` (`talk::BOOK_KEY`); han-talk judges by a copy of it.
     pub book: Mutex<han_trust::TrustBook>,
-    /// Moves the messages han-talk takes into the `Talk` view.
-    talk_pump: Mutex<Option<JoinHandle<()>>>,
+    /// The person's agent cards, and their `han-cards/1` service.
+    pub cards: crate::cards::Cards<T>,
+    /// Who shares a space with the person: the nodes at the trust book's `group` level.
+    pub groups: Arc<crate::groups::Groups>,
 }
 
 /// The most a face may fetch or put of a blob through the node.
@@ -308,34 +321,36 @@ fn random_id(len: usize) -> String {
         .collect()
 }
 
-/// Locks the views engine. It is held for as long as a publish takes (every open view whose inputs moved is
-/// recomputed, on every record, item and status the links fold in), and nearly every task that takes it runs on
-/// a worker of the async runtime. A task that has to wait for it waits off the workers: on the multi-threaded
-/// runtime its worker first hands its other tasks (the pipe's accept loop, the links, the timers) to another
-/// thread. A busy engine then slows views; it never leaves the node with no thread to accept a connection.
-fn lock_engine(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
-    match engine.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let wait = || engine.lock().unwrap_or_else(PoisonError::into_inner);
-            match tokio::runtime::Handle::try_current() {
-                Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(wait)
-                }
-                _ => wait(),
-            }
-        }
-    }
-}
-
 impl<T: Transport> Inner<T> {
     pub(crate) fn engine(&self) -> MutexGuard<'_, Engine> {
-        lock_engine(&self.engine)
+        self.engine.lock()
+    }
+
+    /// Changes the views engine without waiting for it (see [`EngineCell::apply`]).
+    pub(crate) fn engine_apply(&self, change: impl FnOnce(&mut Engine) + Send + 'static) {
+        self.engine.apply(change);
+    }
+
+    /// The engine of the `Talk` and `Contacts` views, which holds the messages and the contacts.
+    pub(crate) fn talk_views(&self) -> MutexGuard<'_, Engine> {
+        self.talk_views.lock()
+    }
+
+    /// Changes the messages or the contacts, and updates the views of them.
+    pub(crate) fn talk_change<R>(&self, change: impl FnOnce(&mut crate::talk::TalkBox) -> R) -> R {
+        self.talk_views.lock().talk_change(change)
+    }
+
+    /// The engine that serves `query`: the talk views', or the spaces'.
+    pub(crate) fn views_for(&self, query: &Query) -> &Arc<EngineCell> {
+        match query {
+            Query::Talk { .. } | Query::Contacts { .. } => &self.talk_views,
+            _ => &self.engine,
+        }
     }
 
     pub(crate) fn spaces_on(&self, server: &str) -> Vec<String> {
-        self.engine().spaces_on(server)
+        self.ledger.spaces_on(server)
     }
 
     fn space_lock(&self, space: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -355,7 +370,10 @@ impl<T: Transport> Inner<T> {
     /// Copies the outbox of `space` into the views.
     fn refresh_outbox(&self, space: &str) {
         match self.db.outbox_recent(space, 200) {
-            Ok(items) => self.engine().set_outbox(space, items),
+            Ok(items) => {
+                let space = space.to_owned();
+                self.engine_apply(move |e| e.set_outbox(&space, items));
+            }
             Err(e) => tracing::warn!("node.db: {e}"),
         }
     }
@@ -410,7 +428,7 @@ impl<T: Transport> Inner<T> {
         };
         let mut mine = None;
         if !rows.is_empty() {
-            let server = self.engine().home_of(space)?;
+            let server = self.ledger.home_of(space)?;
             match self.client_for(&server, wait).await {
                 Err(_) => {
                     mine = Some(Outcome::Offline);
@@ -458,10 +476,9 @@ impl<T: Transport> Inner<T> {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&row.id);
             let kind = row.entry["kind"].as_str().unwrap_or("entry");
-            self.engine().note_error(
-                &format!("outbox #{} {kind} in {}: {why}", row.id, row.space),
-                &NodeError::unavailable(why.clone()),
-            );
+            let what = format!("outbox #{} {kind} in {}: {why}", row.id, row.space);
+            let error = NodeError::unavailable(why.clone());
+            self.engine_apply(move |e| e.note_error(&what, &error));
             return Some(NodeError::unavailable(why));
         }
         let base = u64::try_from(self.cfg.outbox_backoff.as_millis()).unwrap_or(u64::MAX);
@@ -600,6 +617,7 @@ impl<T: Transport> Node<T> {
             server_keys,
             supervisor,
             talk,
+            cards,
         } = parts;
         if !grammar::is_actor_id(&config.actor) {
             return Err(NodeError::invalid("the node's actor is not an ActorId"));
@@ -619,9 +637,11 @@ impl<T: Transport> Node<T> {
                 "the endpoint's node id is not the device key's public key (N-01)",
             ));
         }
-        if talk.as_ref().is_some_and(|t| t.node_id() != node_id) {
+        if talk.as_ref().is_some_and(|t| t.node_id() != node_id)
+            || cards.as_ref().is_some_and(|t| t.node_id() != node_id)
+        {
             return Err(NodeError::invalid(
-                "the han-talk endpoint's node id is not the device key's public key (N-01)",
+                "a han-talk or han-cards endpoint's node id is not the device key's public key (N-01)",
             ));
         }
         let db = match &config.data_dir {
@@ -664,7 +684,9 @@ impl<T: Transport> Node<T> {
         });
         engine.set_device_key(&config.key_id);
         let follows = db.follows().map_err(unavailable)?;
+        let ledger = Ledger::default();
         for f in &follows {
+            ledger.follow(&f.space, &f.home.server, f.head);
             engine.add_space(
                 &f.space,
                 &f.home.server,
@@ -685,14 +707,34 @@ impl<T: Transport> Node<T> {
         let timelines = Arc::new(crate::timeline::StreamTimelines::new());
         engine.set_timeline(timelines.clone());
         let book = crate::talk::load_book(&db, &key.public_key().to_base64url())?;
-        engine.talk_change(|t| t.set_contacts(&book));
-        let (talk, inbox) = match talk {
-            Some(t) => {
-                let (talk, inbox) = han_talk::Talk::start(t, book.clone());
-                (Some(talk), Some(inbox))
-            }
-            None => (None, None),
-        };
+        let mut talk_engine = Engine::new(&config.actor, config.freshness);
+        talk_engine.talk_change(|t| t.set_contacts(&book));
+        engine.count_views_of(talk_engine.views_open());
+        let talk_views = EngineCell::new(talk_engine);
+        // what han-talk takes goes into the `Talk` view while its sender waits: a level with no room answers `busy`
+        let talk = talk.map(|t| {
+            let sink = Arc::new(crate::talk::TalkSink {
+                views: Arc::clone(&talk_views),
+                clock: Arc::clone(&clock),
+            });
+            let minute_clock = Arc::clone(&clock);
+            han_talk::Talk::start_with_clock(
+                t,
+                book.clone(),
+                sink,
+                Arc::new(move || minute_clock.now_ms() / 60_000),
+            )
+        });
+        let groups = Arc::new(crate::groups::Groups::default());
+        if let Some(t) = &talk {
+            t.set_groups(groups.predicate());
+        }
+        let cards = crate::cards::Cards::start(
+            cards,
+            config.data_dir.as_deref(),
+            book.clone(),
+            groups.predicate(),
+        )?;
         let inner = Arc::new(Inner {
             timelines,
             cfg: config,
@@ -700,7 +742,9 @@ impl<T: Transport> Node<T> {
             transport,
             clock,
             db,
-            engine: Arc::new(Mutex::new(engine)),
+            engine: EngineCell::new(engine),
+            talk_views,
+            ledger,
             server_keys,
             key_cache: Mutex::new(HashMap::new()),
             pins: Mutex::new(pins),
@@ -719,7 +763,8 @@ impl<T: Transport> Node<T> {
             passkeys: passkey_flow::Store::default(),
             talk,
             book: Mutex::new(book),
-            talk_pump: Mutex::new(None),
+            cards,
+            groups,
         });
         let node = Node { inner };
         let pinned: Vec<HomeTicket> = node
@@ -737,14 +782,6 @@ impl<T: Transport> Node<T> {
             node.inner.refresh_outbox(&f.space);
             node.ensure_link(&f.home, vec![f.home.node.clone()]);
         }
-        if let Some(inbox) = inbox {
-            let pump = crate::talk::spawn_pump(Arc::downgrade(&node.inner), inbox);
-            *node
-                .inner
-                .talk_pump
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(pump);
-        }
         let weak = Arc::downgrade(&node.inner);
         let every = node.inner.cfg.tick_every;
         let ticker = tokio::spawn(async move {
@@ -755,6 +792,7 @@ impl<T: Transport> Node<T> {
             }
         });
         *node.inner.ticker.lock().unwrap_or_else(|p| p.into_inner()) = Some(ticker);
+        crate::groups::spawn_groups(Arc::downgrade(&node.inner));
         Ok(node)
     }
 
@@ -778,15 +816,6 @@ impl<T: Transport> Node<T> {
         {
             t.abort();
         }
-        if let Some(t) = self
-            .inner
-            .talk_pump
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            t.abort();
-        }
         for (_, (_, link)) in self
             .inner
             .links
@@ -797,6 +826,7 @@ impl<T: Transport> Node<T> {
             link.task.abort();
         }
         self.inner.engine().end_all();
+        self.inner.talk_views().end_all();
     }
 
     /// This device's node id.
@@ -849,16 +879,21 @@ impl<T: Transport> Node<T> {
             headless: inner.presence_headless,
         });
         engine.tick(inner.clock.steady_ms(), inner.now_secs());
+        drop(engine);
+        // The talk views carry the clock too (`now_ms`); they have nothing else that moves with it.
+        inner
+            .talk_views()
+            .tick(inner.clock.steady_ms(), inner.now_secs());
     }
 
     /// How many views are open on this node.
     pub fn open_views(&self) -> usize {
-        self.inner.engine().open_views()
+        self.inner.engine().open_views() + self.inner.talk_views().open_views()
     }
 
     /// A fresh read of a view's window, as a snapshot event: what a snapshot plus its diffs must equal.
     pub fn read(&self, query: &Query) -> Result<ViewEvent, NodeError> {
-        self.inner.engine().read(query)
+        self.inner.views_for(query).lock().read(query)
     }
 
     /// Sends what waits in the outbox of every space now (links also do this on their own).
@@ -993,11 +1028,11 @@ impl<T: Transport> Node<T> {
         if !new {
             return Ok(false);
         }
-        self.inner.engine().add_space(
-            space,
-            &home.server,
-            self.inner.cfg.space_freshness.get(space).copied(),
-        );
+        let (owned, server) = (space.to_owned(), home.server.clone());
+        let fresh = self.inner.cfg.space_freshness.get(space).copied();
+        self.inner
+            .engine_apply(move |e| e.add_space(&owned, &server, fresh));
+        self.inner.ledger.follow(space, &home.server, 0);
         self.ensure_link(home, trusted);
         if let Some((_, link)) = self
             .inner
@@ -1013,7 +1048,9 @@ impl<T: Transport> Node<T> {
 
     fn unfollow(&self, space: &str) {
         let _ = self.inner.db.remove_follow(space);
-        self.inner.engine().remove_space(space);
+        let owned = space.to_owned();
+        self.inner.engine_apply(move |e| e.remove_space(&owned));
+        self.inner.ledger.unfollow(space);
     }
 
     // ───────────────────────── writing the log ─────────────────────────
@@ -1027,7 +1064,7 @@ impl<T: Transport> Node<T> {
     fn follow_profile(&self) {
         let actor = self.inner.cfg.actor.clone();
         let space = format!("profile:{actor}");
-        if self.inner.engine().has_space(&space) {
+        if self.inner.ledger.has(&space) {
             return;
         }
         let Some(home) = grammar::server_of(&actor).and_then(|s| self.home_ref(s)) else {
@@ -1057,7 +1094,7 @@ impl<T: Transport> Node<T> {
         }
         let inner = &self.inner;
         let seen = inner
-            .engine()
+            .ledger
             .head(space)
             .ok_or_else(|| NodeError::not_found(format!("space {space} is not followed")))?;
         let (entry, content) = sign_entry(
@@ -1097,12 +1134,10 @@ impl<T: Transport> Node<T> {
             .await
         {
             Some(Outcome::Sent(r)) => {
-                // Read your own writes: the record comes back on the subscription; wait for it, so that
-                // the next command (and the views) see what this one did.
-                self.wait_engine(inner.cfg.connect_wait, |e| {
-                    (e.head(space).unwrap_or(0) >= r.seq).then_some(())
-                })
-                .await;
+                // Read your own writes: the record comes back on the subscription; wait until it is stored
+                // (and handed to the views, which apply it before any later read), so that the next command
+                // and the views see what this one did. A busy views engine does not hold this up.
+                self.wait_stored(inner.cfg.connect_wait, space, r.seq).await;
                 Ok(CallResult::Receipt {
                     space: r.space,
                     seq: r.seq,
@@ -1139,10 +1174,27 @@ impl<T: Transport> Node<T> {
         }
     }
 
+    /// Waits, at most `limit`, until record `seq` of `space` is stored; false when it was not. It wakes
+    /// when the ledger changes, never on a timer, and never waits for the views engine.
+    async fn wait_stored(&self, limit: Duration, space: &str, seq: u64) -> bool {
+        let ledger = &self.inner.ledger;
+        let mut changes = ledger.watch();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if ledger.head(space).unwrap_or(0) >= seq {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return ledger.head(space).unwrap_or(0) >= seq,
+            }
+        }
+    }
+
     async fn client_of(&self, space: &str) -> Result<(String, Arc<Client<T::Conn>>), NodeError> {
         let server = self
             .inner
-            .engine()
+            .ledger
             .home_of(space)
             .ok_or_else(|| NodeError::not_found(format!("space {space} is not followed")))?;
         let client = self
@@ -1204,7 +1256,7 @@ impl<T: Transport> Node<T> {
     }
 
     fn require_followed(&self, space: &str) -> Result<(), NodeError> {
-        if self.inner.engine().has_space(space) {
+        if self.inner.ledger.has(space) {
             Ok(())
         } else {
             Err(NodeError::not_found(format!(
@@ -1224,17 +1276,15 @@ impl<T: Transport> Node<T> {
     async fn profile_space_ready(&self) -> Result<String, NodeError> {
         let actor = self.inner.cfg.actor.clone();
         let space = format!("profile:{actor}");
-        if !self.inner.engine().has_space(&space) {
+        if !self.inner.ledger.has(&space) {
             let server = grammar::server_of(&actor).unwrap_or_default().to_owned();
             let home = self
                 .home_ref(&server)
                 .ok_or_else(|| NodeError::unavailable("no link to this actor's home"))?;
             self.follow(&home, vec![home.node.clone()], &space)?;
         }
-        self.wait_engine(self.inner.cfg.connect_wait, |e| {
-            (e.head(&space).unwrap_or(0) > 0).then_some(())
-        })
-        .await;
+        self.wait_stored(self.inner.cfg.connect_wait, &space, 1)
+            .await;
         Ok(space)
     }
 
@@ -1361,7 +1411,7 @@ impl<T: Transport> Node<T> {
             Command::SpaceJoin { ticket } => {
                 let t = InviteTicket::parse(&ticket)
                     .ok_or_else(|| NodeError::invalid("not an invite ticket"))?;
-                if inner.engine().has_space(&t.space) {
+                if inner.ledger.has(&t.space) {
                     return Err(NodeError::conflict("the space is already followed"));
                 }
                 // G1: the ticket pins the home's node and keys; no well-known is fetched.
@@ -1425,15 +1475,13 @@ impl<T: Transport> Node<T> {
                 let limit = timeout_ms.map_or(inner.cfg.sync_wait, |ms| {
                     Duration::from_millis(ms).min(inner.cfg.sync_wait)
                 });
-                match self
-                    .wait_engine(limit, |e| (e.head(&space).unwrap_or(0) > 0).then_some(()))
-                    .await
-                {
-                    Some(()) => Ok(CallResult::Space { space }),
-                    None => Err(NodeError::pending(
+                if self.wait_stored(limit, &space, 1).await {
+                    Ok(CallResult::Space { space })
+                } else {
+                    Err(NodeError::pending(
                         format!("the records of {space} have not arrived yet"),
                         Pending::Space { space },
-                    )),
+                    ))
                 }
             }
             Command::SessionAwait {
@@ -2065,6 +2113,15 @@ impl<T: Transport> Node<T> {
                 )
                 .await
             }
+            Command::EffectApproveMany {
+                space,
+                proposals,
+                remember,
+                expires_at,
+            } => {
+                self.approve_many(space, proposals, remember == Some(true), expires_at)
+                    .await
+            }
             Command::RevertApprove {
                 space,
                 proposal,
@@ -2454,18 +2511,33 @@ impl<T: Transport> Node<T> {
             | Command::PayRelease { .. }
             | Command::PayHoldGet { .. }
             | Command::PayBalance) => inner.pay_execute(cmd).await,
+            cmd @ (Command::CardPublish { .. }
+            | Command::CardRemove { .. }
+            | Command::CardsList
+            | Command::CardsSearch { .. }
+            | Command::CardsOf { .. }
+            | Command::DirectorySet { .. }) => inner.cards_execute(cmd).await,
         }
     }
 }
 
+/// Closes a view when its stream is dropped, without waiting for the engine.
 struct Unsubscribe {
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<EngineCell>,
+    /// For a talk view: the spaces' engine, whose node panel counts it.
+    counted_by: Option<Arc<EngineCell>>,
     id: u64,
 }
 
 impl Drop for Unsubscribe {
     fn drop(&mut self) {
-        lock_engine(&self.engine).unsubscribe(self.id);
+        let (id, counted_by) = (self.id, self.counted_by.take());
+        self.engine.apply(move |e| {
+            e.unsubscribe(id);
+            if let Some(main) = counted_by {
+                main.apply(Engine::views_elsewhere_moved);
+            }
+        });
     }
 }
 
@@ -2478,7 +2550,9 @@ impl<T: Transport> NodeApi for Node<T> {
                 .unwrap_or_default();
             let result = self.execute(cmd).await;
             if let Err(e) = &result {
-                self.inner.engine().note_error(&what, e);
+                let e = e.clone();
+                self.inner
+                    .engine_apply(move |engine| engine.note_error(&what, &e));
             }
             result
         })
@@ -2520,10 +2594,16 @@ impl<T: Transport> NodeApi for Node<T> {
             self.follow_profile();
         }
         let (sink, stream) = ViewStream::channel();
-        let id = self.inner.engine().subscribe(query, sink);
+        let engine = self.inner.views_for(&query);
+        let talk = !Arc::ptr_eq(engine, &self.inner.engine);
+        let id = engine.lock().subscribe(query, sink);
+        if talk {
+            self.inner.engine_apply(Engine::views_elsewhere_moved);
+        }
         match id {
             Some(id) => stream.guarded(Unsubscribe {
-                engine: Arc::clone(&self.inner.engine),
+                engine: Arc::clone(engine),
+                counted_by: talk.then(|| Arc::clone(&self.inner.engine)),
                 id,
             }),
             None => stream,

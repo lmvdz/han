@@ -1061,6 +1061,7 @@ fn fake_driver(program: &Path, script: &Path) -> han_host::driver::DriverConfig 
         session_log_dir: None,
         toolset: Default::default(),
         system_prompt: None,
+        pi_command: None,
     }
 }
 

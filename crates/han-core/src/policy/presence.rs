@@ -30,6 +30,10 @@ pub const MIN_AUTHENTICATOR_DATA: usize = 37;
 pub const FLAG_UP: u8 = 0x01;
 /// WebAuthn's user-verified flag.
 pub const FLAG_UV: u8 = 0x04;
+/// The domain prefix of a batch challenge: one assertion over several entries' own challenges (G4).
+pub const PRESENCE_BATCH_DOMAIN: &str = "han-presence-batch-v1\n";
+/// The most entries one batch assertion signs (G4).
+pub const MAX_BATCH: usize = 32;
 
 /// (n − 1) / 2 for P-256: the largest low-S `s`, big-endian.
 const HALF_N: [u8; 32] = [
@@ -50,6 +54,11 @@ pub struct Presence {
     pub client_data_json: String,
     /// The DER ECDSA signature, base64url.
     pub signature: String,
+    /// G4, a grouped approval: the own challenges (base64url, 32 bytes) of the 2 to [`MAX_BATCH`] entries
+    /// this one assertion signs, in strictly ascending order. The assertion is then over
+    /// [`batch_challenge`] of this list, and the list must hold this entry's own challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Vec<String>>,
 }
 
 impl Presence {
@@ -67,13 +76,39 @@ impl Presence {
                 MAX_ASSERTION_BYTES,
             )
             && sized(&self.client_data_json, 1, MAX_ASSERTION_BYTES)
-            && sized(&self.signature, 1, MAX_SIGNATURE_BYTES);
+            && sized(&self.signature, 1, MAX_SIGNATURE_BYTES)
+            && self.batch.as_ref().is_none_or(|b| {
+                (2..=MAX_BATCH).contains(&b.len())
+                    && b.iter().all(|d| sized(d, 32, 32))
+                    && b.windows(2).all(|w| w[0] < w[1])
+            });
         if ok {
             Ok(())
         } else {
             Err(Error::invalid("body: bad field presence"))
         }
     }
+
+    /// The challenge this assertion signs for an entry whose own challenge is `own`: `own` itself, or for a
+    /// batch (G4), [`batch_challenge`] of the list, which must hold `own`.
+    pub fn signed_challenge(&self, own: &[u8; 32]) -> Result<[u8; 32], &'static str> {
+        match &self.batch {
+            None => Ok(*own),
+            Some(b) if b.contains(&base64url::encode(own)) => Ok(batch_challenge(b)),
+            Some(_) => Err("the batch does not hold this entry"),
+        }
+    }
+}
+
+/// G4: `sha256("han-presence-batch-v1\n" ‖ JCS(batch))`, the challenge one assertion signs for every entry
+/// of a grouped approval; `batch` is the entries' own challenges, base64url, ascending.
+pub fn batch_challenge(batch: &[String]) -> [u8; 32] {
+    let list = Value::Array(batch.iter().map(|d| Value::Str(d.clone())).collect());
+    let mut h = Sha256::new();
+    h.update(PRESENCE_BATCH_DOMAIN.as_bytes());
+    // base64url strings hold no character JCS escapes: the array's JCS is its plain text
+    h.update(json::canonicalize(&list).unwrap_or_default());
+    h.finalize().into()
 }
 
 /// The challenge of the assertion an entry (given as Json) carries:
@@ -339,8 +374,12 @@ pub(super) fn check(entry: &PolicyEntry, ctx: &Ctx) -> Option<Verdict> {
             None => return deny("presence names no valid passkey of the author (P-18)".into()),
         },
     };
-    let Some(challenge) = entry.presence_challenge else {
+    let Some(own) = entry.presence_challenge else {
         return deny("presence: the entry's challenge is unknown (P-18)".into());
+    };
+    let challenge = match presence.signed_challenge(&own) {
+        Ok(c) => c,
+        Err(why) => return deny(format!("presence: {why} (G4)")),
     };
     verify(public_key, rp_id, &challenge, presence)
         .map(|why| Verdict::Denied(format!("presence: {why} (P-18)")))

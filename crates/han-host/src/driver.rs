@@ -255,6 +255,12 @@ pub struct DriverConfig {
     /// rest of the driver. Never assembled from delivered data.
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// The pi executable `{pi_command}` stands for (pi-acp's `PI_ACP_PI_COMMAND`) when the launch names none:
+    /// trusted operator configuration, set at `han agent setup-harness --pi-command`. Default `pi` on the PATH.
+    /// A cloud person's front door uses the template's launcher, which runs pi as another OS user with HAN's tools
+    /// only (`deploy/agent37/han-gate-pi`, docs/cloud.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_command: Option<String>,
 }
 
 impl DriverConfig {
@@ -499,6 +505,7 @@ fn pi() -> DriverConfig {
         session_log_dir: Some("sessions".into()),
         toolset: han_mcp::Toolset::Team,
         system_prompt: None,
+        pi_command: None,
     }
 }
 
@@ -556,6 +563,7 @@ fn claude() -> DriverConfig {
         session_log_dir: None,
         toolset: han_mcp::Toolset::Team,
         system_prompt: None,
+        pi_command: None,
     }
 }
 
@@ -658,6 +666,7 @@ impl PrepareCtx {
             self.pi_command
                 .as_deref()
                 .map(p)
+                .or_else(|| cfg.pi_command.clone())
                 .unwrap_or_else(|| "pi".into()),
         );
         m.insert("node_flags", cfg.node_flags.join(" "));
@@ -982,6 +991,39 @@ mod tests {
             p.env
                 .iter()
                 .any(|(k, v)| k == "PI_CODING_AGENT_DIR" && v.ends_with("agent"))
+        );
+    }
+
+    #[test]
+    fn a_recorded_pi_command_is_what_pi_acp_starts_unless_the_launch_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pi_cmd = |p: &PreparedLaunch| {
+            p.env
+                .iter()
+                .find(|(k, _)| k == "PI_ACP_PI_COMMAND")
+                .map(|(_, v)| v.clone())
+        };
+        let mut cfg = builtin("gatekeeper").unwrap();
+        assert_eq!(
+            pi_cmd(&prepare_session_dir(&cfg, &ctx(dir.path())).unwrap()).as_deref(),
+            Some("pi")
+        );
+        cfg.pi_command = Some("/usr/local/bin/han-gate-pi".into());
+        assert_eq!(
+            pi_cmd(&prepare_session_dir(&cfg, &ctx(dir.path())).unwrap()).as_deref(),
+            Some("/usr/local/bin/han-gate-pi")
+        );
+        // it survives the snapshot `setup-harness` writes
+        let back = DriverConfig::from_json(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            back.pi_command.as_deref(),
+            Some("/usr/local/bin/han-gate-pi")
+        );
+        let mut c = ctx(dir.path());
+        c.pi_command = Some(PathBuf::from("/other/pi"));
+        assert_eq!(
+            pi_cmd(&prepare_session_dir(&cfg, &c).unwrap()).as_deref(),
+            Some("/other/pi")
         );
     }
 

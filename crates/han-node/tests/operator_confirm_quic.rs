@@ -195,6 +195,7 @@ async fn scenario() {
             server_keys: server_keys.clone(),
             supervisor: Arc::new(NoSupervisor),
             talk: None,
+            cards: None,
         })
         .unwrap();
         let pipe = dir.join(format!("pipe-{n}"));

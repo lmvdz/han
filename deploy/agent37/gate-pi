@@ -1,0 +1,53 @@
+#!/bin/sh
+# pi for a cloud person's front door, run as the OS user han-gate (deploy/agent37/han-gate-pi starts it through the
+# sudo rule in /etc/sudoers.d/han-gate; root owns this file). Its only tools are HAN's front-door MCP tools:
+# `--tools mcp__han__*` leaves every built-in tool (bash, read, edit, write, grep, find, ls) and every extension tool
+# unregistered, so the model is never offered one. Only the arguments pi-acp passes are taken.
+set -eu
+bad() {
+  echo "gate-pi: $*" >&2
+  exit 2
+}
+S=${1:-}
+[ "$#" -gt 0 ] && shift
+case $S in
+  /home/node/.han-gate/s.*) ;;
+  *) bad "$S is not a front-door session directory" ;;
+esac
+case ${S#/home/node/.han-gate/} in
+  */* | *..*) bad "$S is not a front-door session directory" ;;
+esac
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  case $a in
+    --no-themes) set -- "$@" "$a" ;;
+    --mode)
+      { [ "$n" -gt 0 ] && [ "$1" = rpc ]; } || bad "only --mode rpc"
+      shift
+      n=$((n - 1))
+      set -- "$@" --mode rpc
+      ;;
+    --session)
+      [ "$n" -gt 0 ] || bad "--session needs a file"
+      # a session of this front door: this one's, or an earlier one's that pi-acp forks or resumes
+      case $1 in
+        *..*) bad "a session file outside the front door's sessions" ;;
+        /home/node/.han-gate/s.*/agent/*) ;;
+        *) bad "a session file outside the front door's sessions" ;;
+      esac
+      set -- "$@" --session "$1"
+      shift
+      n=$((n - 1))
+      ;;
+    *) bad "pi-acp passed $a, which the front door's pi does not take" ;;
+  esac
+done
+cd "$S/work"
+# what pi writes the node's user may read and remove
+umask 000
+exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$S/work" TMPDIR="$S/tmp" NO_PROXY=127.0.0.1,localhost \
+  PI_CODING_AGENT_DIR="$S/agent" \
+  /usr/local/bin/pi --tools 'mcp__han__*' --no-skills --no-prompt-templates --no-context-files "$@"

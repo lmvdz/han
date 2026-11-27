@@ -6,22 +6,27 @@
 //! * [`ComputeProvider::create`] an instance from an [`InstanceSpec`] (isolation, size, environment, egress);
 //! * [`ComputeProvider::exec`] a shell command in it;
 //! * [`ComputeProvider::set_network`] its egress: everything, nothing, or a list of domains and IPv4 ranges;
-//! * [`ComputeProvider::fork`] it (its disk, not its memory) and [`ComputeProvider::delete`] it.
+//! * [`ComputeProvider::fork`] it (its disk, not its memory) and [`ComputeProvider::delete`] it;
+//! * [`ComputeProvider::platform`]: what it offers a HAN instance beyond the calls (the template, the isolation
+//!   it names, its model router if it has one, the environment variables its own credential lives in).
 //!
 //! Every implementation must keep instances from reaching each other, the host and private networks, whatever
-//! their egress list says ([`contract`] checks what can be checked from outside). [`agent37::Agent37`] is the
-//! hosted implementation.
+//! their egress list says ([`contract`] checks what can be checked from outside). Two implementations exist:
+//! [`agent37::Agent37`] (hosted gVisor sandboxes) and [`ssh_host::SshHost`] (gVisor containers on a Linux host
+//! reached over ssh, egress enforced by the host's nftables); [`provider::Provider`] picks one by name.
 //!
 //! On top of the contract, [`roles`] says what each of a person's instances is (its template, egress,
 //! environment and start script, with no credential where none belongs) and [`orchestrate`] brings them up and
-//! down over any provider (docs/cloud.md).
+//! down over any provider (docs/cloud.md, docs/plugin-points.md).
 
 pub mod agent37;
 pub mod contract;
 #[cfg(any(test, feature = "memory"))]
 pub mod memory;
 pub mod orchestrate;
+pub mod provider;
 pub mod roles;
+pub mod ssh_host;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -106,8 +111,8 @@ impl InstanceSpec {
         }
     }
 
-    /// A small sandbox created from the workspace template `template` (an image registered once with the
-    /// provider, such as [`roles::TEMPLATE`]).
+    /// A small sandbox created from the template `template` (an image registered once with the provider, such as
+    /// [`Platform::template`]).
     pub fn from_template(name: &str, template: &str, network: Network) -> Self {
         InstanceSpec {
             image: Some(template.to_owned()),
@@ -176,7 +181,8 @@ pub enum CloudError {
     Provider {
         /// The provider.
         provider: &'static str,
-        /// Its status (HTTP code, exit code).
+        /// Its status (HTTP code, exit code). `404` means the instance does not exist: every provider answers
+        /// so for an unknown or deleted instance (`orchestrate::session_poll` relies on it).
         status: String,
         /// What it said.
         message: String,
@@ -189,18 +195,55 @@ pub enum CloudError {
     Timeout(String),
 }
 
+/// A provider's managed model router: an OpenAI-compatible endpoint each instance reaches with a token of its own
+/// that the provider puts in the instance's environment and caps by the instance's budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRouter {
+    /// The provider id a harness driver names it by.
+    pub id: String,
+    /// Its host, for the allow-lists.
+    pub host: String,
+    /// Its OpenAI-compatible base URL.
+    pub base_url: String,
+    /// The environment variable the provider puts the instance's own router token in.
+    pub token_env: String,
+}
+
+/// What a provider offers a HAN instance beyond the calls: everything [`roles`] needs to know about it, so that
+/// no role names a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Platform {
+    /// The image or template every HAN role is made from (the `han` binary, Node and the pinned pi adapter;
+    /// `deploy/agent37/Dockerfile`), as this provider names it.
+    pub template: String,
+    /// The region used when none is given.
+    pub default_region: String,
+    /// What an instance's isolation is, in words a session's status shows.
+    pub isolation: String,
+    /// The managed model router, when the provider has one. Without one, an instance gets no model token and
+    /// sessions (which reach their model only through it) cannot run.
+    pub model_router: Option<ModelRouter>,
+    /// The environment variables the provider's own credential is read from by the orchestrator. Never given
+    /// to an instance.
+    pub credential_env: Vec<String>,
+}
+
 /// Makes and runs isolated instances.
 pub trait ComputeProvider: Send + Sync {
     /// The provider's name.
     fn name(&self) -> &'static str;
 
-    /// Makes an instance; it may still be provisioning.
+    /// What the provider offers a HAN instance.
+    fn platform(&self) -> Platform;
+
+    /// Makes an instance; it may still be provisioning. The returned instance reports a public URL for every
+    /// port in [`InstanceSpec::public_ports`]; a provider that cannot serve one fails the call instead.
     fn create(
         &self,
         spec: &InstanceSpec,
     ) -> impl Future<Output = Result<Instance, CloudError>> + Send;
 
-    /// An instance's state.
+    /// An instance's state; an unknown or deleted instance is [`CloudError::Provider`] with status `404`.
     fn get(&self, id: &str) -> impl Future<Output = Result<Instance, CloudError>> + Send;
 
     /// Runs a shell command in a running instance.

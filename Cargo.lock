@@ -1946,8 +1946,10 @@ dependencies = [
 name = "han"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "getrandom 0.3.4",
+ "han-cards",
  "han-cloud",
  "han-core",
  "han-exec",
@@ -1995,6 +1997,7 @@ name = "han-cloud"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "han-proc",
  "reqwest",
  "rustls",
  "serde",
@@ -2062,6 +2065,7 @@ dependencies = [
 name = "han-github"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "clap",
  "han-node",
@@ -2167,6 +2171,7 @@ version = "0.1.0"
 dependencies = [
  "futures-core",
  "getrandom 0.3.4",
+ "han-cards",
  "han-core",
  "han-net",
  "han-pay",

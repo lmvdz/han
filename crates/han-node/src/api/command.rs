@@ -321,6 +321,28 @@ pub enum Command {
         #[ts(optional)]
         evidence: Option<ApprovalEvidence>,
     },
+    /// Approves several proposed effects of one space with one confirmation of the person (G4): one prompt on a
+    /// device, or on a passkey node one assertion over all the entries (`presence.batch`). With `remember`, it
+    /// also appends the `policy.set` that adds, ahead of the rules in force, an `always` rule for each: the
+    /// proposal itself then satisfies Policy for the same action in the same repository up to the same tier, so
+    /// the next such landing asks nobody. Policy can scope such a rule only to a gated `vcs.land` of tier 0 or 1
+    /// in a known repository (P-17); any other proposal with `remember` is refused before anything is signed,
+    /// and so is `remember` by someone who is not an owner. Every proposal must still wait for approval when the
+    /// person confirms. The answer is each entry's, approvals first.
+    EffectApproveMany {
+        /// The space.
+        space: String,
+        /// The proposals' entry ids, distinct. With `remember`, a proposal the remembered rule lets through is approved by the `policy.set`; at most 32 entries are signed at once.
+        proposals: Vec<String>,
+        /// Also remember each approval as an `always` rule.
+        #[serde(default)]
+        #[ts(optional)]
+        remember: Option<bool>,
+        /// The approvals lapse at this time (a future HAN Time).
+        #[serde(default)]
+        #[ts(optional)]
+        expires_at: Option<String>,
+    },
     /// The land lane's own approval of the revert it proposed (A2, P-17 "Revert"), an **executor** command: no
     /// person is asked. The node signs an `effect.approve` as its own actor only when the proposal is open, was
     /// made by this node's actor, carries `change.revertOf`, and the evidence is `han.ci/1` over the delta of
@@ -640,6 +662,62 @@ pub enum Command {
     },
     /// This node's account on its credits rail.
     PayBalance,
+    /// Publishes one of the person's agent cards (`docs/cards.md`), or replaces the one of the same `name`: the
+    /// node signs it with its key as the person's (`owner`), keeps it, and serves it on `han-cards/1` to each
+    /// peer its visibility and the person's trust book let see it. A `public` card also goes to the person's
+    /// public directory (`DirectorySet`), and a card that was public there and no longer is leaves it.
+    CardPublish {
+        /// The agent's name: what a request's `agent` names (`[A-Za-z0-9_.-]{0,64}`; empty for the front door).
+        name: String,
+        /// A line for people, 1 to 128 bytes.
+        title: String,
+        /// What it does: at most 16 distinct `[a-z0-9][a-z0-9._+#-]{0,31}`.
+        #[serde(default)]
+        skills: Vec<String>,
+        /// `private`, `contacts`, `group` or `public`.
+        visibility: String,
+        /// What it costs, if the card says.
+        #[serde(default)]
+        #[ts(optional)]
+        pricing: Option<super::CardPricing>,
+    },
+    /// Withdraws one of the person's agent cards: the node signs its removal, stops serving it, and tells the
+    /// public directory.
+    CardRemove {
+        /// The agent's name.
+        name: String,
+    },
+    /// The person's own agent cards, as this node signed and serves them, and the public directory they are
+    /// published to.
+    CardsList,
+    /// Searches the person's public directory (`DirectorySet`): the public cards whose title and skills hold
+    /// every word of `query`, a page at a time. Every card is checked against its node's signature.
+    CardsSearch {
+        /// Words; the empty query matches every card.
+        query: String,
+        /// The page size (at most 100; 20 when absent).
+        #[serde(default)]
+        #[ts(optional)]
+        limit: Option<u32>,
+        /// The `next` of the page before.
+        #[serde(default)]
+        #[ts(optional)]
+        cursor: Option<String>,
+    },
+    /// The cards another person's node serves, as many as its owner's book lets this node see (their contacts
+    /// see `contacts` cards, fellow members of a group `group` cards, anyone `public` ones).
+    CardsOf {
+        /// The node.
+        peer: super::CardsPeer,
+    },
+    /// Sets the public directory the person's public cards are published to and searches go to, or none. The
+    /// node publishes its public cards there first, and changes nothing when the directory cannot take them.
+    DirectorySet {
+        /// The directory's node, or `None` for no directory.
+        #[serde(default)]
+        #[ts(optional)]
+        directory: Option<super::CardsPeer>,
+    },
 }
 
 /// Who may send a command (SR-06). The node API's local pipe serves faces; han-mcp's connection (an agent's
@@ -716,6 +794,7 @@ impl Command {
             // the agent's host calls it in process; an agent's tools never upload blobs
             | Command::BlobPut { .. }
             | Command::EffectApprove { .. }
+            | Command::EffectApproveMany { .. }
             | Command::EffectCancel { .. }
             | Command::OutboxRetry { .. }
             // a passkey's answer, and a new passkey: only the person's face holds them
@@ -730,6 +809,10 @@ impl Command {
             | Command::ContactSet { .. }
             | Command::LevelSet { .. }
             | Command::TrustBookGet
+            // what the person shows of their agents, and where
+            | Command::CardPublish { .. }
+            | Command::CardRemove { .. }
+            | Command::DirectorySet { .. }
             | Command::TalkAccept { .. }
             | Command::TalkDecline { .. }
             // money: the person's own decisions
@@ -756,7 +839,12 @@ impl Command {
             // a provider checks the hold it is paid by and gives it up when it cannot deliver
             | Command::PayRelease { .. }
             | Command::PayHoldGet { .. }
-            | Command::PayBalance => CommandClass::Agent,
+            | Command::PayBalance
+            // agents find each other: the person's own cards (the front door routes by them), a directory's, a
+            // peer's
+            | Command::CardsList
+            | Command::CardsSearch { .. }
+            | Command::CardsOf { .. } => CommandClass::Agent,
             Command::EffectReady { .. }
             | Command::EffectClaim { .. }
             | Command::EffectOutcome { .. }
@@ -808,6 +896,8 @@ impl Command {
             | Command::StatusPublish { .. }
             | Command::LeaseSet { .. }
             | Command::EffectApprove { .. }
+            // asks the person at the action, bound to every plan and to the rule it remembers
+            | Command::EffectApproveMany { .. }
             | Command::EffectCancel { .. }
             | Command::EffectPropose { .. }
             | Command::EffectReady { .. }
@@ -831,7 +921,13 @@ impl Command {
             | Command::PayHold { .. }
             | Command::PayRelease { .. }
             | Command::PayHoldGet { .. }
-            | Command::PayBalance => false,
+            | Command::PayBalance
+            | Command::CardPublish { .. }
+            | Command::CardRemove { .. }
+            | Command::CardsList
+            | Command::CardsSearch { .. }
+            | Command::CardsOf { .. }
+            | Command::DirectorySet { .. } => false,
             // paying moves money
             Command::PayCapture { .. } => true,
         }
@@ -958,6 +1054,40 @@ pub enum CallResult {
     Balance {
         /// The balance.
         balance: super::BalanceInfo,
+    },
+    /// Several entries one confirmation signed (`EffectApproveMany`): each one's `receipt` or `queued`, in the
+    /// order they were sent.
+    Entries {
+        /// The entries' answers.
+        entries: Vec<CallResult>,
+    },
+    /// A card the node signed and serves (`CardPublish`), and what became of it at the public directory, if one
+    /// was involved.
+    Card {
+        /// The card.
+        card: super::CardRow,
+        /// The directory's part, when the card is or was public and a directory is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        directory: Option<super::DirectoryNote>,
+    },
+    /// The person's own cards (`CardsList`) and their public directory.
+    OwnCards {
+        /// The cards, by name.
+        cards: Vec<super::CardRow>,
+        /// The directory, if one is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        directory: Option<super::CardsPeer>,
+    },
+    /// Cards found (`CardsSearch`, `CardsOf`), each checked against its node's signature.
+    Cards {
+        /// The cards, in key order (node, then name).
+        cards: Vec<super::CardRow>,
+        /// The cursor of the next page, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next: Option<String>,
     },
     /// Done; nothing to return.
     Done,

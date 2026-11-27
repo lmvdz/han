@@ -122,7 +122,10 @@ pub async fn run(args: CreditsArgs) -> Result<(), Box<dyn std::error::Error>> {
             let (seed, ledger) = open(&data)?;
             let issuer = keys::signing_key(seed).public_key().to_base64url();
             let entry = ledger.grant(&issuer, &account, amount_micros, &key)?;
-            println!("granted {amount_micros} micros to {account}: journal seq {}", entry.seq);
+            println!(
+                "granted {amount_micros} micros to {account}: journal seq {}",
+                entry.seq
+            );
             Ok(())
         }
         CreditsCmd::Balance { data, account } => {

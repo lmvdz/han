@@ -90,12 +90,15 @@ def request_verdict(text: str, test_mode: bool = False):
 # ───────────────────────── G-07, G-08: the control stream ─────────────────────────
 CHALLENGE = re.compile(r"^[A-Za-z0-9_-]{22,128}$", re.ASCII)
 
-def challenge_verdict(frames: list, dialed: str, node: str, nodes: list):
+VERSIONS = (1,)   # the han/1 versions this client speaks (G5: it says hello in the highest one the server lists too)
+
+def challenge_verdict(frames: list, dialed: str, node: str, nodes: list, ours=VERSIONS):
     """The client's checks before it sends `hello` (G-07, G-08): `frames` are the texts of the control stream so far. The first is the
-    bare Challenge, exactly {challenge, server, versions, time}, with a challenge of 22–128 base64url characters, versions holding 1 and
-    a Time; its `server` equals `dialed`; the node reached is one of `nodes`, the node ids that dialed's /.well-known/han lists (fetched
-    over HTTPS; a ticket's or a hint's node never counts by itself, round 32, Z4: see dial_verdict). Any further control frame is a
-    protocol error. Returns "ok" or ("abort", reason)."""
+    bare Challenge, exactly {challenge, server, versions, time}, with a challenge of 22–128 base64url characters, versions sharing one
+    with `ours` (G5, R-08) and a Time; its `server` equals `dialed`; the node reached is one of `nodes`, the node ids that dialed's
+    /.well-known/han lists (fetched over HTTPS; a ticket's or a hint's node never counts by itself, round 32, Z4: see dial_verdict). Any
+    further control frame is a protocol error. Returns ("ok", version), the version the hello names: the highest one both speak; or
+    ("abort", reason)."""
     if not frames: return ("abort", "no challenge")
     if len(frames) > 1: return ("abort", "the control stream carries only the challenge")
     try:
@@ -104,11 +107,13 @@ def challenge_verdict(frames: list, dialed: str, node: str, nodes: list):
         return ("abort", "not I-JSON")
     if not isinstance(c, dict) or set(c) != {"challenge", "server", "versions", "time"}: return ("abort", "not a bare Challenge")
     if not (isinstance(c["challenge"], str) and CHALLENGE.fullmatch(c["challenge"])): return ("abort", "challenge grammar")
-    if not (isinstance(c["versions"], list) and 1 in c["versions"] and all(P._int(v) for v in c["versions"])): return ("abort", "no version 1")
+    if not (isinstance(c["versions"], list) and all(P._int(v) for v in c["versions"])): return ("abort", "versions")
+    common = [v for v in c["versions"] if v in ours]
+    if not common: return ("abort", "no common version")
     if not P._time(c["time"]): return ("abort", "time")
     if c["server"] != dialed: return ("abort", "server is not the dialed ServerName")
     if node not in nodes: return ("abort", "node is not one of dialed's")
-    return "ok"
+    return ("ok", max(common))
 
 def dial_verdict(server: str, node: str, wellknown) -> str | None:
     """Z4 (round 32): a ticket's `node` and addresses, and a Matrix hint's node (§8.3), are dial hints only. Before `hello` the client

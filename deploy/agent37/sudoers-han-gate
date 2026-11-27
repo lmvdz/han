@@ -1,0 +1,4 @@
+# /etc/sudoers.d/han-gate: the node's user may start the front door's pi as the OS user han-gate, through this one
+# root-owned script and nothing else (deploy/agent37/gate-pi). No password: no account on an instance has one.
+Defaults!/usr/local/lib/han/gate-pi !use_pty, !syslog, !lecture
+node ALL=(han-gate) NOPASSWD: /usr/local/lib/han/gate-pi

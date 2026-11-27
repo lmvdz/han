@@ -11,11 +11,23 @@ use serde_json::{Value, json};
 
 use crate::{
     CloudError, ComputeProvider, ExecOptions, ExecResult, Instance, InstanceSpec, Isolation,
-    Network,
+    ModelRouter, Network, Platform,
 };
 
 const API: &str = "https://api.agent37.com/v1/instances";
 const EXEC: &str = "https://sandbox.agent37.app/v1/instances";
+/// The environment variable the orchestrator reads the workspace key from (never given to an instance).
+pub const KEY_ENV: &str = "AGENT37_API_KEY";
+/// The workspace template every HAN instance is made from (`deploy/agent37/build.sh`).
+pub const TEMPLATE: &str = "han";
+/// Agent37's managed LLM router host.
+pub const ROUTER_HOST: &str = "api.agent37.com";
+/// The router's OpenAI-compatible base URL.
+pub const ROUTER_URL: &str = "https://api.agent37.com/llm/v1";
+/// The environment variable Agent37 puts each instance's own router token in (rotated at every start).
+pub const ROUTER_TOKEN_ENV: &str = "AGENT37_MANAGED_TOKEN";
+/// The domain of the public URL of a prefixed port: `https://<prefix>-<instance>.agent37.app`.
+const PUBLIC_DOMAIN: &str = "agent37.app";
 
 /// An Agent37 workspace.
 pub struct Agent37 {
@@ -46,10 +58,10 @@ impl Agent37 {
         Ok(Agent37 { key, http })
     }
 
-    /// A workspace whose key is in the environment variable `AGENT37_API_KEY`.
+    /// A workspace whose key is in the environment variable [`KEY_ENV`].
     pub fn from_env() -> Result<Self, CloudError> {
-        let key = std::env::var("AGENT37_API_KEY")
-            .map_err(|_| CloudError::Io("AGENT37_API_KEY is not set".into()))?;
+        let key =
+            std::env::var(KEY_ENV).map_err(|_| CloudError::Io(format!("{KEY_ENV} is not set")))?;
         Self::new(key)
     }
 
@@ -117,6 +129,18 @@ fn instance(v: &Value) -> Result<Instance, CloudError> {
     }
 }
 
+/// Fills in the public URL of each prefixed port Agent37 did not report: it names a prefixed port
+/// `https://<prefix>-<instance>.agent37.app` (a create answers before the URL is assigned at times).
+fn with_public_urls(made: &mut Instance, spec: &InstanceSpec) {
+    for p in &spec.public_ports {
+        if let Some(prefix) = &p.prefix {
+            made.public_urls
+                .entry(p.port)
+                .or_insert_with(|| format!("https://{prefix}-{}.{PUBLIC_DOMAIN}", made.id));
+        }
+    }
+}
+
 /// The body of `POST /v1/instances` for `spec`.
 fn create_body(spec: &InstanceSpec) -> Value {
     let mut resources = json!({ "cpu": spec.cpu, "memory": spec.memory_gb });
@@ -157,8 +181,25 @@ impl ComputeProvider for Agent37 {
         "agent37"
     }
 
+    fn platform(&self) -> Platform {
+        Platform {
+            template: TEMPLATE.to_owned(),
+            default_region: "us".to_owned(),
+            isolation: "agent37 gVisor sandbox".to_owned(),
+            model_router: Some(ModelRouter {
+                id: "agent37".to_owned(),
+                host: ROUTER_HOST.to_owned(),
+                base_url: ROUTER_URL.to_owned(),
+                token_env: ROUTER_TOKEN_ENV.to_owned(),
+            }),
+            credential_env: vec![KEY_ENV.to_owned()],
+        }
+    }
+
     async fn create(&self, spec: &InstanceSpec) -> Result<Instance, CloudError> {
-        instance(&self.api(Method::POST, "", Some(create_body(spec))).await?)
+        let mut made = instance(&self.api(Method::POST, "", Some(create_body(spec))).await?)?;
+        with_public_urls(&mut made, spec);
+        Ok(made)
     }
 
     async fn get(&self, id: &str) -> Result<Instance, CloudError> {
@@ -260,5 +301,9 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(made.public_urls[&8080], "https://web-ab12.agent37.app");
+        // a prefixed port Agent37 has not reported yet gets the URL it will have
+        let mut early = instance(&json!({ "id": "cd34", "status": "provisioning" })).unwrap();
+        with_public_urls(&mut early, &spec);
+        assert_eq!(early.public_urls[&8080], "https://web-cd34.agent37.app");
     }
 }

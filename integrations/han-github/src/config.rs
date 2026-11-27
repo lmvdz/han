@@ -42,6 +42,51 @@ pub struct Config {
     /// What turns an issue into a task suggestion.
     #[serde(default)]
     pub tasks: Tasks,
+    /// The webhook relay: GitHub pushes events to it, and polling drops to a reconcile every `reconcile_secs`.
+    /// Absent: poll every `poll_secs`.
+    pub relay: Option<Relay>,
+}
+
+/// The webhook relay's listener and secret (README, "Webhook relay").
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    /// The address the webhook receiver listens on (behind the TLS proxy GitHub posts to).
+    pub bind: std::net::SocketAddr,
+    /// A file holding the webhook secret GitHub signs deliveries with (`X-Hub-Signature-256`).
+    pub secret_file: String,
+    /// Seconds between the reconcile polls that catch a delivery GitHub never made (default 3600, at least 60).
+    #[serde(default = "default_reconcile")]
+    pub reconcile_secs: u64,
+}
+
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relay")
+            .field("bind", &self.bind)
+            .field("secret_file", &"<path not shown>")
+            .field("reconcile_secs", &self.reconcile_secs)
+            .finish()
+    }
+}
+
+impl Relay {
+    /// The secret, read from `secret_file` (surrounding whitespace dropped). Never logged.
+    pub fn secret(&self) -> Result<Vec<u8>, ConfigError> {
+        let text =
+            std::fs::read_to_string(&self.secret_file).map_err(|e| ConfigError::Read(e.kind()))?;
+        let s = text.trim();
+        if s.len() < 16 {
+            return Err(ConfigError::Invalid(
+                "the webhook secret is at least 16 characters".into(),
+            ));
+        }
+        Ok(s.as_bytes().to_vec())
+    }
+}
+
+fn default_reconcile() -> u64 {
+    3600
 }
 
 /// The GitHub App's credentials. The private key stays on disk at `private_key`; the path is the only thing
@@ -137,6 +182,11 @@ impl Config {
     fn check(&self) -> Result<(), ConfigError> {
         if self.poll_secs < 10 {
             return Err(ConfigError::Invalid("poll_secs is at least 10".into()));
+        }
+        if self.relay.as_ref().is_some_and(|r| r.reconcile_secs < 60) {
+            return Err(ConfigError::Invalid(
+                "relay.reconcile_secs is at least 60".into(),
+            ));
         }
         if self.max_pages == 0 || self.max_pages > 50 {
             return Err(ConfigError::Invalid("max_pages is 1 to 50".into()));

@@ -59,6 +59,7 @@ async fn start_with_home(dir: &std::path::Path, ticket: Option<String>) -> Node<
         server_keys: Arc::new(StaticKeys::new()),
         supervisor: Arc::new(NoSupervisor),
         talk: None,
+        cards: None,
     })
     .unwrap()
 }

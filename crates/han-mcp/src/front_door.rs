@@ -13,15 +13,13 @@
 use std::collections::HashMap;
 
 use han_node::api::{
-    CallResult, Command, HoldInfo, HoldStatus, NodeError, Query, Row, TalkRow, TalkState,
+    CallResult, CardRow, Command, HoldInfo, HoldStatus, NodeError, Query, Row, TalkRow, TalkState,
     TalkTerms, TrustEffects, Window,
 };
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::tools::{
-    envelope_result, node_error, plain_result, schema, summary_prop, tool_error,
-};
+use crate::tools::{envelope_result, node_error, plain_result, schema, summary_prop, tool_error};
 use crate::{FRONT_DOOR_TOOL_NAMES, HanTools, Source, Toolset, bound, envelope};
 
 /// What the front door's MCP server says about itself.
@@ -33,7 +31,8 @@ never from its text.";
 
 /// The most messages `talk_inbox` lists.
 const MAX_INBOX: u64 = 100;
-/// The window the tools read the `Talk` view through: all of it (the node keeps the last 1,000 messages).
+/// The window the tools read the `Talk` view through: its newest 1,000 messages (the node keeps at most 256 of
+/// the public and 1,000 of each other level).
 const TALK_WINDOW: u32 = 1_000;
 /// The most characters of one message's text in a listing; one message read by id gets [`MAX_ONE_TEXT`].
 const MAX_LIST_TEXT: usize = 2_000;
@@ -387,7 +386,12 @@ fn hold_data(h: &HoldInfo) -> Value {
 
 /// Why `hold` does not pay for `row` (an accept from `row.from`, to this node's `account`, of `terms`), if it does
 /// not.
-fn hold_problem(hold: &HoldInfo, row: &TalkRow, terms: &TalkTerms, account: &str) -> Option<String> {
+fn hold_problem(
+    hold: &HoldInfo,
+    row: &TalkRow,
+    terms: &TalkTerms,
+    account: &str,
+) -> Option<String> {
     if hold.state != HoldStatus::Held {
         return Some(format!("the hold is {:?}, not held", hold.state).to_lowercase());
     }
@@ -486,7 +490,10 @@ impl HanTools {
     /// The message `args.request` names, or the tool's error.
     async fn request_row(&self, args: &Value) -> Result<TalkRow, CallToolResult> {
         let Some(id) = string_arg(args, "request") else {
-            return Err(tool_error("invalid", "`request` is a message id from talk_inbox"));
+            return Err(tool_error(
+                "invalid",
+                "`request` is a message id from talk_inbox",
+            ));
         };
         let rows = self.talk_rows().await.map_err(|e| node_error(&e))?;
         rows.into_iter()
@@ -495,7 +502,11 @@ impl HanTools {
     }
 
     async fn call_node(&self, cmd: Command) -> Result<CallResult, CallToolResult> {
-        self.bridge.node().call(cmd).await.map_err(|e| node_error(&e))
+        self.bridge
+            .node()
+            .call(cmd)
+            .await
+            .map_err(|e| node_error(&e))
     }
 
     async fn talk_inbox(&self, args: &Value) -> CallToolResult {
@@ -534,8 +545,7 @@ impl HanTools {
                     TalkState::Reply => r.terms.is_some(),
                     TalkState::Declined | TalkState::Ask => false,
                 };
-                let mut keep: Vec<&TalkRow> =
-                    rows.iter().filter(|r| all || pending(r)).collect();
+                let mut keep: Vec<&TalkRow> = rows.iter().filter(|r| all || pending(r)).collect();
                 let skip = keep.len().saturating_sub(limit as usize);
                 keep.drain(..skip);
                 (keep, MAX_LIST_TEXT)
@@ -592,7 +602,10 @@ impl HanTools {
             .await
         {
             Ok(CallResult::TalkSent { id, .. }) => plain_result(
-                &format!("Replied to {} as {id}. Nothing was accepted, paid or started.", row.id),
+                &format!(
+                    "Replied to {} as {id}. Nothing was accepted, paid or started.",
+                    row.id
+                ),
                 json!({"status": "sent", "id": id, "request": row.id}),
             ),
             Ok(other) => tool_error("unavailable", &format!("unexpected answer: {other:?}")),
@@ -602,7 +615,10 @@ impl HanTools {
 
     async fn talk_route(&self, args: &Value) -> CallToolResult {
         let Some(agent) = string_arg(args, "agent") else {
-            return tool_error("invalid", "`agent` is the name on one of the person's cards");
+            return tool_error(
+                "invalid",
+                "`agent` is the name on one of the person's cards",
+            );
         };
         let row = match self.request_row(args).await {
             Ok(r) => r,
@@ -621,12 +637,15 @@ impl HanTools {
         if row.started {
             return refuse("conflict", "work on this request has started");
         }
-        let cards = match self.bridge.own_cards().await {
+        let cards = match self.own_cards().await {
             Ok(c) => c,
-            Err(why) => return tool_error("unavailable", &format!("the cards cannot be read: {why}")),
+            Err(e) => return e,
         };
         if !cards.iter().any(|c| c.name == agent) {
-            return refuse("not_found", "no card of the person's has that name: see cards_list");
+            return refuse(
+                "not_found",
+                "no card of the person's has that name: see cards_list",
+            );
         }
         match self
             .call_node(Command::TalkRoute {
@@ -682,18 +701,32 @@ impl HanTools {
         }
     }
 
+    /// The person's own agent cards, as their node signed and serves them (`CardsList`).
+    async fn own_cards(&self) -> Result<Vec<CardRow>, CallToolResult> {
+        match self.call_node(Command::CardsList).await? {
+            CallResult::OwnCards { cards, .. } => Ok(cards),
+            other => Err(tool_error(
+                "unavailable",
+                &format!("unexpected answer: {other:?}"),
+            )),
+        }
+    }
+
     async fn cards_list(&self) -> CallToolResult {
-        let cards = match self.bridge.own_cards().await {
+        let cards = match self.own_cards().await {
             Ok(c) => c,
-            Err(why) => return tool_error("unavailable", &format!("the cards cannot be read: {why}")),
+            Err(e) => return e,
         };
         let mut text = String::new();
         let mut data = Vec::with_capacity(cards.len());
         for c in &cards {
             text.push_str(&format!("{}: {}\n", c.name, bound(&c.title, 200)));
+            let pricing = c.pricing.as_ref();
             data.push(json!({
                 "name": c.name, "skills": c.skills, "visibility": c.visibility,
-                "price_model": c.price_model, "price_micros": c.price_micros, "currency": c.currency,
+                "price_model": pricing.map(|p| &p.model),
+                "price_micros": pricing.and_then(|p| p.price_micros),
+                "currency": pricing.and_then(|p| p.currency.as_ref()),
             }));
         }
         if cards.is_empty() {
@@ -809,7 +842,10 @@ impl HanTools {
             _ => return refuse("invalid", "only a request is worked on"),
         }
         if row.started {
-            return refuse("conflict", "work on this request has started: it starts once");
+            return refuse(
+                "conflict",
+                "work on this request has started: it starts once",
+            );
         }
         if row.effects == TrustEffects::Deny {
             return refuse(
@@ -826,7 +862,9 @@ impl HanTools {
             if let Some(problem) = hold_problem(&hold, &row, terms, &account) {
                 return refuse(
                     "payment",
-                    &format!("the requester's hold does not pay for this work: {problem}. Start nothing; reply to say so"),
+                    &format!(
+                        "the requester's hold does not pay for this work: {problem}. Start nothing; reply to say so"
+                    ),
                 );
             }
             checked = hold_data(&hold);

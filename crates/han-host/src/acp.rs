@@ -15,7 +15,10 @@
 //!   [`crate::driver::pi_session_error`]) supplies the provider's error text.
 //! * **Strict turns.** Before a [`Mode::Strict`] turn the driver switches the session to the agent's
 //!   ask-before-acting mode when the agent offers one (claude-agent-acp: `default`), and back afterwards.
+//! * **Asides.** [`AcpDriver::aside_handle`] asks the agent something while a turn runs, in a side session of the
+//!   same agent ([`AsideHandle`]); the side session's updates and permission requests stay apart from the turn's.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -23,9 +26,9 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, InitializeRequest, NewSessionRequest, PromptRequest, PromptResponse,
-    RequestPermissionRequest, RequestPermissionResponse, SessionNotification,
-    SetSessionModeRequest,
+    CancelNotification, CloseSessionRequest, ForkSessionRequest, InitializeRequest,
+    NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionRequest,
+    RequestPermissionResponse, SessionNotification, SetSessionModeRequest,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
 use futures::StreamExt;
@@ -473,10 +476,34 @@ struct Shared {
     rejected: Mutex<Vec<String>>,
     stats: Mutex<TurnStats>,
     policy: Arc<dyn PermissionPolicy>,
+    /// The open asides, by ACP session id: where their events go.
+    asides: Mutex<HashMap<String, mpsc::UnboundedSender<AgentEvent>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Where the events of session `id` go when it is an open aside.
+fn aside_of(sh: &Shared, id: &impl Serialize) -> Option<mpsc::UnboundedSender<AgentEvent>> {
+    let id = serde_json::to_value(id).ok()?;
+    lock(&sh.asides).get(id.as_str()?).cloned()
+}
+
+/// The reason an aside's actions are refused with.
+pub const ASIDE_REJECT: &str =
+    "this is an aside, which only answers: what acts waits for the session's own turn";
+
+/// An aside may look (reads, searches and thinking, inside the worktree, as a strict turn allows them) and do
+/// nothing else.
+fn aside_decision(policy: &dyn PermissionPolicy, ask: &PermissionAsk) -> PermissionDecision {
+    if matches!(ask.kind.as_deref(), Some("read" | "search" | "think")) {
+        policy.decide(ask, Mode::Strict)
+    } else {
+        PermissionDecision::Reject {
+            reason: ASIDE_REJECT.into(),
+        }
+    }
 }
 
 /// A handle that cancels the running turn from another task.
@@ -497,6 +524,159 @@ impl CancelHandle {
     }
 }
 
+/// What an aside said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsideEnd {
+    /// Its message text, all chunks joined.
+    pub text: String,
+    /// Its stop reason.
+    pub stop_reason: String,
+    /// The tool calls it started.
+    pub tool_calls: u32,
+    /// Whether it ran in a fork of the session's context (`session/fork`) rather than a new session.
+    pub forked: bool,
+}
+
+/// Asks the agent something beside its running turn, from another task: each [`AsideHandle::ask`] opens a side
+/// session in the same agent (a fork of the session's context when the agent offers `session/fork`, else a new
+/// session with the same working directory, MCP servers and `_meta`), switches it to the strict mode when the
+/// agent has one, prompts it, and closes it when the agent offers `session/close`. The turn keeps running; the
+/// aside's updates never reach the session's event stream, its refusals never reach the session's next prompt,
+/// and its permission requests are answered by [`ASIDE_REJECT`] except for reads.
+#[derive(Clone)]
+pub struct AsideHandle {
+    conn: ConnectionTo<Agent>,
+    shared: Arc<Shared>,
+    session: Arc<Mutex<Option<String>>>,
+    cfg: SessionConfig,
+    fork: bool,
+    close: bool,
+}
+
+impl AsideHandle {
+    /// Whether asides run in a fork of the session's context.
+    pub fn forks(&self) -> bool {
+        self.fork
+    }
+
+    async fn request<R>(&self, req: R) -> Result<Value, AcpError>
+    where
+        R: agent_client_protocol::JsonRpcRequest + Send + 'static,
+        R::Response: Serialize + Send + 'static,
+    {
+        self.conn
+            .send_request(req)
+            .block_task()
+            .await
+            .map(|r| serde_json::to_value(&r).unwrap_or_default())
+            .map_err(|e| AcpError::Protocol(e.to_string()))
+    }
+
+    /// Opens the side session; its id.
+    async fn open(&self) -> Result<String, AcpError> {
+        let main = lock(&self.session).clone().ok_or(AcpError::NotStarted)?;
+        let mut params = json!({
+            "cwd": self.cfg.cwd,
+            "mcpServers": self.cfg.mcp_servers.iter().map(McpServerSpec::to_acp).collect::<Vec<_>>(),
+        });
+        if let Some(m) = &self.cfg.meta {
+            params["_meta"] = m.clone();
+        }
+        let opened = if self.fork {
+            params["sessionId"] = json!(main);
+            self.request(typed::<ForkSessionRequest>(params)?).await?
+        } else {
+            self.request(typed::<NewSessionRequest>(params)?).await?
+        };
+        let id = opened["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AcpError::Protocol("the side session has no id".into()))?
+            .to_owned();
+        let strict = self.cfg.strict_mode.as_deref().unwrap_or("default");
+        let offers = opened["modes"]["availableModes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m["id"] == strict));
+        if offers && opened["modes"]["currentModeId"] != strict {
+            self.request(typed::<SetSessionModeRequest>(
+                json!({"sessionId": id, "modeId": strict}),
+            )?)
+            .await?;
+        }
+        Ok(id)
+    }
+
+    /// Asks `text` in a side session and waits for the answer, for at most `bound` in all (opening the session
+    /// included); past it the aside is cancelled and the answer is [`AcpError::Timeout`].
+    pub async fn ask(&self, text: String, bound: Duration) -> Result<AsideEnd, AcpError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let id = tokio::time::timeout_at(deadline, self.open())
+            .await
+            .map_err(|_| AcpError::Timeout)??;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lock(&self.shared.asides).insert(id.clone(), tx);
+        let result = self.prompt(&id, text, deadline).await;
+        lock(&self.shared.asides).remove(&id);
+        if self.close
+            && let Ok(req) = typed::<CloseSessionRequest>(json!({"sessionId": id}))
+        {
+            // The answer does not wait for the close: an agent slow to forget a session delays nobody.
+            let _ = self.conn.send_request(req);
+        }
+        let stop_reason = result?;
+        let (mut text, mut tool_calls) = (String::new(), 0);
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::Output { text: t } => text.push_str(&t),
+                AgentEvent::ToolCall { .. } => tool_calls += 1,
+                _ => {}
+            }
+        }
+        Ok(AsideEnd {
+            text,
+            stop_reason,
+            tool_calls,
+            forked: self.fork,
+        })
+    }
+
+    async fn prompt(
+        &self,
+        id: &str,
+        text: String,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, AcpError> {
+        let req: PromptRequest = typed(json!({
+            "sessionId": id,
+            "prompt": [{"type": "text", "text": text}],
+        }))?;
+        // As for a turn: the result is handled in the dispatch loop's order, so every update of the aside has
+        // reached its channel before the answer does.
+        let (rtx, rrx) = oneshot::channel::<Result<PromptResponse, String>>();
+        self.conn
+            .prepare_request(req)
+            .on_receiving_result(async move |r| {
+                let _ = rtx.send(r.map_err(|e| e.to_string()));
+                Ok(())
+            })
+            .map_err(|e| AcpError::Protocol(e.to_string()))?;
+        match tokio::time::timeout_at(deadline, rrx).await {
+            Ok(Ok(Ok(r))) => Ok(serde_json::to_value(&r).unwrap_or_default()["stopReason"]
+                .as_str()
+                .unwrap_or("end_turn")
+                .to_owned()),
+            Ok(Ok(Err(e))) => Err(AcpError::Protocol(e)),
+            Ok(Err(_)) => Err(AcpError::Closed),
+            Err(_) => {
+                if let Ok(n) = typed::<CancelNotification>(json!({"sessionId": id})) {
+                    let _ = self.conn.send_notification(n);
+                }
+                Err(AcpError::Timeout)
+            }
+        }
+    }
+}
+
 /// The ACP client.
 pub struct AcpDriver {
     conn: ConnectionTo<Agent>,
@@ -513,6 +693,8 @@ pub struct AcpDriver {
     turn_timeout: Option<Duration>,
     probe: Option<FailureProbe>,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// How the session started and what the agent offers for side sessions (`fork`, `close`), once started.
+    asides: Option<(SessionConfig, bool, bool)>,
 }
 
 fn typed<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, AcpError> {
@@ -690,6 +872,7 @@ impl AcpDriver {
             rejected: Mutex::new(Vec::new()),
             stats: Mutex::new(TurnStats::default()),
             policy,
+            asides: Mutex::new(HashMap::new()),
         });
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (conn_tx, conn_rx) = oneshot::channel::<ConnectionTo<Agent>>();
@@ -700,99 +883,114 @@ impl AcpDriver {
         let etx = tx.clone();
         let eclosed = Arc::clone(&closed);
         tokio::spawn(async move {
-            let result = Client
-                .builder()
-                .name("han-host")
-                .on_receive_notification(
-                    async move |n: SessionNotification, _cx| {
-                        let v = serde_json::to_value(&n.update).unwrap_or_default();
-                        for ev in map_update(&v) {
-                            {
-                                let mut st = lock(&nsh.stats);
-                                match &ev {
-                                    AgentEvent::Output { text } if !text.is_empty() => {
-                                        st.output = true;
-                                    }
-                                    AgentEvent::ToolCall { .. } => st.tool_calls += 1,
-                                    _ => {}
+            let result =
+                Client
+                    .builder()
+                    .name("han-host")
+                    .on_receive_notification(
+                        async move |n: SessionNotification, _cx| {
+                            let v = serde_json::to_value(&n.update).unwrap_or_default();
+                            // An aside's updates are its own: they go to its asker, not to the session's stream.
+                            if let Some(aside) = aside_of(&nsh, &n.session_id) {
+                                for ev in map_update(&v) {
+                                    let _ = aside.send(ev);
                                 }
+                                return Ok(());
                             }
-                            let _ = ntx.send(ev);
-                        }
+                            for ev in map_update(&v) {
+                                {
+                                    let mut st = lock(&nsh.stats);
+                                    match &ev {
+                                        AgentEvent::Output { text } if !text.is_empty() => {
+                                            st.output = true;
+                                        }
+                                        AgentEvent::ToolCall { .. } => st.tool_calls += 1,
+                                        _ => {}
+                                    }
+                                }
+                                let _ = ntx.send(ev);
+                            }
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |r: RequestPermissionRequest, responder, _cx| {
+                            let v = serde_json::to_value(&r).unwrap_or_default();
+                            let tc = &v["toolCall"];
+                            let options: Vec<(String, String)> = v["options"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .map(|o| {
+                                            (
+                                                o["optionId"].as_str().unwrap_or("").to_owned(),
+                                                o["kind"].as_str().unwrap_or("").to_owned(),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let ask = PermissionAsk {
+                                tool_call_id: tc["toolCallId"].as_str().unwrap_or("").into(),
+                                title: tc["title"].as_str().unwrap_or("").into(),
+                                kind: opt_str(tc, "kind"),
+                                raw_input: tc.get("rawInput").cloned(),
+                                locations: locations(tc),
+                                options: options.clone(),
+                            };
+                            let aside = aside_of(&psh, &r.session_id);
+                            let mode = *lock(&psh.mode);
+                            let decision = match &aside {
+                                Some(_) => aside_decision(psh.policy.as_ref(), &ask),
+                                None => psh.policy.decide(&ask, mode),
+                            };
+                            let (want, reason): (&[&str], Option<String>) = match &decision {
+                                PermissionDecision::Allow => {
+                                    (&["allow_once", "allow_always"], None)
+                                }
+                                PermissionDecision::Reject { reason } => {
+                                    (&["reject_once", "reject_always"], Some(reason.clone()))
+                                }
+                            };
+                            let chosen = want
+                                .iter()
+                                .find_map(|k| options.iter().find(|(_, kind)| kind == k))
+                                .map(|(id, _)| id.clone());
+                            // An aside's refusals are not the session's: its next prompt does not carry them.
+                            if let (Some(r), None) = (&reason, &aside) {
+                                lock(&psh.rejected).push(reject_notice(&ask.title, r));
+                            }
+                            let _ = aside.as_ref().unwrap_or(&ptx).send(
+                                AgentEvent::PermissionDecided {
+                                    tool_call_id: ask.tool_call_id.clone(),
+                                    title: ask.title.clone(),
+                                    allowed: reason.is_none(),
+                                    reason: reason.clone(),
+                                },
+                            );
+                            let outcome = match chosen {
+                                Some(id) => json!({"outcome": "selected", "optionId": id}),
+                                None => json!({"outcome": "cancelled"}),
+                            };
+                            let mut resp = json!({ "outcome": outcome });
+                            if let Some(r) = reason {
+                                resp["_meta"] = json!({"han": {"reason": r}});
+                            }
+                            match serde_json::from_value::<RequestPermissionResponse>(resp) {
+                                Ok(resp) => responder.respond(resp),
+                                Err(e) => Err(agent_client_protocol::Error::internal_error()
+                                    .data(e.to_string())),
+                            }
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_with(transport, async move |conn: ConnectionTo<Agent>| {
+                        let _ = conn_tx.send(conn);
+                        let _ = stop_rx.await;
                         Ok(())
-                    },
-                    agent_client_protocol::on_receive_notification!(),
-                )
-                .on_receive_request(
-                    async move |r: RequestPermissionRequest, responder, _cx| {
-                        let v = serde_json::to_value(&r).unwrap_or_default();
-                        let tc = &v["toolCall"];
-                        let options: Vec<(String, String)> = v["options"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .map(|o| {
-                                        (
-                                            o["optionId"].as_str().unwrap_or("").to_owned(),
-                                            o["kind"].as_str().unwrap_or("").to_owned(),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let ask = PermissionAsk {
-                            tool_call_id: tc["toolCallId"].as_str().unwrap_or("").into(),
-                            title: tc["title"].as_str().unwrap_or("").into(),
-                            kind: opt_str(tc, "kind"),
-                            raw_input: tc.get("rawInput").cloned(),
-                            locations: locations(tc),
-                            options: options.clone(),
-                        };
-                        let mode = *lock(&psh.mode);
-                        let decision = psh.policy.decide(&ask, mode);
-                        let (want, reason): (&[&str], Option<String>) = match &decision {
-                            PermissionDecision::Allow => (&["allow_once", "allow_always"], None),
-                            PermissionDecision::Reject { reason } => {
-                                (&["reject_once", "reject_always"], Some(reason.clone()))
-                            }
-                        };
-                        let chosen = want
-                            .iter()
-                            .find_map(|k| options.iter().find(|(_, kind)| kind == k))
-                            .map(|(id, _)| id.clone());
-                        if let Some(r) = &reason {
-                            lock(&psh.rejected).push(reject_notice(&ask.title, r));
-                        }
-                        let _ = ptx.send(AgentEvent::PermissionDecided {
-                            tool_call_id: ask.tool_call_id.clone(),
-                            title: ask.title.clone(),
-                            allowed: reason.is_none(),
-                            reason: reason.clone(),
-                        });
-                        let outcome = match chosen {
-                            Some(id) => json!({"outcome": "selected", "optionId": id}),
-                            None => json!({"outcome": "cancelled"}),
-                        };
-                        let mut resp = json!({ "outcome": outcome });
-                        if let Some(r) = reason {
-                            resp["_meta"] = json!({"han": {"reason": r}});
-                        }
-                        match serde_json::from_value::<RequestPermissionResponse>(resp) {
-                            Ok(resp) => responder.respond(resp),
-                            Err(e) => {
-                                Err(agent_client_protocol::Error::internal_error()
-                                    .data(e.to_string()))
-                            }
-                        }
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .connect_with(transport, async move |conn: ConnectionTo<Agent>| {
-                    let _ = conn_tx.send(conn);
-                    let _ = stop_rx.await;
-                    Ok(())
-                })
-                .await;
+                    })
+                    .await;
             eclosed.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Err(e) = result {
                 let _ = etx.send(AgentEvent::Error {
@@ -816,6 +1014,7 @@ impl AcpDriver {
             turn_timeout: None,
             probe: None,
             closed,
+            asides: None,
         })
     }
 
@@ -874,6 +1073,19 @@ impl AcpDriver {
             conn: self.conn.clone(),
             session: Arc::clone(&self.session),
         }
+    }
+
+    /// A handle that asks the agent beside its running turn ([`AsideHandle`]); `None` before `start`.
+    pub fn aside_handle(&self) -> Option<AsideHandle> {
+        let (cfg, fork, close) = self.asides.clone()?;
+        Some(AsideHandle {
+            conn: self.conn.clone(),
+            shared: Arc::clone(&self.shared),
+            session: Arc::clone(&self.session),
+            cfg,
+            fork,
+            close,
+        })
     }
 
     /// Kills the agent process (if this driver spawned it) and closes the connection.
@@ -992,6 +1204,12 @@ impl AgentDriver for AcpDriver {
                     .map_err(|e| AcpError::Protocol(e.to_string()))?;
             }
         }
+        let offers = |k: &str| {
+            init["agentCapabilities"]["sessionCapabilities"]
+                .get(k)
+                .is_some_and(|v| !v.is_null())
+        };
+        self.asides = Some((cfg.clone(), offers("fork"), offers("close")));
         Ok(SessionStarted {
             session_id,
             agent_name: init["agentInfo"]["name"].as_str().map(str::to_owned),

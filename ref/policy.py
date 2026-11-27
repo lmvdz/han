@@ -117,6 +117,8 @@ def _pubkey(v): return isinstance(v, str) and bool(B64URL.fullmatch(v))
 # ── P-18 passkey presence (DECISIONS-g2) ──
 PASSKEY_ALG = "webauthn-es256"
 PRESENCE_DOMAIN = b"han-presence-v1\n"
+PRESENCE_BATCH_DOMAIN = b"han-presence-batch-v1\n"   # G4: one assertion over several entries' own challenges
+MAX_BATCH = 32
 CREDENTIAL = _rx(r"^[A-Za-z0-9_-]{1,1366}$")
 B64_ANY = _rx(r"^[A-Za-z0-9_-]*$")
 PRESENCE_FIELDS = {"keyId", "authenticatorData", "clientDataJSON", "signature"}
@@ -130,10 +132,16 @@ def b64d(v) -> bytes | None:
 def b64e(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
+def _batch(v) -> bool:
+    """G4: 2 to 32 own challenges (canonical base64url of 32 bytes), strictly ascending."""
+    return (isinstance(v, list) and 2 <= len(v) <= MAX_BATCH and all(isinstance(d, str) and (r := b64d(d)) is not None and len(r) == 32 for d in v)
+            and all(a < b for a, b in zip(v, v[1:])))
+
 def _presence(v) -> bool:
-    """P-18: a WebAuthn assertion `{keyId, authenticatorData, clientDataJSON, signature}`, canonical base64url of at most 1,024,
-    1,024 and 72 bytes (authenticator data at least 37)."""
-    if not (isinstance(v, dict) and set(v) == PRESENCE_FIELDS and _keyid(v["keyId"])): return False
+    """P-18: a WebAuthn assertion `{keyId, authenticatorData, clientDataJSON, signature, batch?}`, canonical base64url of at most 1,024,
+    1,024 and 72 bytes (authenticator data at least 37); `batch` (G4) as `_batch`."""
+    if not (isinstance(v, dict) and set(v) - {"batch"} == PRESENCE_FIELDS and _keyid(v["keyId"])): return False
+    if "batch" in v and not _batch(v["batch"]): return False
     ad, cd, sig = b64d(v["authenticatorData"]), b64d(v["clientDataJSON"]), b64d(v["signature"])
     return (ad is not None and 37 <= len(ad) <= 1024 and cd is not None and 1 <= len(cd) <= 1024
             and sig is not None and 1 <= len(sig) <= 72)
@@ -552,6 +560,10 @@ def presence_challenge(entry) -> bytes:
     e["body"] = dict(e["body"], presence={"keyId": e["body"]["presence"]["keyId"]})
     return hashlib.sha256(PRESENCE_DOMAIN + jcs(e)).digest()
 
+def batch_challenge(batch) -> bytes:
+    """G4: sha256("han-presence-batch-v1\\n" ‖ JCS(batch)), what one assertion signs for every entry of a grouped approval."""
+    return hashlib.sha256(PRESENCE_BATCH_DOMAIN + jcs(batch)).digest()
+
 def presence_verify(key, challenge: bytes, pres) -> str | None:
     """P-18: None if `pres` is a WebAuthn assertion by the passkey `key` ({publicKey, rpId}) over `challenge`; else why not."""
     pk, ad, cd, sig = b64d(key["publicKey"]), b64d(pres["authenticatorData"]), b64d(pres["clientDataJSON"]), b64d(pres["signature"])
@@ -580,7 +592,11 @@ def check_presence(entry, ctx):
     else:
         key = valid.get(pres["keyId"])
         if key is None: return deny("presence names no valid passkey of the author (P-18)")
-    why = presence_verify(key, presence_challenge(entry), pres)
+    chal = presence_challenge(entry)
+    if "batch" in pres:                                          # G4: the batch holds this entry's own challenge, and the assertion is over the batch
+        if b64e(chal) not in pres["batch"]: return deny("presence: the batch does not hold this entry (G4)")
+        chal = batch_challenge(pres["batch"])
+    why = presence_verify(key, chal, pres)
     return deny(f"presence: {why} (P-18)") if why else None
 
 def named_actors(state, entry) -> list[str]:

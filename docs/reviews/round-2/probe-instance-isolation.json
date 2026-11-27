@@ -1,0 +1,99 @@
+{
+  "instance": "mwdvvph6fm",
+  "at": "2026-11-24T23:24:47Z",
+  "probes": [
+    {
+      "user": "node",
+      "command": "id; uname -a; cat /proc/version",
+      "exit_code": 0,
+      "stdout": "uid=1000(node) gid=1000(node) groups=1000(node)\nLinux mwdvvph6fm 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux\nLinux version 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "ls -l /usr/bin/sudo /usr/bin/setpriv /usr/sbin/runuser /usr/bin/su /usr/bin/bwrap /usr/bin/unshare 2>&1",
+      "exit_code": 2,
+      "stdout": "ls: cannot access '/usr/bin/sudo': No such file or directory\nls: cannot access '/usr/bin/bwrap': No such file or directory\n-rwxr-xr-x 1 root root 80192 Nov 21  2024 /usr/bin/setpriv\n-rwsr-xr-x 1 root root 72000 Nov 21  2024 /usr/bin/su\n-rwxr-xr-x 1 root root 84520 Nov 21  2024 /usr/bin/unshare\n-rwxr-xr-x 1 root root 72000 Nov 21  2024 /usr/sbin/runuser\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "cat /proc/sys/kernel/unprivileged_userns_clone /proc/sys/user/max_user_namespaces 2>&1",
+      "exit_code": 1,
+      "stdout": "cat: /proc/sys/kernel/unprivileged_userns_clone: No such file or directory\n2147483647\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "unshare -U -r id 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "uid=0(root) gid=0(root) groups=0(root)\nexit=0\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "unshare -U -r -m sh -c 'mount -t tmpfs none /home/node && ls -la /home/node' 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "total 1\ndrwxrwxrwt 2 root   root    40 Nov 24 23:24 .\ndrwxr-xr-x 3 nobody nogroup 18 Nov 24 20:41 ..\nexit=0\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "id; useradd --system --no-create-home --shell /usr/sbin/nologin han-probe && id han-probe",
+      "exit_code": 0,
+      "stdout": "uid=0(root) gid=0(root) groups=0(root)\nuid=999(han-probe) gid=999(han-probe) groups=999(han-probe)\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "setpriv --reuid=han-probe --regid=han-probe --init-groups id 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "uid=999(han-probe) gid=999(han-probe) groups=999(han-probe)\nexit=0\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "runuser -u han-probe -- id 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "uid=999(han-probe) gid=999(han-probe) groups=999(han-probe)\nexit=0\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "chmod 700 /home/node/.han 2>/dev/null; mkdir -p /home/node/.han && chmod 700 /home/node/.han && echo secret > /home/node/.han/k && chmod 600 /home/node/.han/k && ls -ld /home/node /home/node/.han",
+      "exit_code": 0,
+      "stdout": "drwxr-xr-x 4 node node 35 Nov 24 23:24 /home/node\ndrwx------ 2 node node 15 Nov 24 23:24 /home/node/.han\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "setpriv --reuid=han-probe --regid=han-probe --init-groups cat /home/node/.han/k 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "cat: /home/node/.han/k: Permission denied\nexit=1\n",
+      "stderr": ""
+    },
+    {
+      "user": "root",
+      "command": "cd /tmp && curl -fsSLO https://deb.debian.org/debian/pool/main/b/bubblewrap/bubblewrap_0.8.0-2+deb12u1_amd64.deb && dpkg -i bubblewrap_0.8.0-2+deb12u1_amd64.deb 2>&1 | tail -2; bwrap --version 2>&1",
+      "exit_code": 0,
+      "stdout": "Unpacking bubblewrap (0.8.0-2+deb12u1) ...\nSetting up bubblewrap (0.8.0-2+deb12u1) ...\nbubblewrap 0.8.0\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --new-session --clearenv --cap-drop ALL --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --ro-bind /opt /opt --proc /proc --dev /dev --tmpfs /tmp -- sh -c 'id; ls -la /home/node 2>&1; cat /home/node/.han/k 2>&1; ls /sys 2>&1 | head -3; ip link 2>/dev/null || cat /proc/net/dev' 2>&1; echo exit=$?",
+      "exit_code": 0,
+      "stdout": "bwrap: loopback: Failed RTM_NEWADDR: No such file or directory\nexit=1\n",
+      "stderr": ""
+    },
+    {
+      "user": "node",
+      "command": "bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --cap-drop ALL --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --proc /proc --dev /dev -- unshare -U true 2>&1; echo nested_userns_exit=$?",
+      "exit_code": 0,
+      "stdout": "bwrap: loopback: Failed RTM_NEWADDR: No such file or directory\nnested_userns_exit=1\n",
+      "stderr": ""
+    }
+  ],
+  "deleted": "mwdvvph6fm",
+  "left": []
+}

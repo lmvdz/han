@@ -22,6 +22,7 @@ use crate::api::{BoxFuture, Command, ItemBody, SpaceLink, StatusBody};
 use crate::model::ProfileFacts;
 use crate::node::{Inner, Node};
 use crate::retry::{Disposition, Via, disposition};
+use crate::views::Engine;
 
 /// The profile name of the typed items a host puts on a session's stream (messages, tool calls, plans...).
 pub const ITEM_PROFILE: &str = "han.item/1";
@@ -291,13 +292,19 @@ impl<T: Transport> Inner<T> {
         }
         let hash = self.verify_record(server, &rec, head, &tail).await?;
         self.db.put_record(&rec, &hash).map_err(|e| e.to_string())?;
-        let opened = self.engine().apply_record(space, &rec);
-        for session in opened {
-            let _ = cmds.send(LinkCmd::Watch {
-                space: space.to_owned(),
-                session,
-            });
-        }
+        // The views take the record when the engine is free; the ledger says it is stored once the engine
+        // has it (or has it queued), so a command waiting for its own record reads it in the views next.
+        let seq = rec.receipt.seq;
+        let (owned, cmds) = (space.to_owned(), cmds.clone());
+        self.engine_apply(move |e| {
+            for session in e.apply_record(&owned, &rec) {
+                let _ = cmds.send(LinkCmd::Watch {
+                    space: owned.clone(),
+                    session,
+                });
+            }
+        });
+        self.ledger.stored(space, seq);
         Ok(())
     }
 
@@ -311,13 +318,20 @@ impl<T: Transport> Inner<T> {
         let Some(session) = item["session"].as_str() else {
             return;
         };
-        let Some(actor) = self.engine().session_actor(space, session) else {
-            return;
-        };
-        let time = item["time"].as_str().unwrap_or("");
-        if self.timelines.receive(session, &actor, time, &item["body"]) {
-            self.engine().timeline_changed();
-        }
+        let (space, session) = (space.to_owned(), session.to_owned());
+        let (time, body) = (
+            item["time"].as_str().unwrap_or("").to_owned(),
+            item["body"].clone(),
+        );
+        let timelines = Arc::clone(&self.timelines);
+        self.engine_apply(move |e| {
+            let Some(actor) = e.session_actor(&space, &session) else {
+                return;
+            };
+            if timelines.receive(&session, &actor, &time, &body) {
+                e.timeline_changed();
+            }
+        });
     }
 
     /// A live `han.land/1` item of a landing lane's session (R33 §8): one per change, kept as the latest of its
@@ -346,16 +360,19 @@ impl<T: Transport> Inner<T> {
         else {
             return;
         };
-        self.engine().apply_item(
-            space,
-            session,
-            id,
-            None,
-            ItemBody::Unknown {
-                raw_kind: LAND_PROFILE.into(),
-                raw,
-            },
-        );
+        let (space, session) = (space.to_owned(), session.to_owned());
+        self.engine_apply(move |e| {
+            e.apply_item(
+                &space,
+                &session,
+                id,
+                None,
+                ItemBody::Unknown {
+                    raw_kind: LAND_PROFILE.into(),
+                    raw,
+                },
+            );
+        });
     }
 
     /// A live `han.item/1` item of `session`: a message, tool call or other thing the host puts on the stream.
@@ -372,11 +389,14 @@ impl<T: Transport> Inner<T> {
         let Some((id, turn, body)) = parse_item(&item["body"]) else {
             return;
         };
-        self.engine().apply_item(space, session, id, turn, body);
+        let (space, session) = (space.to_owned(), session.to_owned());
+        self.engine_apply(move |e| {
+            e.apply_item(&space, &session, id, turn, body);
+        });
     }
 
     /// A live `han.status/1` item of `session`.
-    fn status_item(&self, space: &str, item: &Value) {
+    fn status_item(self: &Arc<Self>, space: &str, item: &Value) {
         if item["type"].as_str() != Some("profile") || item["name"].as_str() != Some("han.status/1")
         {
             return;
@@ -384,11 +404,21 @@ impl<T: Transport> Inner<T> {
         let Ok(status) = json::from_value::<StatusBody>(&item["body"]) else {
             return;
         };
-        if self.engine().apply_status(space, status.clone())
-            && let Err(e) = self.db.put_status(space, &status)
-        {
-            tracing::warn!("node.db: {e}");
-        }
+        let (inner, space) = (Arc::downgrade(self), space.to_owned());
+        self.engine_apply(move |e| {
+            if e.apply_status(&space, status.clone())
+                && let Some(inner) = inner.upgrade()
+                && let Err(err) = inner.db.put_status(&space, &status)
+            {
+                tracing::warn!("node.db: {err}");
+            }
+        });
+    }
+
+    /// The link of `space` changed (see `Engine::set_link`); the views take it when the engine is free.
+    fn set_link(&self, space: &str, link: SpaceLink, error: Option<String>) {
+        let space = space.to_owned();
+        self.engine_apply(move |e| e.set_link(&space, link, error));
     }
 }
 
@@ -401,14 +431,22 @@ impl<T: Transport> Inner<T> {
         space: &str,
         body: &Value,
     ) {
-        self.engine().count_signal(space);
-        if body["type"].as_str() == Some("join")
-            && let Some(actor) = body["actor"].as_str()
-        {
-            self.engine().join_signal(space, actor);
-            self.read_wanted_profiles(client, space);
-            self.contact_from_join(client, space, actor);
-        }
+        let join = (body["type"].as_str() == Some("join"))
+            .then(|| body["actor"].as_str().map(str::to_owned))
+            .flatten();
+        let (inner, client, space) = (Arc::downgrade(self), Arc::clone(client), space.to_owned());
+        let rt = tokio::runtime::Handle::current();
+        self.engine_apply(move |e| {
+            e.count_signal(&space);
+            let Some(actor) = join else { return };
+            e.join_signal(&space, &actor);
+            let Some(inner) = inner.upgrade() else { return };
+            let _rt = rt.enter();
+            inner.read_wanted_in(e, &client, &space);
+            if e.role_is(&space, &inner.cfg.actor, "owner") {
+                inner.contact_from_join(&client, &actor);
+            }
+        });
     }
 
     /// Reads the profiles the views asked for (who joins, who guards an agent) from the home, in the
@@ -418,16 +456,32 @@ impl<T: Transport> Inner<T> {
         client: &Arc<Client<T::Conn>>,
         space: &str,
     ) {
-        for actor in self.engine().take_wanted(space) {
+        let (inner, client, space) = (Arc::downgrade(self), Arc::clone(client), space.to_owned());
+        let rt = tokio::runtime::Handle::current();
+        self.engine_apply(move |e| {
+            let Some(inner) = inner.upgrade() else { return };
+            let _rt = rt.enter();
+            inner.read_wanted_in(e, &client, &space);
+        });
+    }
+
+    /// [`Inner::read_wanted_profiles`] with the engine in hand; the caller is in the runtime.
+    fn read_wanted_in(
+        self: &Arc<Self>,
+        e: &mut Engine,
+        client: &Arc<Client<T::Conn>>,
+        space: &str,
+    ) {
+        for actor in e.take_wanted(space) {
             let (inner, client, space) = (Arc::clone(self), Arc::clone(client), space.to_owned());
             tokio::spawn(async move {
                 // A profile that cannot be read now is asked for again the next time it matters.
                 let Ok(items) = client.read(&format!("profile:{actor}"), 0).await else {
                     return;
                 };
-                inner
-                    .engine()
-                    .set_profile(&space, &actor, fold_profile(&items));
+                let facts = fold_profile(&items);
+                let (owned, who) = (space.clone(), actor.clone());
+                inner.engine_apply(move |e| e.set_profile(&owned, &who, facts));
                 inner.auto_admit(&space, &actor).await;
             });
         }
@@ -500,7 +554,7 @@ pub(crate) async fn run_link<T: Transport>(
     loop {
         let spaces = inner.spaces_on(&home.server);
         for s in &spaces {
-            inner.engine().set_link(s, SpaceLink::Connecting, None);
+            inner.set_link(s, SpaceLink::Connecting, None);
         }
         match connect(&inner, &home, &trusted).await {
             Err(e) => {
@@ -531,7 +585,7 @@ pub(crate) async fn run_link<T: Transport>(
                     last_fault = Some(text.clone());
                 }
                 for s in &spaces {
-                    inner.engine().set_link(s, link, Some(text.clone()));
+                    inner.set_link(s, link, Some(text.clone()));
                 }
                 if link == SpaceLink::Misconfigured {
                     backoff = backoff.max(Duration::from_secs(30));
@@ -554,16 +608,16 @@ pub(crate) async fn run_link<T: Transport>(
                         s.clone(),
                         cmds_tx.clone(),
                     ));
-                    for session in inner.engine().open_sessions(s) {
-                        if watched.insert((s.clone(), session.clone())) {
-                            tasks.spawn(watch_session(
-                                Arc::clone(&inner),
-                                Arc::clone(&client),
-                                s.clone(),
+                    // The sessions the node knows open: watched through the command queue below.
+                    let (space, cmds) = (s.clone(), cmds_tx.clone());
+                    inner.engine_apply(move |e| {
+                        for session in e.open_sessions(&space) {
+                            let _ = cmds.send(LinkCmd::Watch {
+                                space: space.clone(),
                                 session,
-                            ));
+                            });
                         }
-                    }
+                    });
                 }
                 tasks.spawn(flush_all(Arc::clone(&inner), home.server.clone()));
                 let mut flush = tokio::time::interval(inner.cfg.flush_every);
@@ -607,11 +661,7 @@ pub(crate) async fn run_link<T: Transport>(
                 client_tx.send_replace(None);
                 tasks.abort_all();
                 for s in inner.spaces_on(&home.server) {
-                    inner.engine().set_link(
-                        &s,
-                        SpaceLink::Offline,
-                        Some("connection closed".into()),
-                    );
+                    inner.set_link(&s, SpaceLink::Offline, Some("connection closed".into()));
                 }
             }
         }
@@ -659,7 +709,7 @@ async fn follow_space<T: Transport>(
             .await;
         match started {
             Ok(mut stream) => {
-                inner.engine().set_link(&space, SpaceLink::Live, None);
+                inner.set_link(&space, SpaceLink::Live, None);
                 while let Some(item) = stream.next().await {
                     let Ok(item) = item else { break };
                     match item["type"].as_str() {
@@ -669,9 +719,7 @@ async fn follow_space<T: Transport>(
                             };
                             if let Err(why) = inner.ingest(&server, &space, rec, &cmds).await {
                                 tracing::warn!("{space}: rejected: {why}");
-                                inner
-                                    .engine()
-                                    .set_link(&space, SpaceLink::Rejected, Some(why));
+                                inner.set_link(&space, SpaceLink::Rejected, Some(why));
                                 return;
                             }
                             inner.read_wanted_profiles(&client, &space);
@@ -691,7 +739,7 @@ async fn follow_space<T: Transport>(
             {
                 let NetError::Remote(w) = &e else { return };
                 // Not admitted yet, or not created yet: try again later.
-                inner.engine().set_link(
+                inner.set_link(
                     &space,
                     SpaceLink::Offline,
                     Some(format!("not readable yet: {}", w.message)),
@@ -728,7 +776,8 @@ async fn watch_session<T: Transport>(
         .await;
     // The home has the watch (it answers the barrier after registering it), or it refused: either way a
     // command that waits for this can go on.
-    inner.engine().session_watch_settled(&space, &watched);
+    let settled = space.clone();
+    inner.engine_apply(move |e| e.session_watch_settled(&settled, &watched));
     let Ok(mut stream) = started else { return };
     while let Some(Ok(item)) = stream.next().await {
         inner.status_item(&space, &item);

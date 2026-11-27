@@ -1,0 +1,23 @@
+# Small local peer-room process envelope
+
+The opt-in fleet probe launches production `peer-room.mjs serve` and the native `han-room-carrier` on direct IPv4 loopback. It uses three disposable signed charter definitions and separate owner keys, homes and SQLite files. The one-room startup level runs first; the three-room level then starts from fresh databases. No relay, directory, hosted service, worker, or provider credentials are configured. This is a single-machine observation, not a capacity estimate or a qualification result.
+
+From repository root, with the app dependencies installed (Node.js 24+) and a current native binary:
+
+```sh
+cargo build -p han-net --bin han-room-carrier
+node apps/message-my-agent/peer-room-fleet.probe.mjs --execute > local-envelope.json
+```
+
+When needed select the local build explicitly with `--execute --carrier /absolute/path/to/han-room-carrier` (or `HAN_ROOM_CARRIER`; the default is the workspace debug binary, `.exe` on Windows). Without `--execute` the script only prints usage. There are no room-count or ambient host options. It fails without a report on a missing reply, mismatched projection, missing metrics, unexpected worker dispatch or incomplete cleanup. Shutdown closes local owner stdin and waits for the real native child to unwind; forced process-tree cleanup is a failure. Disposable temporary state is removed on success or error. Do not kill the trial with an uncatchable signal if you expect cleanup.
+
+## Fixed scenario and raw records
+
+- **Startup:** At each level launch all listening owners, then the corresponding dialing owners as loopback addresses become available. Record launch, carrier ready and equal genesis tip timestamps. Complete both signed joins per room.
+- **Passive:** Read each joined owner’s cold, not-started briefing once; record the observed sequence, common head, and timing. Snapshot both owners before and after a fixed 125 ms idle window. Require no workflow wake or worker dispatch from passive reads. This is not a prolonged idle-storage test.
+- **Active:** Request one signed task start per room. Record its acknowledgement and synchronization times, require a two-vote certificate and the same builder assignment and accepted head on both peers. For each owner, one `peerSync.onAdvance` callback is classified useful for that distinct observed state change; extra callbacks are redundant **notifications**, not extra decisions or worker starts. `workflowWakes` is a counter, not a per-callback timestamp log; `synchronizedNs` is the separately observed convergence timestamp.
+- **Reconnect:** Close all dialing owners, observe each listener disconnected, then durably share a signed project note on each isolated listener. Restart all dialing owners in one launch batch from their existing databases. Observe synchronization, the receiver note wake and exactly one independently read matching signed note per room. `catchUpNs` runs from launch batch to that verified local read; `firstNoteWakeNs` is the earlier notification time. This is a missed note suffix, not a new certified workflow transition during a partition. Same-head workflow callbacks during a reconnect count as redundant for the workflow; one distinct note is useful and any further note wake is counted separately.
+
+All raw timestamps are relative to the local observer's monotonic clock in nanoseconds and include process/stdio observation delay. Snapshots are independent per owner: bytes count application JSON sent to or received from the carrier, not wire overhead; `peakQueuedBytes` is the sampled owner-to-native stdin `writableLength` high-water mark, not the QUIC or remote queue. Process CPU and memory (RSS) describe the owner Node process, not the native subprocess; `resources` lists Node's active resource types. The probe records observed owner `databaseBytes` and counts open OS descriptors on Linux when `/proc` is readable; unavailable kernel descriptor counts are explicit, including on Windows. Counters from a restarted process begin a new incarnation and must not be subtracted from the former process's counters. Browser/UI, network cost, provider charges, worker sandbox execution and actual production spend are not measured.
+
+The report contains disposable IDs, digests, process IDs and numeric telemetry, not private keys, room text, or local paths. The fixed one-/three-room trial cannot establish a regional envelope, recovery under mass reconnect, tenant fairness, or planetary scale. See [regional MCP probes](peer-room-region-probes.md) for a different, opt-in observation and [the strict rubric](peer-owned-room-rubric.md) for qualification requirements.

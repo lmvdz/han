@@ -11,6 +11,7 @@ default = ["runtime"]
 # The device runtime. Without it the crate is the node API types and the JSON-RPC client only, which is all a
 # face (TUI, GUI, MCP tools, integrations) may depend on: no han-net, no storage, no keys.
 runtime = [
+    "dep:han-cards",
     "dep:han-core",
     "dep:han-net",
     "dep:han-pay",
@@ -42,6 +43,7 @@ tracing.workspace = true
 ts-rs = "12"
 
 han-core = { workspace = true, optional = true }
+han-cards = { path = "../han-cards", version = "0.1.0", optional = true }
 han-net = { workspace = true, optional = true }
 han-pay = { path = "../han-pay", version = "0.1.0", optional = true }
 han-presence = { path = "../han-presence", version = "0.1.0", optional = true }

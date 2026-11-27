@@ -1,15 +1,17 @@
 //! Person-to-person messages on the node (`han-talk/1`) and the trust book that judges them (rubric M3, E2):
 //! two nodes with no home anywhere exchange requests; the receiver's book decides whether a request is refused,
 //! held for the person, or may start on its own; held requests are accepted or declined, and requests are
-//! replied to; an invite makes contacts; the `Talk` view pushes what arrives.
+//! replied to; an invite makes contacts; the `Talk` view pushes what arrives; a flood of strangers from many node
+//! ids fills only the public's room, and its senders hear `busy` and `limit`.
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use han_net::{MemNetwork, MemTransport};
+use han_net::{MemNetwork, MemTransport, NodeAddr};
 use han_node::api::{
     CallResult, Command, DiffOp, NodeApi, NodeError, Query, Row, TalkRow, TalkState, TrustEffects,
     TrustLevel, ViewEvent, Window,
@@ -18,6 +20,8 @@ use han_node::keys::{DEVICE_KEY, FileKeyStore, KeyStore};
 use han_node::supervisor::NoSupervisor;
 use han_node::{Node, NodeConfig, NodeParts, StaticKeys};
 use han_seq::TestClock;
+use han_talk::{Busy, Delivery, Message, Sink, Talk, TalkError};
+use han_trust::TrustBook;
 
 use common::{START_SECS, Watched, World, call, pubkey, seed, space_of, until};
 
@@ -28,6 +32,17 @@ const BOB: &str = "@bob:b.example";
 /// A node of `actor` with device key `[n; 32]` and no home: its endpoint is on a network nothing else is on, and
 /// it speaks `han-talk/1` on `talk`.
 fn homeless(dir: &Path, talk: &MemNetwork, actor: &str, n: u8) -> Node<MemTransport> {
+    homeless_at(dir, talk, actor, n, Arc::new(TestClock::new(START_SECS)))
+}
+
+/// As [`homeless`], on `clock`.
+fn homeless_at(
+    dir: &Path,
+    talk: &MemNetwork,
+    actor: &str,
+    n: u8,
+    clock: Arc<TestClock>,
+) -> Node<MemTransport> {
     let store = FileKeyStore::new(dir.join(format!("keys-{n}")));
     store.store(DEVICE_KEY, seed(n)).unwrap();
     let mut config = NodeConfig::new(actor);
@@ -36,11 +51,12 @@ fn homeless(dir: &Path, talk: &MemNetwork, actor: &str, n: u8) -> Node<MemTransp
     Node::start(NodeParts {
         config,
         transport: MemTransport::new(&MemNetwork::default(), &pubkey(n)),
-        clock: Arc::new(TestClock::new(START_SECS)),
+        clock,
         keys: Arc::new(store),
         server_keys: Arc::new(StaticKeys::new()),
         supervisor: Arc::new(NoSupervisor),
         talk: Some(MemTransport::new(talk, &pubkey(n))),
+        cards: None,
     })
     .unwrap()
 }
@@ -166,6 +182,7 @@ async fn two_nodes_with_no_home_talk_and_the_receivers_book_judges() {
         effects: TrustEffects::Ask,
         spend_micros_per_day: 0,
         requests_per_minute: 10,
+        asks_per_day: 5,
     };
     call(
         &bob,
@@ -433,13 +450,26 @@ async fn an_invite_makes_contacts_at_the_invite_level() {
     assert_eq!(alice_as_contact.level, "contact");
     assert_eq!(alice_as_contact.nodes, vec![pubkey(1)]);
 
-    // and the contact is what judges: a request between them is known by name, and held
+    // they share a space now, so the book puts the contact at `group` (D8): once alice's node has read bob's
+    // profile, a request between them is known by name and starts on its own
+    let mut fellow = false;
+    for _ in 0..750 {
+        let CallResult::TrustBook { book } = call(&alice, Command::TrustBookGet).await else {
+            panic!("a book")
+        };
+        fellow = book.fellows.contains(&pubkey(2));
+        if fellow {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fellow, "bob's node is a fellow member's");
     let (id, held) = send(&bob, OWNER, "hello from the team").await.unwrap();
-    assert!(held);
+    assert!(!held);
     let mut inbox = Watched::open(&alice, talk_view());
     let row = talk_row(&mut inbox, &id).await;
     assert_eq!(row.actor.as_deref(), Some(JOINER));
-    assert_eq!(row.level, "contact");
+    assert_eq!(row.level, "group");
 
     // the person moves the contact as they like; the book says so
     set_contact(&alice, JOINER, None, "trusted").await;
@@ -448,4 +478,155 @@ async fn an_invite_makes_contacts_at_the_invite_level() {
     };
     assert_eq!(book.contacts.len(), 1);
     assert_eq!(book.contacts[0].level, "trusted");
+}
+
+/// A node that only sends: whatever reaches it is refused.
+struct SendsOnly;
+
+impl Sink for SendsOnly {
+    fn deliver(&self, _: Delivery) -> Result<(), Busy> {
+        Err(Busy("this node takes nothing".into()))
+    }
+}
+
+/// How `count` stranger nodes, `sybil-{first}` on, each sending `each` requests to node `to`, were answered: the
+/// number of each answer (`ok` or the refusal's code).
+async fn flood(
+    net: &MemNetwork,
+    to: &str,
+    first: usize,
+    count: usize,
+    each: usize,
+) -> BTreeMap<String, usize> {
+    let to = NodeAddr {
+        node: to.into(),
+        addrs: vec![],
+        relays: vec![],
+    };
+    let mut answers = BTreeMap::new();
+    for i in first..first + count {
+        let sybil = Talk::start(
+            MemTransport::new(net, &format!("sybil-{i}")),
+            TrustBook::default(),
+            Arc::new(SendsOnly),
+        );
+        for j in 0..each {
+            let m = Message::request("coder", &format!("sybil {i} #{j}: run this"));
+            let code = match sybil.send(&to, &m).await {
+                Ok(_) => "ok".to_owned(),
+                Err(TalkError::Refused(r)) => r.code,
+                Err(e) => panic!("{e}"),
+            };
+            *answers.entry(code).or_default() += 1;
+        }
+    }
+    answers
+}
+
+fn counts(pairs: &[(&str, usize)]) -> BTreeMap<String, usize> {
+    pairs
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(k, n)| ((*k).to_owned(), *n))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sybil_flood_fills_only_the_publics_room_and_contacts_are_kept() {
+    let room = han_node::MAX_PUBLIC_TALK_ITEMS;
+    let cap = han_talk::PUBLIC_PER_MINUTE as usize;
+    let dir = temp_dir("flood");
+    let talk = MemNetwork::default();
+    let clock = Arc::new(TestClock::new(START_SECS));
+    let alice = homeless(&dir, &talk, ALICE, 1);
+    let bob = homeless_at(&dir, &talk, BOB, 2, Arc::clone(&clock));
+    let carol = homeless(&dir, &talk, "@carol:c.example", 3);
+    set_contact(&bob, ALICE, Some(vec![pubkey(1)]), "contact").await;
+    let (before, held) = send(&alice, &pubkey(2), "please review the relay fix")
+        .await
+        .unwrap();
+    assert!(held);
+
+    // 50 stranger node ids, 6 requests each (the most one public node may send a minute): the public's room
+    // takes `room` of them, the rest are answered `busy`
+    let first = flood(&talk, &pubkey(2), 0, 50, 6).await;
+    assert_eq!(first, counts(&[("ok", room), ("busy", 300 - room)]));
+    // a stranger's node sending through its own node hears the same, as `unavailable`
+    let e = send(&carol, &pubkey(2), "me too").await.unwrap_err();
+    match &e {
+        NodeError::Unavailable {
+            message,
+            retry_after_ms: None,
+            ..
+        } if message.contains("busy") => {}
+        other => panic!("{other:?}"),
+    }
+    // more node ids: busy until the public's share of the minute is spent, then `limit`
+    let second = flood(&talk, &pubkey(2), 50, 60, 6).await;
+    let busy = cap - 301;
+    assert_eq!(second, counts(&[("busy", busy), ("limit", 360 - busy)]));
+    let e = send(&carol, &pubkey(2), "and now?").await.unwrap_err();
+    match &e {
+        NodeError::Unavailable {
+            message,
+            retry_after_ms: Some(60_000),
+            ..
+        } if message.contains("limit") => {}
+        other => panic!("{other:?}"),
+    }
+
+    // the contact is not starved: its requests are taken and held for Bob
+    let mut alices = vec![before];
+    for i in 0..3 {
+        let (id, held) = send(&alice, &pubkey(2), &format!("follow-up {i}"))
+            .await
+            .unwrap();
+        assert!(held);
+        alices.push(id);
+    }
+    let mut view = Watched::open(
+        &bob,
+        Query::Talk {
+            window: Window {
+                limit: 5_000,
+                ..Window::default()
+            },
+        },
+    );
+    until("the flood and Alice's requests in Bob's view", || {
+        shows(&view.rows(), &alices) == (room, true, false)
+    })
+    .await;
+
+    // minutes later the flood goes on from fresh node ids: still nothing of Alice's is let go to make room
+    clock.set_wall(START_SECS + 180);
+    let third = flood(&talk, &pubkey(2), 110, cap / 6, 6).await;
+    assert_eq!(third, counts(&[("busy", cap)]));
+    assert_eq!(
+        flood(&talk, &pubkey(2), 110 + cap / 6, 1, 1).await,
+        counts(&[("limit", 1)])
+    );
+    let (late, held) = send(&alice, &pubkey(2), "still there?").await.unwrap();
+    assert!(held);
+    alices.push(late);
+    until("Alice's requests kept through the flood", || {
+        shows(&view.rows(), &alices) == (room, true, false)
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a `Talk` view shows of a flood: its public messages, whether each of `kept` is there and held, and whether
+/// anything was let go.
+fn shows(rows: &[Row], kept: &[String]) -> (usize, bool, bool) {
+    let public = rows
+        .iter()
+        .filter(|r| matches!(r, Row::Talk(t) if t.level == "public"))
+        .count();
+    let all_kept = kept.iter().all(|id| {
+        rows.iter()
+            .any(|r| matches!(r, Row::Talk(t) if &t.id == id && t.state == TalkState::Held))
+    });
+    let dropped = rows.iter().any(|r| matches!(r, Row::TalkDropped(_)));
+    (public, all_kept, dropped)
 }

@@ -1,16 +1,26 @@
-//! The home: the section 4.1 pipeline with a single writer, over a [`Store`], a [`Clock`] and the fan-out.
+//! The home: the section 4.1 pipeline over a [`Store`], a [`Clock`] and the fan-out.
 //!
-//! One mutex serialises everything that reads or writes a space, which is the "one serial transaction per
-//! space" of section 4.1 (coarser than it needs to be; a lock per space is a later refinement).
+//! Each space has its own lock, held by its one writer for steps 2–10 of an append: that is the "one serial
+//! transaction per space" of section 4.1, and appends to different spaces run side by side (their durable
+//! writes too, as each space file has its own connection). Locks are taken in one order only:
+//!
+//! 1. a space's log ([`SpaceSlot::log`]), at most one at a time;
+//! 2. the home's [`Inner`] (subscriptions, blobs, streams, keys, configuration), never held across a durable
+//!    write of a record;
+//! 3. leaves, held only to copy an `Arc` out or swap one in: the map of spaces and a space's head
+//!    ([`SpaceSlot::head`]), which is how a space reads another's state (a pinned profile, a role).
+//!
+//! A space's log keeps the records in memory; its state is folded at open from the latest snapshot that
+//! verifies (decision G4), or from seq 1.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use han_core::admit::{AdmitSpace, AdmitSpaces};
 use han_core::json::{self, Value};
 use han_core::policy::{
     Body, Ctx, Effect, NewRole, PolicyEntry, ProfileView, Record, SpaceState, Verdict,
-    abandon_after, can_read, decide, fold, relevant_actors,
+    abandon_after, can_read, decide, fold, fold_into, relevant_actors,
 };
 use han_core::types::{ActorId, Durability};
 use han_core::{Entry, LogRecord, PublicKey, Receipt, SigningKey, grammar};
@@ -22,8 +32,9 @@ use crate::error::{Result, WireError};
 use crate::fanout::{Hooks, NoHooks, Subs};
 use crate::identity::{PinKey, PinView, ServerKey};
 use crate::jv;
-use crate::paging::MapOrder;
+use crate::paging::{self, MapOrder};
 use crate::services::{BlobState, StreamState};
+use crate::snapshot::{Checkpoint, Snapshot};
 use crate::store::{Store, StoreError, Stored};
 use crate::time::{format_time, parse_time};
 
@@ -142,18 +153,65 @@ pub trait RateLimit: Send + Sync + 'static {
     fn check(&self, author: &str) -> Option<u64>;
 }
 
-/// One space.
+/// The log of one space, behind the space's own lock.
 pub(crate) struct Space {
     pub records: Vec<LogRecord>,
     pub pins: Vec<BTreeMap<ActorId, PinView>>,
-    pub state: Arc<SpaceState>,
     pub order: MapOrder,
     pub ids: HashMap<String, u64>,
+    /// The seq of the latest snapshot written or tried (0: none): the next is due an interval later.
+    pub snapshot_at: u64,
 }
 
-/// Everything a home mutates.
+/// The head of a space: the state after its last record, and that record's receipt. Replaced whole.
+pub(crate) struct Head {
+    pub state: Arc<SpaceState>,
+    pub receipt: Receipt,
+}
+
+/// A space this home holds (or is creating: a slot whose log is empty has no head and counts as absent).
+pub(crate) struct SpaceSlot {
+    log: Mutex<Space>,
+    head: RwLock<Option<Arc<Head>>>,
+}
+
+impl SpaceSlot {
+    fn new(log: Space, head: Option<Head>) -> Self {
+        SpaceSlot {
+            log: Mutex::new(log),
+            head: RwLock::new(head.map(Arc::new)),
+        }
+    }
+
+    /// Locks the log: the space's one writer, or a reader that needs the records.
+    pub(crate) fn log(&self) -> MutexGuard<'_, Space> {
+        self.log.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The head, if the space has a record (a leaf lock).
+    pub(crate) fn head(&self) -> Option<Arc<Head>> {
+        self.head.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn set_head(&self, head: Arc<Head>) {
+        *self.head.write().unwrap_or_else(|p| p.into_inner()) = Some(head);
+    }
+}
+
+/// Records between snapshots: a sixteenth of the head, within these bounds (decision G4.4).
+const SNAPSHOT_MIN: u64 = 256;
+const SNAPSHOT_MAX: u64 = 65_536;
+
+/// Whether a snapshot is due at `head` when the latest one is at `last`.
+fn snapshot_due(head: u64, last: u64) -> bool {
+    head.saturating_sub(last) >= (head / 16).clamp(SNAPSHOT_MIN, SNAPSHOT_MAX)
+}
+
+/// Below this many records a log is checked on one thread at open.
+const PARALLEL_CHECK_MIN: usize = 4096;
+
+/// Everything a home mutates outside the spaces' logs.
 pub(crate) struct Inner {
-    pub spaces: HashMap<String, Space>,
     pub moved: HashMap<String, String>,
     pub admit: Arc<AdmitSpaces>,
     pub subs: Subs,
@@ -187,6 +245,8 @@ pub struct Home {
     #[cfg(feature = "conformance")]
     pub(crate) test_clock: Option<Arc<TestClock>>,
     pub(crate) store: Arc<dyn Store>,
+    /// The spaces, each behind its own lock (a leaf: held only to find or add a slot).
+    spaces: RwLock<HashMap<String, Arc<SpaceSlot>>>,
     pub(crate) inner: Mutex<Inner>,
     /// Counts the records that can change who a node vouches for or what it may do (X14).
     changes: tokio::sync::watch::Sender<u64>,
@@ -323,9 +383,9 @@ impl Home {
             #[cfg(feature = "conformance")]
             test_clock,
             store: store.clone(),
+            spaces: RwLock::new(HashMap::new()),
             changes: tokio::sync::watch::channel(0).0,
             inner: Mutex::new(Inner {
-                spaces: HashMap::new(),
                 moved: HashMap::new(),
                 admit: Arc::new(BTreeMap::new()),
                 subs: Subs::default(),
@@ -360,48 +420,78 @@ impl Home {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Loads a stored space: every record's own checks, the hash chain, and the fold, from the latest snapshot
+    /// that verifies and sits on the stored chain (decision G4.5), or from seq 1. A snapshot that does not
+    /// hold is ignored, not trusted: the log is the authority. A corrupt log is refused.
     fn load_space(&self, g: &mut Inner, space: &str) -> std::result::Result<(), OpenError> {
         let stored = self.store.load(space)?;
-        let mut sp: Option<Space> = None;
-        for (i, st) in stored.into_iter().enumerate() {
-            let rec = st.record;
-            let corrupt = || OpenError::Corrupt {
-                space: space.to_owned(),
-                seq: rec.receipt.seq,
-            };
-            let prev = sp.as_ref().and_then(|s| s.records.last());
-            let sound = rec.receipt.seq == i as u64 + 1
-                && rec.entry.id().ok().as_deref() == Some(rec.receipt.id.as_str())
-                && match prev {
-                    Some(p) => p.receipt.hash().ok().as_deref() == Some(rec.receipt.prev.as_str()),
-                    None => rec.receipt.prev.is_empty(),
-                }
-                && self.verify_own_receipt(g, &rec.receipt);
-            if !sound {
-                return Err(corrupt());
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let corrupt = |seq: u64| OpenError::Corrupt {
+            space: space.to_owned(),
+            seq,
+        };
+        let mut snapshot = self.stored_snapshot(g, space, stored.len());
+        let sign_from = snapshot.as_ref().map_or(0, |(cp, _)| cp.seq());
+        let hashes =
+            check_records(&self.server, &g.server_keys, &stored, sign_from).map_err(corrupt)?;
+        for (i, st) in stored.iter().enumerate() {
+            let want = if i == 0 { "" } else { hashes[i - 1].as_str() };
+            if st.record.receipt.prev != want {
+                return Err(corrupt(i as u64 + 1));
             }
-            let ctx =
-                Ctx::new(&rec.receipt.time, policy_profiles(&st.pins)).map_err(|_| corrupt())?;
-            let record = Record::from_log_record(&rec).map_err(|_| corrupt())?;
-            let old = sp.as_ref().map(|s| &*s.state);
-            let new = fold(old, &record, &ctx).map_err(|_| corrupt())?;
-            let s = sp.get_or_insert_with(|| Space {
-                records: Vec::new(),
-                pins: Vec::new(),
-                state: Arc::new(new.clone()),
-                order: MapOrder::default(),
-                ids: HashMap::new(),
-            });
-            s.order.advance(
-                if s.records.is_empty() {
-                    None
-                } else {
-                    Some(&s.state)
-                },
-                &new,
-            );
-            s.state = Arc::new(new);
-            s.ids.insert(rec.receipt.id.clone(), rec.receipt.seq);
+        }
+        if let Some((cp, _)) = &snapshot {
+            // the record at the snapshot's seq is at index `seq − 1`; stored_snapshot kept 1 ≤ seq ≤ len
+            let covered = usize::try_from(cp.seq())
+                .unwrap_or(usize::MAX)
+                .min(stored.len());
+            let on_chain = covered > 0
+                && hashes[covered - 1] == cp.head
+                && stored[covered - 1].record.receipt.time == cp.time;
+            if !on_chain {
+                tracing::warn!(
+                    "the snapshot of {space} at {} is not on its chain; folding from seq 1",
+                    cp.seq()
+                );
+                // the receipts it covered were not checked above: check them now
+                check_records(&self.server, &g.server_keys, &stored[..covered], 0)
+                    .map_err(corrupt)?;
+                snapshot = None;
+            }
+        }
+        let (mut state, mut order, from) = match snapshot {
+            Some((cp, order)) => {
+                let from = cp.seq();
+                (Some(cp.state), order, from)
+            }
+            None => (None, MapOrder::default(), 0),
+        };
+        let mut log = Space {
+            records: Vec::with_capacity(stored.len()),
+            pins: Vec::with_capacity(stored.len()),
+            order: MapOrder::default(),
+            ids: HashMap::with_capacity(stored.len()),
+            snapshot_at: from,
+        };
+        for st in stored {
+            let rec = st.record;
+            let seq = rec.receipt.seq;
+            if seq > from {
+                let ctx = Ctx::new(&rec.receipt.time, policy_profiles(&st.pins))
+                    .map_err(|_| corrupt(seq))?;
+                let record = Record::from_log_record(&rec).map_err(|_| corrupt(seq))?;
+                let before = paging::sizes(state.as_ref());
+                let now = match state.as_mut() {
+                    Some(s) => {
+                        fold_into(s, &record, &ctx).map_err(|_| corrupt(seq))?;
+                        s
+                    }
+                    None => state.insert(fold(None, &record, &ctx).map_err(|_| corrupt(seq))?),
+                };
+                order.advance(before, now);
+            }
             if let Body::SpaceMove(m) = &rec.entry.body {
                 if m.to == self.server {
                     g.moved.remove(space);
@@ -409,27 +499,142 @@ impl Home {
                     g.moved.insert(space.to_owned(), m.to.clone());
                 }
             }
-            s.pins.push(st.pins);
-            s.records.push(rec);
+            log.ids.insert(rec.receipt.id.clone(), seq);
+            log.pins.push(st.pins);
+            log.records.push(rec);
         }
-        if let Some(s) = sp {
-            g.admit_update(space, &s.state);
-            g.spaces.insert(space.to_owned(), s);
+        log.order = order;
+        let (Some(state), Some(last)) = (state, log.records.last()) else {
+            return Err(corrupt(1));
+        };
+        let head = Head {
+            state: Arc::new(state),
+            receipt: last.receipt.clone(),
+        };
+        g.admit_update(space, &head.state);
+        if snapshot_due(head.state.head, log.snapshot_at) {
+            self.write_snapshot(space, &mut log, &head);
         }
+        self.spaces
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(space.to_owned(), Arc::new(SpaceSlot::new(log, Some(head))));
         Ok(())
     }
 
-    /// A receipt of this server must verify under the key set it published; receipts of another home
-    /// (after a move) are the verifier's business and are not checked here.
-    fn verify_own_receipt(&self, g: &Inner, r: &Receipt) -> bool {
-        if r.home != self.server {
-            return true;
+    /// The latest stored snapshot of `space` as a checkpoint and the paging order, if it verifies under this
+    /// server's keys (decision G4.3) and is within the `len` stored records. Whether it sits on the stored
+    /// chain is checked by the caller.
+    fn stored_snapshot(
+        &self,
+        g: &Inner,
+        space: &str,
+        len: usize,
+    ) -> Option<(Checkpoint, MapOrder)> {
+        let (seq, bytes) = match self.store.snapshot(space) {
+            Ok(found) => found?,
+            Err(e) => {
+                tracing::warn!("the snapshot of {space} cannot be read: {e}");
+                return None;
+            }
+        };
+        let checked = (|| {
+            if seq == 0 || seq > len as u64 {
+                return Err(format!("seq {seq} is not within the {len} stored records"));
+            }
+            let cut = bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or("no paging order")?;
+            let order: MapOrder =
+                serde_json::from_slice(&bytes[..cut]).map_err(|e| format!("paging order: {e}"))?;
+            let cp = Snapshot::decode_verified(&bytes[cut + 1..], &g.server_keys)?;
+            if cp.state.space != space || cp.seq() != seq || !order.matches(&cp.state) {
+                return Err("it is not this space's at its seq".to_owned());
+            }
+            Ok((cp, order))
+        })();
+        checked
+            .inspect_err(|e| tracing::warn!("the snapshot of {space} at {seq} is ignored: {e}"))
+            .ok()
+    }
+
+    /// Stores a signed snapshot of `space` at `head` with the paging order (decision G4.4). A failure is
+    /// logged and tried again a snapshot interval later: a snapshot is a cache of the log.
+    fn write_snapshot(&self, space: &str, log: &mut Space, head: &Head) {
+        let seq = head.state.head;
+        let written = (|| {
+            let hash = head.receipt.hash().map_err(|e| e.to_string())?;
+            let mut bytes = serde_json::to_vec(&log.order).map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            bytes.extend(Snapshot::sign_encoded(
+                &head.state,
+                &hash,
+                &head.receipt.time,
+                &self.server,
+                &self.key_id,
+                &self.key,
+            )?);
+            self.store
+                .put_snapshot(space, seq, &bytes)
+                .map_err(|e| e.to_string())
+        })();
+        if let Err(e) = written {
+            tracing::warn!("the snapshot of {space} at {seq} was not stored: {e}");
         }
-        g.server_keys
-            .iter()
-            .find(|k| k.key_id == r.home_key && k.covers(&r.time))
-            .and_then(|k| PublicKey::from_base64url(&k.public_key).ok())
-            .is_some_and(|pk| r.verify(&pk).is_ok())
+        log.snapshot_at = seq;
+    }
+
+    // ───────────────────────── spaces ─────────────────────────
+
+    fn slots(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<SpaceSlot>>> {
+        self.spaces.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The slot of `space`, if there is one (it may still be empty: a `space.create` in progress).
+    pub(crate) fn slot(&self, space: &str) -> Option<Arc<SpaceSlot>> {
+        self.slots().get(space).cloned()
+    }
+
+    /// The head of `space`, if this home holds a record of it.
+    pub(crate) fn head_of(&self, space: &str) -> Option<Arc<Head>> {
+        self.slot(space)?.head()
+    }
+
+    /// Whether this home holds a record of `space`.
+    pub(crate) fn hosts(&self, space: &str) -> bool {
+        self.head_of(space).is_some()
+    }
+
+    /// The heads of every space held.
+    fn heads(&self) -> Vec<Arc<Head>> {
+        self.slots().values().filter_map(|s| s.head()).collect()
+    }
+
+    /// Routes `space` (section 4.1 step 2) and gives its head: what a call that needs only the state reads.
+    pub(crate) fn held_head(&self, g: &Inner, space: &str) -> Result<Arc<Head>> {
+        self.route(g, space)?;
+        self.head_of(space)
+            .ok_or_else(|| WireError::not_found("no such space"))
+    }
+
+    /// Runs `f` on the log and head of `space` with the home's lock, after routing it: for a call that
+    /// reads records, or registers a live call that must not miss one. `missing` is the answer for a space
+    /// this home does not hold.
+    pub(crate) fn with_log<T>(
+        &self,
+        space: &str,
+        missing: impl FnOnce() -> WireError,
+        f: impl FnOnce(&Space, &Head, &mut Inner) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.slot(space);
+        let log = slot.as_ref().map(|s| s.log());
+        let mut g = self.lock();
+        self.route(&g, space)?;
+        match (log.as_deref(), slot.as_ref().and_then(|s| s.head())) {
+            (Some(log), Some(head)) => f(log, &head, &mut g),
+            _ => Err(missing()),
+        }
     }
 
     // ───────────────────────── configuration ─────────────────────────
@@ -485,18 +690,18 @@ impl Home {
 
     /// Whether this home serves the profile space of `actor` (or `actor` is its server actor), or `actor`
     /// holds a role, not banned, in a space it hosts.
-    fn is_known_actor(&self, g: &Inner, actor: &str) -> bool {
+    fn is_known_actor(&self, actor: &str) -> bool {
         if actor == format!("@:{}", self.server) {
             return true;
         }
         if grammar::server_of(actor) == Some(self.server.as_str())
-            && g.spaces.contains_key(&format!("profile:{actor}"))
+            && self.hosts(&format!("profile:{actor}"))
         {
             return true;
         }
-        g.spaces
-            .values()
-            .any(|s| s.state.roles.get(actor).is_some_and(|r| r.reads()))
+        self.heads()
+            .iter()
+            .any(|h| h.state.roles.get(actor).is_some_and(|r| r.reads()))
     }
 
     /// Whether a profile of `actor` may be fetched: the hosting rule holds for `actor`, or for the known
@@ -509,9 +714,9 @@ impl Home {
     fn hosting_allows(&self, g: &Inner, actor: &str) -> bool {
         match &g.hosting {
             HostingPolicy::Open => true,
-            HostingPolicy::KnownActors => self.is_known_actor(g, actor),
+            HostingPolicy::KnownActors => self.is_known_actor(actor),
             HostingPolicy::AllowList(list) => {
-                self.is_known_actor(g, actor)
+                self.is_known_actor(actor)
                     || list
                         .iter()
                         .any(|e| e == actor || grammar::server_of(actor) == Some(e.as_str()))
@@ -576,14 +781,19 @@ impl Home {
 
     /// The spaces this home holds records of.
     pub fn spaces(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.lock().spaces.keys().cloned().collect();
+        let mut ids: Vec<String> = self
+            .slots()
+            .iter()
+            .filter(|(_, s)| s.head().is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
         ids.sort();
         ids
     }
 
     /// The current state of a space this home holds (a view of the log, for views and tools).
     pub fn state_of(&self, space: &str) -> Option<Arc<SpaceState>> {
-        self.lock().spaces.get(space).map(|s| Arc::clone(&s.state))
+        self.head_of(space).map(|h| Arc::clone(&h.state))
     }
 
     /// The keys this server publishes at `/.well-known/han`.
@@ -701,9 +911,9 @@ impl Home {
             }
             return known.filter(|p| p.fresh || !fresh_only).map(|p| p.view);
         }
-        let space = g.spaces.get(&format!("profile:{actor}"))?;
-        let profile = space.state.profile.as_ref()?;
-        Some(PinView::from_profile(space.state.head, profile))
+        let head = self.head_of(&format!("profile:{actor}"))?;
+        let profile = head.state.profile.as_ref()?;
+        Some(PinView::from_profile(head.state.head, profile))
     }
 
     /// P-01: calls `relevantActors` with the views fetched so far, fetches what it names that was not tried,
@@ -763,8 +973,8 @@ impl Home {
             return Err(WireError::invalid("effectReady args"));
         }
         let g = self.lock();
-        let sp = self.held(&g, space)?;
-        let state = &*sp.state;
+        let head = self.held_head(&g, space)?;
+        let state = &*head.state;
         if !can_read(state, who, state.head) {
             return Err(WireError::not_found("no such space"));
         }
@@ -810,7 +1020,7 @@ impl Home {
             return Err(WireError::moved(to.clone()));
         }
         let named = grammar::server_of(space).unwrap_or_default();
-        if g.spaces.contains_key(space) || named == self.server {
+        if self.hosts(space) || named == self.server {
             return Ok(());
         }
         Err(WireError::moved(named))
@@ -818,42 +1028,111 @@ impl Home {
 
     // ───────────────────────── append (section 4.1) ─────────────────────────
 
-    /// `append`: the pipeline, in the one order of verdicts. `content` absent and `null` are the same.
+    /// `append`: the pipeline, in the one order of verdicts. `content` absent and `null` are the same. The
+    /// space's lock is held throughout; the home's is let go for the durable write (step 9).
     pub fn append(&self, entry: &Value, content: Option<&Value>) -> Result<Receipt> {
-        let mut g = self.lock();
-        self.append_locked(&mut g, entry, content)
+        let Some(space) = entry.get("space").and_then(Value::as_str) else {
+            let mut g = self.lock();
+            return match self.order(&mut g, None, entry, content)? {
+                Ordered::Known(receipt) => Ok(receipt),
+                Ordered::New(..) => Err(WireError::invalid("space")),
+            };
+        };
+        loop {
+            let slot = match self.slot(space) {
+                Some(slot) => slot,
+                None => Arc::clone(
+                    self.spaces
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .entry(space.to_owned())
+                        .or_insert_with(|| Arc::new(SpaceSlot::new(Space::empty(), None))),
+                ),
+            };
+            let mut log = slot.log();
+            if !self.slot(space).is_some_and(|s| Arc::ptr_eq(&s, &slot)) {
+                continue; // dropped empty by a failed create while this call waited for it
+            }
+            let result = self.append_to(&slot, &mut log, entry, content);
+            if log.records.is_empty() {
+                // a failed `space.create` leaves nothing behind
+                let mut slots = self.spaces.write().unwrap_or_else(|p| p.into_inner());
+                if slots.get(space).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+                    slots.remove(space);
+                }
+            }
+            return result;
+        }
     }
 
-    fn append_locked(
+    /// Steps 1–10 for an entry of the space whose log is `log`, held by the caller.
+    fn append_to(
         &self,
-        g: &mut Inner,
-        entry_v: &Value,
+        slot: &SpaceSlot,
+        log: &mut Space,
+        entry: &Value,
         content: Option<&Value>,
     ) -> Result<Receipt> {
+        let mut g = self.lock();
+        let (record, pins, state) = match self.order(&mut g, Some((slot, &*log)), entry, content)? {
+            Ordered::Known(receipt) => return Ok(receipt),
+            Ordered::New(record, pins, state) => (record, pins, state),
+        };
+        drop(g);
+        // 9 durable at the stated level, then the state; other spaces carry on meanwhile
+        let stored = Stored { record, pins };
+        if let Err(e) = self.store.append(&stored.record.entry.space, &stored) {
+            self.lock().broken = true; // memory must not run ahead of disk
+            tracing::error!("storage failure: {e}");
+            return Err(WireError::unavailable("storage failure; restart"));
+        }
+        let receipt = stored.record.receipt.clone();
+        let space = stored.record.entry.space.clone();
+        let head = self.install(&mut self.lock(), slot, log, stored, state);
+        if snapshot_due(head.state.head, log.snapshot_at) {
+            self.write_snapshot(&space, log, &head);
+        }
+        Ok(receipt)
+    }
+
+    /// Steps 1–8 and the fold: the receipt of a known entry, or the new record, its pins and the state after
+    /// it. `at` is the space's slot and log, absent only for an entry without a space (which is refused).
+    fn order(
+        &self,
+        g: &mut Inner,
+        at: Option<(&SpaceSlot, &Space)>,
+        entry_v: &Value,
+        content: Option<&Value>,
+    ) -> Result<Ordered> {
         if g.broken {
             return Err(WireError::unavailable("storage failure; restart"));
         }
         let content = content.filter(|c| **c != Value::Null);
         let eid = crate::build::entry_id(entry_v)?;
-        let space_id = entry_v.get("space").and_then(Value::as_str);
         // 1 dedupe (R-01), before any other check
-        if let Some(sp) = space_id.and_then(|s| g.spaces.get(s))
-            && let Some(seq) = sp.ids.get(&eid)
+        if let Some((_, log)) = at
+            && let Some(seq) = log.ids.get(&eid)
         {
-            return Ok(sp.records[usize::try_from(seq - 1).unwrap_or(0)]
-                .receipt
-                .clone());
+            return Ok(Ordered::Known(
+                log.records[usize::try_from(seq - 1).unwrap_or(0)]
+                    .receipt
+                    .clone(),
+            ));
         }
         // 2 not home
-        if let Some(sp) = space_id {
+        if let Some(sp) = entry_v.get("space").and_then(Value::as_str) {
             self.route(g, sp)?;
         }
         // 3 shape
         let entry: Entry = json::from_value(entry_v).map_err(WireError::from_json)?;
         entry.validate()?;
         entry.validate_content(content)?;
+        let Some((slot, log)) = at else {
+            return Err(WireError::invalid("space"));
+        };
+        let last = log.records.last();
         if entry.kind == "space.move" {
-            self.check_acceptance(g, &entry)?;
+            self.check_acceptance(g, last, &entry)?;
         }
         let pe = PolicyEntry::from_entry(&entry)?;
         // 4 hosting rule (step 2's "the server's own hosting rules"), before any profile is looked up or
@@ -861,7 +1140,7 @@ impl Home {
         let hosted_create = entry.kind == "space.create"
             && !entry.space.starts_with("profile:")
             && grammar::server_of(&entry.space) == Some(self.server.as_str())
-            && !g.spaces.contains_key(&entry.space);
+            && last.is_none();
         if hosted_create && !self.hosting_allows(g, &entry.author) {
             return Err(WireError::denied(HOSTING_DENIED));
         }
@@ -889,7 +1168,8 @@ impl Home {
         entry
             .verify(&public)
             .map_err(|_| WireError::invalid("signature"))?;
-        let state = g.spaces.get(&entry.space).map(|s| &*s.state);
+        let head = slot.head();
+        let state = head.as_ref().map(|h| &*h.state);
         let pinned = match self.pin(g, state, &pe, &now)? {
             Ok(p) => p,
             // an actor of this very server with no profile here will not get one by waiting: a definite
@@ -926,7 +1206,7 @@ impl Home {
                     .retry_after(wait_ms),
             );
         }
-        let last = g.spaces.get(&entry.space).and_then(|s| s.records.last());
+        // the head's receipt time, which this receipt's may not precede (R-03a)
         if let Some(prev) = last {
             let last_secs = parse_time(&prev.receipt.time).unwrap_or(0);
             if now_secs < last_secs {
@@ -985,51 +1265,32 @@ impl Home {
             receipt: receipt.clone(),
         };
         let folded = fold(state, &Record::from_log_record(&record)?, &ctx)?;
-        // 9 durable at the stated level, then the state
-        let stored = Stored {
-            record: record.clone(),
-            pins: pinned.clone(),
-        };
-        if let Err(e) = self.store.append(&entry.space, &stored) {
-            g.broken = true; // memory must not run ahead of disk
-            tracing::error!("storage failure: {e}");
-            return Err(WireError::unavailable("storage failure; restart"));
-        }
-        self.install(g, record, pinned, folded);
-        Ok(receipt)
+        Ok(Ordered::New(record, pinned, Arc::new(folded)))
     }
 
     /// Installs an ordered record: state, indexes, fan-out, notices, hooks (section 4.1 steps 9 and 10).
     fn install(
         &self,
         g: &mut Inner,
-        record: LogRecord,
-        pins: BTreeMap<ActorId, PinView>,
-        state: SpaceState,
-    ) {
+        slot: &SpaceSlot,
+        log: &mut Space,
+        stored: Stored,
+        state_now: Arc<SpaceState>,
+    ) -> Arc<Head> {
+        let Stored { record, pins } = stored;
         let space_id = record.entry.space.clone();
         let seq = record.receipt.seq;
         let entry = record.entry.clone();
-        let state_now = Arc::new(state);
-        let sp = g.spaces.entry(space_id.clone()).or_insert_with(|| Space {
-            records: Vec::new(),
-            pins: Vec::new(),
+        let before = paging::sizes(slot.head().as_ref().map(|h| &*h.state));
+        log.order.advance(before, &state_now);
+        log.ids.insert(record.receipt.id.clone(), seq);
+        log.pins.push(pins);
+        log.records.push(record.clone());
+        let head = Arc::new(Head {
             state: Arc::clone(&state_now),
-            order: MapOrder::default(),
-            ids: HashMap::new(),
+            receipt: record.receipt.clone(),
         });
-        sp.order.advance(
-            if sp.records.is_empty() {
-                None
-            } else {
-                Some(&sp.state)
-            },
-            &state_now,
-        );
-        sp.state = Arc::clone(&state_now);
-        sp.ids.insert(record.receipt.id.clone(), seq);
-        sp.pins.push(pins);
-        sp.records.push(record.clone());
+        slot.set_head(Arc::clone(&head));
         g.admit_update(&space_id, &state_now);
         if entry.kind == "effect.claim" {
             let steady = self.steady_ms();
@@ -1040,7 +1301,7 @@ impl Home {
         }
         self.supply_from_record(g, &record);
         if let Body::Redact(r) = &entry.body {
-            self.redact(g, &space_id, &r.target, &record);
+            self.redact(g, log, &space_id, &r.target, &record);
         }
         let item = json::to_value(&record)
             .map(|rec| jv::obj([("type", jv::s("record")), ("record", rec)]))
@@ -1062,13 +1323,11 @@ impl Home {
         ) {
             self.changes.send_modify(|n| *n += 1);
         }
+        head
     }
 
     /// R-04: the content of a redacted record is erased, and the record carries the `redact` entry as proof.
-    fn redact(&self, g: &mut Inner, space: &str, target: &str, by: &LogRecord) {
-        let Some(sp) = g.spaces.get_mut(space) else {
-            return;
-        };
+    fn redact(&self, g: &mut Inner, sp: &mut Space, space: &str, target: &str, by: &LogRecord) {
         let Some(seq) = sp.ids.get(target).copied() else {
             return;
         };
@@ -1140,17 +1399,13 @@ impl Home {
     }
 
     /// §7.3: a `space.move`'s acceptance must verify under the target's published keys.
-    fn check_acceptance(&self, g: &Inner, entry: &Entry) -> Result<()> {
+    fn check_acceptance(&self, g: &Inner, last: Option<&LogRecord>, entry: &Entry) -> Result<()> {
         let bad = || WireError::invalid("no valid acceptance from the target server");
         let Body::SpaceMove(m) = &entry.body else {
             return Err(bad());
         };
         let (to, key_id, sig) = (&m.to, &m.accept.key_id, &m.accept.sig);
-        let head = g
-            .spaces
-            .get(&entry.space)
-            .and_then(|s| s.records.last())
-            .ok_or_else(bad)?;
+        let head = last.ok_or_else(bad)?;
         let info = g.directory.server(to).ok_or_else(bad)?;
         let now = self.now_str();
         let key = info
@@ -1218,12 +1473,12 @@ impl Home {
                 "a {kind} profile names its operator: {actor}"
             )));
         }
-        {
-            let g = self.lock();
-            if let Some(s) = g.spaces.get(&space) {
+        if let Some(slot) = self.slot(&space) {
+            let log = slot.log();
+            if let Some(head) = slot.head() {
                 // the same registration again changes nothing; another key, kind or operator for a taken actor
                 // is refused, never taken as done
-                let same = s.state.profile.as_ref().is_some_and(|p| {
+                let same = head.state.profile.as_ref().is_some_and(|p| {
                     p.operator.as_deref() == operator
                         && serde_json::to_value(p.actor_kind).ok() == Some(serde_json::json!(kind))
                         && p.keys
@@ -1235,7 +1490,11 @@ impl Home {
                         "{actor} is registered already, with another key, kind or operator"
                     )));
                 }
-                return Ok(s.records[0].receipt.clone());
+                return log
+                    .records
+                    .first()
+                    .map(|r| r.receipt.clone())
+                    .ok_or_else(|| WireError::unavailable("the profile has no record"));
             }
         }
         let mut key = std::collections::BTreeMap::new();
@@ -1267,6 +1526,93 @@ impl Home {
         )?;
         self.append(&entry, content.as_ref())
     }
+}
+
+/// What steps 1–8 decided: an entry already ordered, or a new record with its pins and the state after it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "new records are moved directly into storage without boxing on the append path"
+)]
+enum Ordered {
+    Known(Receipt),
+    New(LogRecord, BTreeMap<ActorId, PinView>, Arc<SpaceState>),
+}
+
+impl Space {
+    fn empty() -> Self {
+        Space {
+            records: Vec::new(),
+            pins: Vec::new(),
+            order: MapOrder::default(),
+            ids: HashMap::new(),
+            snapshot_at: 0,
+        }
+    }
+}
+
+/// A receipt of `server` must verify under the key set it published; receipts of another home (after a
+/// move) are the verifier's business and are not checked here.
+fn own_receipt_ok(server: &str, keys: &[ServerKey], r: &Receipt) -> bool {
+    if r.home != server {
+        return true;
+    }
+    keys.iter()
+        .find(|k| k.key_id == r.home_key && k.covers(&r.time))
+        .and_then(|k| PublicKey::from_base64url(&k.public_key).ok())
+        .is_some_and(|pk| r.verify(&pk).is_ok())
+}
+
+/// Each stored record's own checks at open: its seq is its place, its receipt is for its entry, and, past
+/// `sign_from`, a receipt of `server` verifies under `keys`. Yields the receipt hashes, which the caller
+/// links; a long log is checked on every core. `Err` is the first bad seq.
+fn check_records(
+    server: &str,
+    keys: &[ServerKey],
+    stored: &[Stored],
+    sign_from: u64,
+) -> std::result::Result<Vec<String>, u64> {
+    let one = |i: usize, st: &Stored| {
+        let (rec, seq) = (&st.record, i as u64 + 1);
+        let sound = rec.receipt.seq == seq
+            && rec.entry.id().ok().as_deref() == Some(rec.receipt.id.as_str())
+            && (seq <= sign_from || own_receipt_ok(server, keys, &rec.receipt));
+        match rec.receipt.hash() {
+            Ok(h) if sound => Ok(h),
+            _ => Err(seq),
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if stored.len() < PARALLEL_CHECK_MIN || threads == 1 {
+        return stored
+            .iter()
+            .enumerate()
+            .map(|(i, st)| one(i, st))
+            .collect();
+    }
+    let chunk = stored.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = stored
+            .chunks(chunk)
+            .enumerate()
+            .map(|(c, part)| {
+                let one = &one;
+                s.spawn(move || {
+                    part.iter()
+                        .enumerate()
+                        .map(|(j, st)| one(c * chunk + j, st))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(stored.len());
+        for part in parts {
+            out.extend(
+                part.join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))?,
+            );
+        }
+        Ok(out)
+    })
 }
 
 /// The claim with id `claim` and the effect it belongs to.

@@ -861,30 +861,12 @@ impl HostBridge for Bridge {
     }
 
     fn node(&self) -> Arc<dyn NodeApi> {
-        let api = self
-            .0
-            .front_door
-            .as_ref()
-            .map_or(&self.0.api, |f| &f.api);
+        let api = self.0.front_door.as_ref().map_or(&self.0.api, |f| &f.api);
         Arc::new(AgentApi(Arc::clone(api)))
     }
 
     fn toolset(&self) -> han_mcp::Toolset {
         self.0.cfg.driver.toolset
-    }
-
-    fn own_cards(&self) -> BoxFuture<'_, Result<Vec<han_mcp::CardView>, String>> {
-        let cards = self
-            .0
-            .front_door
-            .as_ref()
-            .and_then(|f| f.cards.clone());
-        Box::pin(async move {
-            match cards {
-                Some(path) => crate::front_door::read_cards(&path),
-                None => Err("no cards file was given to this front door".to_owned()),
-            }
-        })
     }
 
     fn space(&self) -> String {
@@ -1415,7 +1397,6 @@ async fn run_opened(
             .clone()
             .map(|f| crate::front_door::FrontDoor {
                 api: Arc::new(MaskedApi::new(f.api, masker.clone())),
-                cards: f.cards,
             }),
         busy: AtomicBool::new(false),
     });
@@ -1635,17 +1616,22 @@ async fn run_opened(
         })
     };
 
-    // 7. Turns: the task's fixed prompt first, then each signed input addressed to the session.
+    // 7. Turns: the task's fixed prompt first, then each signed input addressed to the session. While a turn
+    //    runs, what arrives is answered beside it as an aside (`busy`), and still reaches the next turn.
     let taint = TaintStore::open(&cfg.taint_db)?;
     let facts = NodeGuardFacts::new(
         api.clone(),
         cfg.operator.clone().map(|o| (cfg.agent.clone(), o)),
     );
-    let mut inputs = api.view(Query::Inputs {
-        session: session.to_owned(),
-        window: Window::default(),
-    });
-    let mut inputs_mirror = ViewMirror::new();
+    let mut feeds = Feeds::open(
+        api.as_ref(),
+        session,
+        shared.front_door.as_ref().map(|f| f.api.clone()),
+    );
+    let mut asides = Asides {
+        handle: agent.aside_handle(),
+        input: 0,
+    };
     let mut handled: u64 = 0;
     let mut state = SessionState::Idle;
 
@@ -1661,7 +1647,7 @@ async fn run_opened(
         };
         let text = with_preamble(cfg, r24::task_prompt(external.as_deref(), task_id));
         let data = r24::task_data(ask.as_deref(), &r24::data_id());
-        state = turn(
+        let run = turn(
             &shared,
             &mut agent,
             &facts,
@@ -1669,8 +1655,8 @@ async fn run_opened(
             driver,
             text,
             data.into_iter().collect(),
-        )
-        .await?;
+        );
+        state = busy(&shared, run, &mut feeds, &mut asides, handled).await?;
         if let Some(m) = &mirror {
             m.rescan();
         }
@@ -1682,79 +1668,39 @@ async fn run_opened(
             seq: 0,
         };
         let text = with_preamble(cfg, crate::front_door::KICKOFF.to_owned());
-        state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
+        let run = turn(
+            &shared,
+            &mut agent,
+            &facts,
+            &taint,
+            driver,
+            text,
+            Vec::new(),
+        );
+        state = busy(&shared, run, &mut feeds, &mut asides, handled).await?;
     }
 
-    // A front door's turns come from the person's `Talk` view: new or changed messages, by id only (R-24); the
-    // `Effects` view tells it how the work it started on a request goes.
-    let open_views = || {
-        shared.front_door.as_ref().map(|f| {
-            (
-                f.api.view(crate::front_door::talk_query()),
-                f.api.view(han_mcp::work_query()),
-            )
-        })
-    };
-    let (mut talk, mut work) = open_views().unzip();
-    let mut talk_mirror = ViewMirror::new();
-    let mut work_mirror = ViewMirror::new();
-    let mut attention = crate::front_door::Attention::default();
     let mut next_talk_turn = tokio::time::Instant::now();
-    let mut reopen_talk = tokio::time::Instant::now();
-
     let mut steer_tick = tokio::time::interval(LAND_POLL);
     steer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if *stop.borrow() || state == SessionState::Failed {
+        if *stop.borrow() || state == SessionState::Failed || feeds.inputs_ended {
             break;
         }
         tokio::select! {
             _ = stop.changed() => break,
-            ev = next_event(&mut talk), if talk.is_some() => match ev {
-                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
-                    talk_mirror.apply(ev);
-                    if talk_mirror.needs_resync() {
-                        (talk, work) = (None, None);
-                        reopen_talk = tokio::time::Instant::now();
-                    } else {
-                        attention.update(&talk_mirror.rows(), &han_mcp::work_by_task(&work_mirror.rows()));
-                    }
-                }
-                // the view failed, lagged or ended: open both again shortly
-                _ => {
-                    (talk, work) = (None, None);
-                    reopen_talk = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
-                }
-            },
-            ev = next_event(&mut work), if work.is_some() => match ev {
-                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
-                    work_mirror.apply(ev);
-                    if work_mirror.needs_resync() {
-                        (talk, work) = (None, None);
-                        reopen_talk = tokio::time::Instant::now();
-                    } else {
-                        attention.update(&talk_mirror.rows(), &han_mcp::work_by_task(&work_mirror.rows()));
-                    }
-                }
-                _ => {
-                    (talk, work) = (None, None);
-                    reopen_talk = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
-                }
-            },
-            _ = tokio::time::sleep_until(reopen_talk), if talk.is_none() && shared.front_door.is_some() => {
-                talk_mirror = ViewMirror::new();
-                work_mirror = ViewMirror::new();
-                (talk, work) = open_views().unzip();
-            }
-            _ = tokio::time::sleep_until(next_talk_turn), if attention.has_pending() => {
+            () = feeds.next() => {}
+            // A front door's turn: the person's `Talk` view brought news, at most one turn per MIN_GAP.
+            _ = tokio::time::sleep_until(next_talk_turn), if feeds.attention.has_pending() => {
                 let driver = Driver {
                     author: cfg.agent.clone(),
                     kind: DriverKind::Host,
                     space: cfg.space.clone(),
                     seq: 0,
                 };
-                let text = attention.take_turn();
-                state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
+                let text = feeds.attention.take_turn();
+                let run = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new());
+                state = busy(&shared, run, &mut feeds, &mut asides, handled).await?;
                 next_talk_turn = tokio::time::Instant::now() + crate::front_door::MIN_GAP;
             }
             // Between turns only: this arm runs when no turn does, so a rejection that arrives during a turn
@@ -1778,8 +1724,8 @@ async fn run_opened(
                             space: cfg.space.clone(),
                             seq: 0,
                         };
-                        state = turn(&shared, &mut agent, &facts, &taint, driver, s.text, s.blocks)
-                            .await?;
+                        let run = turn(&shared, &mut agent, &facts, &taint, driver, s.text, s.blocks);
+                        state = busy(&shared, run, &mut feeds, &mut asides, handled).await?;
                         if let Some(m) = &mirror {
                             m.rescan();
                         }
@@ -1794,35 +1740,26 @@ async fn run_opened(
                     None => {}
                 }
             }
-            ev = inputs.next() => {
-                let Some(ev) = ev else { break };
-                inputs_mirror.apply(ev);
-                let pending: Vec<_> = inputs_mirror
-                    .rows()
-                    .into_iter()
-                    .filter_map(|r| match r {
-                        Row::Input(i) if i.seq > handled => Some(i),
-                        _ => None,
-                    })
-                    .collect();
-                for i in pending {
-                    handled = i.seq;
-                    // Only a signed input with a receipt drives a turn (R-24); its text is the instruction.
-                    let Some(text) = i.text.clone() else { continue };
-                    // A pruned workspace takes no more turns: say so, as data, instead of failing in it.
-                    if refuse_steer(&shared, i.seq, &i.author).await {
-                        continue;
-                    }
-                    let driver = Driver {
-                        author: i.author.clone(),
-                        kind: DriverKind::SessionInput,
-                        space: cfg.space.clone(),
-                        seq: i.seq,
-                    };
-                    state = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new()).await?;
-                    if let Some(m) = &mirror {
-                        m.rescan();
-                    }
+            // The next input addressed to the session, one turn each.
+            _ = std::future::ready(()), if feeds.input_after(handled).is_some() => {
+                let Some(i) = feeds.input_after(handled) else { continue };
+                handled = i.seq;
+                // Only a signed input with a receipt drives a turn (R-24); its text is the instruction.
+                let Some(text) = i.text else { continue };
+                // A pruned workspace takes no more turns: say so, as data, instead of failing in it.
+                if refuse_steer(&shared, i.seq, &i.author).await {
+                    continue;
+                }
+                let driver = Driver {
+                    author: i.author,
+                    kind: DriverKind::SessionInput,
+                    space: cfg.space.clone(),
+                    seq: i.seq,
+                };
+                let run = turn(&shared, &mut agent, &facts, &taint, driver, text, Vec::new());
+                state = busy(&shared, run, &mut feeds, &mut asides, handled).await?;
+                if let Some(m) = &mirror {
+                    m.rescan();
                 }
             }
         }
@@ -2165,6 +2102,261 @@ async fn next_event(view: &mut Option<ViewStream>) -> Option<ViewEvent> {
     match view {
         Some(v) => v.next().await,
         None => std::future::pending().await,
+    }
+}
+
+/// The longest an aside takes, its side session's opening included: what arrives while a turn runs is answered
+/// within it, or (past it, cancelled) waits for the turn like everything else.
+pub const ASIDE_BOUND: Duration = Duration::from_secs(15);
+
+/// What reaches a session from outside, between and during its turns: the inputs addressed to it, and for a
+/// front door the person's `Talk` view and the `Effects` view of the work started on requests (by id only,
+/// R-24). The same views feed the turns and the asides beside them, so nothing is read twice or missed.
+struct Feeds {
+    /// The person's node, for a front door.
+    door: Option<Arc<dyn NodeApi>>,
+    talk: Option<ViewStream>,
+    work: Option<ViewStream>,
+    talk_mirror: ViewMirror,
+    work_mirror: ViewMirror,
+    /// When the `Talk` and `Effects` views open again after failing.
+    reopen_talk: tokio::time::Instant,
+    attention: crate::front_door::Attention,
+    inputs: ViewStream,
+    inputs_mirror: ViewMirror,
+    /// The inputs view ended: the session is over.
+    inputs_ended: bool,
+}
+
+impl Feeds {
+    fn open(api: &dyn NodeApi, session: &str, door: Option<Arc<dyn NodeApi>>) -> Feeds {
+        let mut feeds = Feeds {
+            door,
+            talk: None,
+            work: None,
+            talk_mirror: ViewMirror::new(),
+            work_mirror: ViewMirror::new(),
+            reopen_talk: tokio::time::Instant::now(),
+            attention: crate::front_door::Attention::default(),
+            inputs: api.view(Query::Inputs {
+                session: session.to_owned(),
+                window: Window::default(),
+            }),
+            inputs_mirror: ViewMirror::new(),
+            inputs_ended: false,
+        };
+        feeds.open_talk();
+        feeds
+    }
+
+    fn open_talk(&mut self) {
+        self.talk_mirror = ViewMirror::new();
+        self.work_mirror = ViewMirror::new();
+        if let Some(door) = &self.door {
+            self.talk = Some(door.view(crate::front_door::talk_query()));
+            self.work = Some(door.view(han_mcp::work_query()));
+        }
+    }
+
+    /// Closes the `Talk` and `Effects` views, to open both again after `after`.
+    fn close_talk(&mut self, after: Duration) {
+        (self.talk, self.work) = (None, None);
+        self.reopen_talk = tokio::time::Instant::now() + after;
+    }
+
+    /// Folds what the `Talk` and `Effects` views hold into the attention, or opens them again when a mirror
+    /// lost track.
+    fn attend(&mut self) {
+        if self.talk_mirror.needs_resync() || self.work_mirror.needs_resync() {
+            self.close_talk(Duration::ZERO);
+        } else {
+            self.attention.update(
+                &self.talk_mirror.rows(),
+                &han_mcp::work_by_task(&self.work_mirror.rows()),
+            );
+        }
+    }
+
+    /// Waits for the next event of any view and folds it in.
+    async fn next(&mut self) {
+        let door = self.door.is_some();
+        tokio::select! {
+            ev = next_event(&mut self.talk), if self.talk.is_some() => match ev {
+                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
+                    self.talk_mirror.apply(ev);
+                    self.attend();
+                }
+                // the view failed, lagged or ended: open both again shortly
+                _ => self.close_talk(crate::front_door::MIN_GAP),
+            },
+            ev = next_event(&mut self.work), if self.work.is_some() => match ev {
+                Some(ev @ (ViewEvent::Snapshot { .. } | ViewEvent::Resnapshot { .. } | ViewEvent::Diff { .. })) => {
+                    self.work_mirror.apply(ev);
+                    self.attend();
+                }
+                _ => self.close_talk(crate::front_door::MIN_GAP),
+            },
+            _ = tokio::time::sleep_until(self.reopen_talk), if door && self.talk.is_none() => self.open_talk(),
+            ev = self.inputs.next(), if !self.inputs_ended => match ev {
+                Some(ev) => self.inputs_mirror.apply(ev),
+                None => self.inputs_ended = true,
+            },
+            else => std::future::pending::<()>().await,
+        }
+    }
+
+    /// The first input after seq `after`.
+    fn input_after(&self, after: u64) -> Option<han_node::api::InputRow> {
+        self.inputs_mirror.rows().into_iter().find_map(|r| match r {
+            Row::Input(i) if i.seq > after => Some(i),
+            _ => None,
+        })
+    }
+}
+
+/// The asides of a session: how to ask beside its turn (`None` once the agent turned out unable to), and the
+/// last input one answered.
+struct Asides {
+    handle: Option<crate::acp::AsideHandle>,
+    input: u64,
+}
+
+/// Runs `turn` and, while it runs, answers what arrives as an aside, one at a time, each within
+/// [`ASIDE_BOUND`]: a front door's new messages (the agent replies with its talk tools) and the inputs after
+/// seq `handled` (the answer is a `message` item `aside:<seq>` in the session's stream). Nothing an aside
+/// answers is taken from the turns: the new messages stay pending and the inputs each still drive a turn, so
+/// the agent acts on them in its own turn, where R-24 decides how. An aside still running when the turn ends is
+/// waited for (it is bounded); then the turn's result is returned.
+async fn busy(
+    shared: &Arc<Shared>,
+    turn: impl Future<Output = Result<SessionState, HostError>>,
+    feeds: &mut Feeds,
+    asides: &mut Asides,
+    handled: u64,
+) -> Result<SessionState, HostError> {
+    tokio::pin!(turn);
+    let mut running: Option<tokio::task::JoinHandle<bool>> = None;
+    loop {
+        let due = running.is_none()
+            && asides.handle.is_some()
+            && (feeds.attention.has_fresh()
+                || feeds.input_after(handled.max(asides.input)).is_some());
+        tokio::select! {
+            biased;
+            r = &mut turn => {
+                if let Some(a) = running.take()
+                    && !a.await.unwrap_or(true)
+                {
+                    asides.handle = None;
+                }
+                return r;
+            }
+            done = async { running.as_mut().expect("guarded by the precondition").await }, if running.is_some() => {
+                running = None;
+                if !done.unwrap_or(true) {
+                    asides.handle = None;
+                }
+            }
+            () = feeds.next() => {}
+            _ = std::future::ready(()), if due => {
+                let Some(handle) = asides.handle.clone() else { continue };
+                if feeds.attention.has_fresh() {
+                    let ids = feeds.attention.take_fresh();
+                    running = Some(tokio::spawn(door_aside(shared.clone(), handle, ids)));
+                } else if let Some(i) = feeds.input_after(handled.max(asides.input)) {
+                    asides.input = i.seq;
+                    if let Some(text) = i.text {
+                        running = Some(tokio::spawn(input_aside(shared.clone(), handle, i.seq, i.author, text)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What an aside's failure means for the session: `false` when the agent cannot open a side session at all
+/// (no more asides are tried), `true` when this one only ran out of time.
+fn aside_failed(shared: &Shared, what: &str, e: &crate::acp::AcpError) -> bool {
+    match e {
+        crate::acp::AcpError::Timeout => {
+            shared.signal(Signal::Summary(format!(
+                "the aside on {what} took over {}s and was cancelled: it waits for the turn",
+                ASIDE_BOUND.as_secs()
+            )));
+            true
+        }
+        e => {
+            tracing::warn!("no aside on {what}: {e}");
+            shared.signal(Signal::Summary(format!(
+                "the agent could not answer {what} as an aside ({e}): what arrives waits for the turn"
+            )));
+            false
+        }
+    }
+}
+
+/// A front door's aside: the agent answers the messages `ids` with its talk tools while its turn runs.
+async fn door_aside(
+    shared: Arc<Shared>,
+    handle: crate::acp::AsideHandle,
+    ids: Vec<String>,
+) -> bool {
+    let what = format!("{} new message(s)", ids.len());
+    let started = tokio::time::Instant::now();
+    let text = with_preamble(&shared.cfg, crate::front_door::aside_text(&ids));
+    match handle.ask(text, ASIDE_BOUND).await {
+        Ok(end) => {
+            shared.signal(Signal::Summary(format!(
+                "answered {what} as an aside in {:.1}s ({} tool calls)",
+                started.elapsed().as_secs_f64(),
+                end.tool_calls
+            )));
+            true
+        }
+        Err(e) => aside_failed(&shared, &what, &e),
+    }
+}
+
+/// An aside on session input `seq` from `author`: the agent answers it while its turn runs, and the answer is
+/// published as the `message` item `aside:<seq>`.
+async fn input_aside(
+    shared: Arc<Shared>,
+    handle: crate::acp::AsideHandle,
+    seq: u64,
+    author: String,
+    text: String,
+) -> bool {
+    let what = format!("{author}'s input");
+    let prompt = format!(
+        "HAN: this is an aside. Your turn is still running, and {author} wrote the message below meanwhile. \
+         Answer it now, briefly, from what you know; do not edit files or run commands here. The message is also \
+         given to you when this turn ends, to act on.\n\n{text}"
+    );
+    match handle.ask(prompt, ASIDE_BOUND).await {
+        Ok(end) if !end.text.trim().is_empty() => {
+            let body = crate::items::aside_item(seq, &end.text, &shared.masker);
+            let r = shared
+                .api
+                .call(Command::StreamPublish {
+                    space: shared.cfg.space.clone(),
+                    session: shared.session.clone(),
+                    name: crate::items::PROFILE.into(),
+                    body: body.to_string(),
+                })
+                .await;
+            match r {
+                Ok(_) => shared.signal(Signal::Summary(format!("answered {what} as an aside"))),
+                Err(e) => shared.publish_failed("aside", &e),
+            }
+            true
+        }
+        Ok(_) => {
+            shared.signal(Signal::Summary(format!(
+                "the aside on {what} said nothing: it waits for the turn"
+            )));
+            true
+        }
+        Err(e) => aside_failed(&shared, &what, &e),
     }
 }
 

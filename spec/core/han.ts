@@ -97,8 +97,11 @@ export interface Bodies {
  *  challenge = sha256("han-presence-v1\n" ‖ JCS(entry minus sig, with body.presence replaced by { keyId })).
  *  Each byte string is canonical base64url: authenticatorData 37–1024 bytes (rpIdHash = sha256(rpId), flags UP and UV set),
  *  clientDataJSON 1–1024 bytes beginning `{"type":"webauthn.get","challenge":"<base64url(challenge)>"`, signature strict DER,
- *  low-S ECDSA P-256/SHA-256 over authenticatorData ‖ sha256(clientDataJSON), at most 72 bytes. */
-export interface Presence { keyId: KeyId; authenticatorData: string; clientDataJSON: string; signature: string }
+ *  low-S ECDSA P-256/SHA-256 over authenticatorData ‖ sha256(clientDataJSON), at most 72 bytes.
+ *  G4 (DECISIONS-g4), a grouped approval: `batch` lists the own challenges (as above, base64url of 32 bytes) of the 2–32 entries
+ *  one assertion signs, strictly ascending; it must hold this entry's, and the assertion is then over
+ *  sha256("han-presence-batch-v1\n" ‖ JCS(batch)). */
+export interface Presence { keyId: KeyId; authenticatorData: string; clientDataJSON: string; signature: string; batch?: string[] }
 /** A profile key as a view or a profile state holds it: an Ed25519 key, or a passkey (alg, credentialId, rpId; P-18). */
 export interface ProfileKey { publicKey: string; status: "valid" | "revoked"; alg?: "webauthn-es256"; credentialId?: string; rpId?: ServerName }
 
@@ -314,7 +317,7 @@ export type ReadItem =
 export interface Calls {
   /** Read-only current Policy decision for the authenticated actor's next claim. No reservation or receipt. */
   effectReady: { args: { space: SpaceId; proposal: EntryId; instance: KeyId }; ok: null };
-  hello: { args: { who: ActorId; keyId: KeyId; proof: Sig; version: 1; knownHeads?: Receipt[] };
+  hello: { args: { who: ActorId; keyId: KeyId; proof: Sig; version: number /* G-08, G5: the highest version both the Challenge's `versions` and the client list; 1 here */; knownHeads?: Receipt[] };
            ok: { limits: Limits; durability: Durability; time: Time; knownHeads: Receipt[] } };
   append: { args: { entry: Entry; content?: Json }; ok: Receipt };
   read: { args: { space: SpaceId; after: Seq; follow?: boolean;

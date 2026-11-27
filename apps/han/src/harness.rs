@@ -249,14 +249,19 @@ fn npm(node: &Path, dir: &Path, args: &[&str]) -> Res<()> {
     }
 }
 
-/// Installs `harness` and records it. `dir` is where the adapter goes (default `<data>/harness/<name>`).
+/// Installs `harness` and records it. `dir` is where the adapter goes (default `<data>/harness/<name>`);
+/// `pi_command`, when given, is recorded as the pi executable the driver's pi-acp starts.
 pub fn setup(
     data: &Path,
     harness: &str,
     dir: Option<&Path>,
     node: Option<&Path>,
+    pi_command: Option<&str>,
 ) -> Res<HarnessInstall> {
-    let driver = driver(data, harness)?;
+    let mut driver = driver(data, harness)?;
+    if let Some(c) = pi_command {
+        driver.pi_command = Some(c.to_owned());
+    }
     let name = driver.name.as_str();
     if !han_registry::agents::valid_harness_name(name) {
         return Err("driver name must be a portable harness name, not a path".into());
