@@ -1,0 +1,26 @@
+{
+  "name": "@han/node-client",
+  "version": "0.1.0",
+  "description": "A client of the HAN node API (JSON-RPC 2.0 over the node's named pipe or Unix socket)",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./testing": {
+      "types": "./src/testing.d.ts",
+      "default": "./src/testing.js"
+    }
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test"
+  }
+}
