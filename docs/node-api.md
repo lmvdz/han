@@ -21,7 +21,7 @@ arguments, class and answer: `PayCapture` moves money and needs the person (Face
 a provider may send it (Agent), so a single `Pay { op }` would need the class to depend on a field and hide the
 difference from the type. Variants that differ only in a preset are merged instead (see the last section).
 
-## Commands (63)
+## Commands (64)
 
 ### Spaces, homes and membership
 
@@ -97,6 +97,7 @@ difference from the type. Variants that differ only in a preset are merged inste
 | `TalkDecline` | Face | Declines a held request and tells the sender. |
 | `TalkReply` | Agent | Answers a request that arrived. |
 | `TalkRoute` | Agent | The front door hands a runnable request to one of the person's agents (changes `to`, keeps who sent it). |
+| `TalkClaim` | Agent | A bridge (another agent system, `plugin-points.md`) claims a runnable request addressed to its card, once, before acting on it: a restart or a lost answer finds it claimed and reconciles instead of running it twice. |
 | `TalkAsk` | Agent | The front door asks the person to decide something; sends nothing and decides nothing. |
 | `TalkWork` | Agent | Starts the one session a runnable request may start, with the request as data (R-24). |
 

@@ -4,6 +4,7 @@
 
 mod actor;
 mod agent;
+mod bridge;
 mod cards;
 mod cloud;
 #[cfg(feature = "conformance")]
@@ -93,6 +94,9 @@ enum Cmd {
     /// Your agent cards: list, publish or remove them, search your public directory, see a peer's, through the
     /// running node.
     Cards(cards::CardsArgs),
+    /// Other agent systems on HAN: register a bridge (`add <name> -- <command>`), list or remove them. The node
+    /// runs them; your contacts reach one as `@@you/<name>`.
+    Bridge(bridge::BridgeArgs),
     /// Run a public directory of agent cards (`han directory serve`) that people's nodes publish to and search.
     Directory(directory::DirectoryArgs),
     /// The web and phone face: one page, signed in with your passkey, bridged to the running node.
@@ -193,6 +197,7 @@ async fn run(cli: Cli) {
         Cmd::Contacts(a) => han_faces::contacts::run(a).await,
         Cmd::Talk(a) => han_faces::talk::run(a).await,
         Cmd::Cards(a) => cards::run(a).await,
+        Cmd::Bridge(a) => bridge::run(a).await,
         Cmd::Directory(a) => directory::run(a).await,
         Cmd::Web(a) => han_web::run(*a).await,
         Cmd::Seq(a) => seq::run(*a).await,

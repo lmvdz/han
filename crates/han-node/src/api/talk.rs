@@ -166,6 +166,9 @@ pub struct TalkRow {
     pub task: Option<String>,
     /// A session was started on it (`TalkWork`): it starts no other.
     pub started: bool,
+    /// A bridge claimed it (`TalkClaim`): it is in hand, and no other claim takes it.
+    #[serde(default)]
+    pub claimed: bool,
 }
 
 /// How many messages the `Talk` view let go because it was full (the oldest go first). The row has the empty

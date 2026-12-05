@@ -431,10 +431,17 @@ async fn serve_node(args: NodeOpts) -> Result<(), Box<dyn std::error::Error>> {
         &args.data,
         &format!("the node serves {}", server.endpoint()),
     );
+    // the bridges registered with `han bridge add`, on the host endpoint
+    let bridges = crate::bridge::supervise(
+        args.data.clone(),
+        role_endpoint(&endpoint, ConnectionClass::Host),
+    );
     println!("actor {}", node.actor());
     println!("node {}", transport.node_id());
     println!("endpoint {}", server.endpoint());
-    crate::shutdown::requested().await?;
+    let requested = crate::shutdown::requested().await;
+    bridges.stop().await;
+    requested?;
     node.shutdown();
     drop(server);
     transport.shutdown().await;

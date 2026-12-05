@@ -622,6 +622,15 @@ pub enum Command {
         /// The agent's card name: `[A-Za-z0-9_.-]`, 1 to 64 bytes.
         agent: String,
     },
+    /// A bridge (another agent system working for the person, `docs/plugin-points.md`) claims a request addressed
+    /// to its card before acting on it. Only a request for an agent that may run (`runnable`) is claimed, and only
+    /// once: a second claim (a restarted bridge, another device, a claim whose answer was lost) is refused as
+    /// `conflict`, so the bridge finds the row `claimed` and reconciles instead of running it twice. A request
+    /// that is held, declined, for the front door or not a request at all is `invalid`.
+    TalkClaim {
+        /// The request's id.
+        id: String,
+    },
     /// The person's front door asks the person to decide something (accept a held request, approve spending or
     /// an effect): a row of state `ask` in the `Talk` view, the person's conversation. It sends nothing to
     /// anyone and decides nothing: the person answers with their own commands (`TalkAccept`, an approval).
@@ -861,6 +870,8 @@ impl Command {
             // the person's front door: hands a runnable request to one of the person's agents, asks the person,
             // and starts work only on what the person (or the sender's level) let run
             | Command::TalkRoute { .. }
+            // a bridge takes a runnable request addressed to its card, once
+            | Command::TalkClaim { .. }
             | Command::TalkAsk { .. }
             | Command::TalkWork { .. }
             // a provider checks the hold it is paid by and gives it up when it cannot deliver
@@ -946,6 +957,7 @@ impl Command {
             | Command::TalkDecline { .. }
             | Command::TalkReply { .. }
             | Command::TalkRoute { .. }
+            | Command::TalkClaim { .. }
             | Command::TalkAsk { .. }
             | Command::TalkWork { .. }
             | Command::PayHold { .. }

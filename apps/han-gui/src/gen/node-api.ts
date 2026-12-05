@@ -732,7 +732,11 @@ id: string,
 /**
  * The agent's card name: `[A-Za-z0-9_.-]`, 1 to 64 bytes.
  */
-agent: string, } | { "type": "talk_ask", 
+agent: string, } | { "type": "talk_claim", 
+/**
+ * The request's id.
+ */
+id: string, } | { "type": "talk_ask", 
 /**
  * The message it is about, when there is one (a held request, a quote).
  */
@@ -3224,7 +3228,11 @@ task?: string,
 /**
  * A session was started on it (`TalkWork`): it starts no other.
  */
-started: boolean, };
+started: boolean, 
+/**
+ * A bridge claimed it (`TalkClaim`): it is in hand, and no other claim takes it.
+ */
+claimed: boolean, };
 
 export type TalkDroppedRow = { 
 /**

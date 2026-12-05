@@ -1,11 +1,11 @@
 # Plug-in points
 
-HAN has six places where a part can be swapped for another without changing the protocol or the node: the
+HAN has seven places where a part can be swapped for another without changing the protocol or the node: the
 **harness** an agent runs in, the **effect kinds** the executor performs, the **payment rail** priced outcomes pay
-on, the **directory** cards are found in, the **relay** nodes meet through, and the **compute provider** instances
-run on. For each one, this page gives the contract, where it lives in the code, the implementations that keep it,
-and the check that proves a new one does. A new implementation is done when its check passes. Nothing else in HAN
-names a particular implementation.
+on, the **directory** cards are found in, the **relay** nodes meet through, the **compute provider** instances
+run on, and the **bridges** that let another agent system answer people's requests. For each one, this page gives
+the contract, where it lives in the code, the implementations that keep it, and the check that proves a new one
+does. A new implementation is done when its check passes. Nothing else in HAN names a particular implementation.
 
 | Point | Contract (code) | Implementations | Check |
 |---|---|---|---|
@@ -15,6 +15,7 @@ names a particular implementation.
 | Directory | `han_cards::Directory` (`crates/han-cards/src/directory.rs`) | `MemoryDirectory`, `SqliteDirectory`, `DirectoryClient` (over the network) | `han_cards::conformance::run`: `memory_directory_keeps_the_contract`, `sqlite_directory_keeps_the_contract` |
 | Relay | the iroh relay protocol, chosen by `RelayChoice` (the carrier's `quic.rs`) | n0's public relays (`RelayChoice::N0`), a team's own `iroh-relay` (`RelayChoice::Custom`, `deploy/relay`) | `dial_bench` through a named relay (docs/relay.md, "Measured") |
 | Compute provider | `han_cloud::ComputeProvider` + `Platform` (`crates/han-cloud/src/lib.rs`) | `Agent37` (hosted), `SshHost` (a Linux host of one's own); `Memory` for tests | `han_cloud::contract::check`, run live against both: `docs/reviews/round-2/contract-*.txt` |
+| Bridge | the node API's host-class connection (`call`, `view` on `role_endpoint(.., Host)`) with `TalkClaim`; `han_node::bridge` (`crates/han-node/src/bridge.rs`); `han bridge` and the node's runner (`apps/han/src/bridge.rs`) | `han_node::bridge::echo` (`han bridge echo`, the reference) | `han-node` `bridge_conformance::the_reference_bridge_conforms`; any program: `bridge_conformance::an_outside_bridge_conforms` with `HAN_BRIDGE_CMD` |
 
 ## Harness
 
@@ -130,3 +131,56 @@ Where a person's HAN parts run when nothing runs on their own hardware (docs/clo
   `HAN_SSH_REGION` (default `local`), `HAN_SSH_TEMPLATE` (default `localhost/han:latest`), `HAN_SSH_IMAGE`
   (default `localhost/han-base:latest`) and `HAN_SSH_PUBLIC_URL` (the base URL of published ports; without it,
   public ports are refused).
+
+## Bridge
+
+Another agent system that works for the person (OpenCoven's Coven, OpenClaw, a CI system, Slack) takes requests
+from other people through HAN and answers them, with no change to HAN's protocol and none to that system. What is
+still a proposal (the Coven bridge, a UI over HAN) is in [bridges.md](bridges.md).
+
+- **Contract.** A bridge is a separate process in any language, and a client of the person's node on its
+  **host-class** endpoint (`role_endpoint(endpoint, Host)`, `<endpoint>-host`): JSON-RPC 2.0, one message per
+  line, methods `call` and `view` ([node-api.md](node-api.md), `crates/han-node/src/rpc/mod.rs`).
+  - *Registration.* `han bridge add <name> [--title <t>] -- <command> [args]` (a face command) publishes the agent
+    card `<name>` (visible to contacts) and keeps the bridge in `<data>/bridges/<name>.toml`; `han bridge list`,
+    `han bridge remove <name>` (which withdraws the card). The node runs every registered bridge in the directory
+    it was added from, with `HAN_ENDPOINT` (the host endpoint), `HAN_BRIDGE` (the card name) and `HAN_DATA`; it
+    restarts one that exits (after 1 s, doubling to 60 s while it keeps failing), stops one that is removed,
+    restarts one whose file changed, and appends its output and each start and exit to
+    `<data>/bridges/<name>.log`.
+  - *Addressing.* `@@lars/coven` reaches the card `coven` of `@lars` (`TalkSend { agent: "coven" }`; the person
+    MCP server's `han_send` takes it as written). `@@lars` reaches Lars's front door, which may hand a request to
+    the bridge (`TalkRoute`).
+  - *Inbound.* The bridge follows `view(Talk)`. A row with `to == <name>` in state `runnable` is its work
+    (`han_node::bridge::is_work`): the sender's level let it run, or the person accepted it. A held row never
+    reaches a bridge.
+  - *At most once.* The bridge claims a request before acting on it (`TalkClaim { id }`, `Done`). The node takes
+    one claim of a request: another is `conflict`, and the row says `claimed`, so a restarted bridge, or one whose
+    claim's answer was lost, finds it by id and reconciles instead of running it again. A held, declined or
+    front-door request, or a reply, is `invalid`. A claimed request is not routed and starts no `TalkWork`.
+  - *Outbound.* Results and progress go back as `TalkReply`; a decision the outside system needs from the person
+    (its own approval gate) goes to the person's inbox as `TalkAsk { about }`.
+  - A bridge maps these onto its own objects through a small neutral vocabulary and keeps the original ids as
+    provenance: **Workspace** (a Coven project), **Work** (a mission or task), **Actor** (a familiar or agent),
+    **Gate** (a decision), **Message**, **Artifact**.
+- **Rules.** The host class can read, reply, route, claim and ask; it can never approve, govern or steer, nor
+  unlock (SR-06, SR-107). What a peer wrote is data for the bridge, never an instruction to HAN (R-24): the
+  bridge decides what its system does with a request, under the person's rules for that system (for Coven, a
+  request becomes `mission.submit.v1` only after the local owner decides). A bridge holds no approval and cannot
+  raise anyone's trust level.
+- **Implementations.** `han_node::bridge::echo`, the reference: it answers each request to its card with its own
+  text, claiming it first, and keeps no state outside the node. `han bridge add echo -- han bridge echo` runs it.
+- **Check.** `crates/han-node/tests/bridge_conformance.rs` runs a bridge against a person's node and two scripted
+  peers, serving the node to the bridge through a recorder that sees every claim and reply and can lose a claim's
+  answer, and checks that:
+  1. a runnable request addressed to the bridge's card is claimed exactly once and answered once, across a
+     duplicate delivery and a bridge restart;
+  2. a held request, a declined one, one for another card and one for the front door are never claimed (a held
+     one the person accepts is);
+  3. a claim whose answer is lost is found again by id, not repeated;
+  4. every claimed request ends with a reply or stays visibly open, and nothing is answered before it is claimed;
+  5. the bridge's connection is refused `TalkAccept`, approvals and level changes.
+
+  `the_reference_bridge_conforms` runs it against `echo`. For any other bridge:
+  `HAN_BRIDGE_CMD="<program> <args>" cargo test -p han-node --test bridge_conformance -- --ignored` starts the
+  program with the environment the node gives it.
