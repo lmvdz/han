@@ -343,7 +343,11 @@ impl Rig {
                     gate: Arc::new(NeedsApproval),
                     config: Arc::new(self.config.clone()),
                     vcs: self.vcs.clone(),
-                    github: self.minter.clone(),
+                    github: self.minter.clone().map(github_access),
+                    credentials: self
+                        .minter
+                        .clone()
+                        .map(|m| github_access(m).credentials().clone()),
                     state_dir: self.state.clone(),
                     stall_bound: Duration::from_secs(10),
                 },
@@ -1208,6 +1212,7 @@ async fn an_unfinished_claim_without_its_instruction_could_not_be_looked_up() {
         vcs: rig.vcs.clone(),
         scratch: rig.w.root.join("scratch"),
         github: None,
+        credentials: None,
         args_blob: None,
         lane: None,
     };
@@ -2153,7 +2158,11 @@ async fn the_lane_opens_a_pull_request_and_reads_github_checks() {
     let p = rig.node.propose(&plan);
     rig.node.approve(&p);
     let (exec, _) = rig.boot();
-    let lane = Lane::new(exec, Arc::new(GithubChecks::new(minter)), rig.wall.clone());
+    let lane = Lane::new(
+        exec,
+        Arc::new(GithubChecks::new(github_access(minter))),
+        rig.wall.clone(),
+    );
 
     // `quick` has not appeared yet: the commit is pushed, the pull request opened, nothing is claimed.
     lane.pass().await.unwrap();
@@ -2283,7 +2292,11 @@ async fn a_try_opens_a_draft_pull_request_for_ci_and_closes_it_and_deletes_the_b
     let p = rig.node.propose(&plan);
     rig.node.set_proposer_suffices(&p, true);
     let (exec, _) = rig.boot();
-    let lane = Lane::new(exec, Arc::new(GithubChecks::new(minter)), rig.wall.clone());
+    let lane = Lane::new(
+        exec,
+        Arc::new(GithubChecks::new(github_access(minter))),
+        rig.wall.clone(),
+    );
     let tip = rig.w.tip();
 
     // The repo's CI runs on pull requests, so the try gets a draft one from han/try/<id>.

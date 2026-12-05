@@ -47,8 +47,13 @@ impl OpenPr {
             .github
             .clone()
             .ok_or("the repository is not on GitHub")?;
-        let minter = ctx.github.as_ref().ok_or("no GitHub App is configured")?;
-        let octo = minter.client(&gh, &[("pull_requests", "write")]).await?;
+        let github = ctx
+            .github
+            .as_ref()
+            .ok_or("no GitHub credential is configured")?;
+        let octo = github
+            .client(&gh, &[("pull_requests", "write")], &format!("open_pr {gh}"))
+            .await?;
         Ok((octo, gh))
     }
 
@@ -75,7 +80,7 @@ async fn find_pr(octo: &octocrab::Octocrab, gh: &str, head: &str) -> Result<Foun
 /// `head` already updated it), else a new one. Returns what it found or opened, as `pull request #N URL`.
 /// The landing lane calls this for the branch it pushes the commit under test to; `draft` for a check-only try's.
 pub(crate) async fn ensure_pr(
-    minter: &crate::github::GithubMinter,
+    github: &crate::github::GithubAccess,
     gh: &str,
     head: &str,
     base: &str,
@@ -83,7 +88,13 @@ pub(crate) async fn ensure_pr(
     body: &str,
     draft: bool,
 ) -> Result<String, String> {
-    let octo = minter.client(gh, &[("pull_requests", "write")]).await?;
+    let octo = github
+        .client(
+            gh,
+            &[("pull_requests", "write")],
+            &format!("lane pull request {gh}"),
+        )
+        .await?;
     if let Found::Open(d) = find_pr(&octo, gh, head).await? {
         return Ok(d);
     }
@@ -103,11 +114,17 @@ pub(crate) async fn ensure_pr(
 
 /// Closes pull request `number` on `gh` (`owner/name`); one that is closed already is closed.
 pub(crate) async fn close_pr(
-    minter: &crate::github::GithubMinter,
+    github: &crate::github::GithubAccess,
     gh: &str,
     number: u64,
 ) -> Result<(), String> {
-    let octo = minter.client(gh, &[("pull_requests", "write")]).await?;
+    let octo = github
+        .client(
+            gh,
+            &[("pull_requests", "write")],
+            &format!("lane close {gh}#{number}"),
+        )
+        .await?;
     let req = json!({"state": "closed"});
     let _: Value = octo
         .patch(format!("/repos/{gh}/pulls/{number}"), Some(&req))

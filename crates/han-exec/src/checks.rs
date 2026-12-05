@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::RepoTarget;
-use crate::github::GithubMinter;
+use crate::github::GithubAccess;
 
 pub mod warm;
 
@@ -224,7 +224,7 @@ pub trait Checks: Send + Sync + 'static {
 /// GitHub Actions (and any other app that reports check runs or commit statuses) on the repository's GitHub
 /// side.
 pub struct GithubChecks {
-    minter: Arc<GithubMinter>,
+    minter: Arc<GithubAccess>,
     /// The re-runs asked for, by `(repository, commit)`: until `poll` sees the new attempt of a run, the old
     /// attempt's conclusion is not the answer.
     asked: Mutex<HashMap<(String, String), Vec<Asked>>>,
@@ -240,8 +240,8 @@ struct Asked {
 }
 
 impl GithubChecks {
-    /// A backend that reads with the App's installation tokens.
-    pub fn new(minter: Arc<GithubMinter>) -> GithubChecks {
+    /// A backend that reads with the tokens of the executor's credential source.
+    pub fn new(minter: Arc<GithubAccess>) -> GithubChecks {
         GithubChecks {
             minter,
             asked: Mutex::new(HashMap::new()),
@@ -377,7 +377,7 @@ impl GithubChecks {
                     if actions.is_none() {
                         actions = Some(
                             self.minter
-                                .client(gh, &[("actions", "read")])
+                                .client(gh, &[("actions", "read")], &format!("checks read {gh}"))
                                 .await
                                 .map_err(CheckError)?,
                         );
@@ -452,7 +452,11 @@ impl Checks for GithubChecks {
         let (octo, (mut runs, seen_new)) = if self.minter.is_fixed() {
             let octo = self
                 .minter
-                .client(gh, &[("checks", "read"), ("statuses", "read")])
+                .client(
+                    gh,
+                    &[("checks", "read"), ("statuses", "read")],
+                    &format!("checks read {gh}"),
+                )
                 .await
                 .map_err(CheckError)?;
             let found = self.check_runs(&octo, gh, sha, &asked).await?;
@@ -460,7 +464,11 @@ impl Checks for GithubChecks {
         } else {
             let octo = self
                 .minter
-                .client(gh, &[("actions", "read"), ("statuses", "read")])
+                .client(
+                    gh,
+                    &[("actions", "read"), ("statuses", "read")],
+                    &format!("checks read {gh}"),
+                )
                 .await
                 .map_err(CheckError)?;
             let found = Self::job_runs(&octo, gh, sha, &asked).await?;
@@ -524,7 +532,11 @@ impl Checks for GithubChecks {
         let octo = if self.minter.is_fixed() {
             let octo = self
                 .minter
-                .client(gh, &[("checks", "read"), ("actions", "write")])
+                .client(
+                    gh,
+                    &[("checks", "read"), ("actions", "write")],
+                    &format!("checks rerun {gh}"),
+                )
                 .await
                 .map_err(CheckError)?;
             let list: Value = octo
@@ -548,7 +560,7 @@ impl Checks for GithubChecks {
         } else {
             let octo = self
                 .minter
-                .client(gh, &[("actions", "write")])
+                .client(gh, &[("actions", "write")], &format!("checks rerun {gh}"))
                 .await
                 .map_err(CheckError)?;
             for (run, job) in actions_jobs(&octo, gh, sha).await? {

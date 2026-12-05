@@ -265,6 +265,7 @@ fn exec_config(origin: &Path) -> ExecConfig {
     ExecConfig {
         repos: vec![repo],
         http_hosts: Vec::new(),
+        http_credentials: Vec::new(),
         branch_prefixes: vec!["han/".into()],
         github: None,
         test_allow_private_http: false,

@@ -264,7 +264,12 @@ async fn a_token_is_used_again_until_five_minutes_before_it_expires() {
 
     assert_eq!(m.token("o/r", &[]).await.unwrap().expose(), "ghs_one");
     assert_eq!(
-        m.cached_token("o/r", han_exec::queues::QUEUE_PERMISSIONS)
+        github_access(m.clone())
+            .cached_token(
+                "o/r",
+                han_exec::queues::QUEUE_PERMISSIONS,
+                "merge queue o/r"
+            )
             .await
             .unwrap()
             .expose(),

@@ -62,8 +62,8 @@ pub(crate) fn check_branch(branch: &str, prefixes: &[String]) -> Result<(), Plan
     Ok(())
 }
 
-/// The write credential for the plan's repository: an installation token scoped to it with `contents: write`
-/// (SR-67), or none for a repository that isn't on GitHub.
+/// The write credential for the plan's repository: a token scoped to it with `contents: write` (SR-67) from the
+/// executor's credential source, or none for a repository that isn't on GitHub.
 pub(crate) async fn write_auth(
     plan: &serde_json::Value,
     ctx: &ActionCtx,
@@ -75,8 +75,18 @@ pub(crate) async fn write_auth(
     let Some(gh) = &repo.github else {
         return Ok(None);
     };
-    let minter = ctx.github.as_ref().ok_or("no GitHub App is configured")?;
-    let token = minter.token(gh, &[("contents", "write")]).await?;
+    let github = ctx
+        .github
+        .as_ref()
+        .ok_or("no GitHub credential is configured")?;
+    let purpose = format!(
+        "{} {}",
+        plan.get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("push"),
+        repo.name
+    );
+    let token = github.token(gh, &[("contents", "write")], &purpose).await?;
     Ok(Some(han_vcs::RemoteAuth::new(
         "x-access-token",
         token.expose(),
