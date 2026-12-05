@@ -251,6 +251,38 @@ async fn an_at_at_message_reaches_the_other_person_and_their_reply_comes_back() 
     assert!(back.contains("Looks good, approved."), "{back}");
     // Lars subscribed to nothing: he hears the log line, never an update
     assert_eq!(l.heard.updated(INBOX_URI), 0);
+
+    // @@bob/coder reaches Bob's agent `coder`; Bob's inbox says whom it is for
+    let task = "Please run the parser fuzz suite on branch fix/parser and report crashes.";
+    let sent = ok(&l, "han_send", json!({"to": "@@bob/coder", "text": task})).await;
+    let agent_id = sent
+        .strip_prefix("sent to @@bob/coder (id ")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("unexpected: {sent}"))
+        .to_owned();
+    let mut inbox = String::new();
+    for _ in 0..100 {
+        inbox = ok(&b, "han_inbox", json!({"all": true})).await;
+        if inbox.contains(&agent_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        inbox.contains(&format!(
+            "[{agent_id}] @@lars to @@me/coder (runnable, trusted) at "
+        )),
+        "{inbox}"
+    );
+    assert!(inbox.contains(task), "{inbox}");
+    // the message to the person names no agent
+    assert!(
+        inbox.contains(&format!("[{id}] @@lars (runnable, trusted) at ")),
+        "{inbox}"
+    );
+    let r = tool(&l, "han_send", json!({"to": "@@bob/no way", "text": "hi"})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("no agent name"), "{}", text(&r));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

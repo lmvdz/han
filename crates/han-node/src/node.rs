@@ -2510,6 +2510,7 @@ impl<T: Transport> Node<T> {
             | Command::TalkDecline { .. }
             | Command::TalkReply { .. }
             | Command::TalkRoute { .. }
+            | Command::TalkClaim { .. }
             | Command::TalkAsk { .. }) => inner.talk_execute(cmd).await,
             Command::TalkWork {
                 id,

@@ -2,9 +2,10 @@
 //!
 //! The crate has two halves:
 //!
-//! * [`api`] and [`rpc`] (always built): `call(Command)` and `view(Query)` as serde enums, the
-//!   [`NodeApi`] trait, and the local JSON-RPC client. A face (TUI, GUI, MCP tools, integrations) depends on
-//!   these and on nothing else of this crate: build it with `default-features = false`.
+//! * [`api`], [`rpc`] and [`bridge`] (always built): `call(Command)` and `view(Query)` as serde enums, the
+//!   [`NodeApi`] trait, the local JSON-RPC client, and a bridge's side of the node API. A face (TUI, GUI, MCP
+//!   tools, integrations) depends on these and on nothing else of this crate: build it with
+//!   `default-features = false`.
 //! * The device runtime (feature `runtime`, on by default): the device keys behind a [`keys::KeyStore`], one
 //!   endpoint, sync of followed spaces with verified receipts, the outbox in `node.db`, the views engine, the
 //!   supervisor seam for child roles, and the JSON-RPC server.
@@ -13,6 +14,7 @@
 //! so a whole team can be simulated in one process (`tests/sim.rs`).
 
 pub mod api;
+pub mod bridge;
 pub mod rpc;
 
 pub use api::{ClassApi, NodeApi, NodeError, ViewStream};

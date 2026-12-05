@@ -65,6 +65,8 @@ pub(crate) struct TalkItem {
     starting: bool,
     /// A session was started on it.
     pub started: bool,
+    /// A bridge claimed it (`TalkClaim`).
+    claimed: bool,
 }
 
 impl TalkItem {
@@ -96,6 +98,7 @@ impl TalkItem {
             replied: self.replied,
             task: self.task.clone(),
             started: self.started,
+            claimed: self.claimed,
         }
     }
 
@@ -193,6 +196,7 @@ impl TalkBox {
             task: None,
             starting: false,
             started: false,
+            claimed: false,
         });
         Ok(())
     }
@@ -287,6 +291,7 @@ impl TalkBox {
             task: None,
             starting: false,
             started: false,
+            claimed: false,
         });
         Ok(id)
     }
@@ -312,7 +317,7 @@ impl TalkBox {
                 item.level
             )));
         }
-        if item.started || item.starting {
+        if item.started || item.starting || item.claimed {
             return Err(NodeError::conflict(
                 "work on this request has started: a request starts at most one session",
             ));
@@ -324,6 +329,38 @@ impl TalkBox {
         }
         item.starting = true;
         Ok(item.clone())
+    }
+
+    /// Claims request `id` for a bridge (`TalkClaim`): a request for an agent that may run, which nothing has
+    /// taken yet (no claim, no work, no quote). Once.
+    fn claim(&mut self, id: &str) -> Result<(), NodeError> {
+        let item = self
+            .find_mut(id)
+            .ok_or_else(|| NodeError::not_found(format!("no message {id}")))?;
+        if item.message.kind != Kind::Request {
+            return Err(NodeError::invalid("only a request is claimed"));
+        }
+        if item.state != TalkState::Runnable {
+            return Err(NodeError::invalid(format!(
+                "the request is {}: only a request that may run is claimed",
+                state_name(item.state)
+            )));
+        }
+        if item.message.to.is_empty() {
+            return Err(NodeError::invalid(
+                "the request is for the front door: it routes it (TalkRoute) to an agent, which claims it",
+            ));
+        }
+        if item.claimed {
+            return Err(NodeError::conflict("the request is claimed already"));
+        }
+        if item.started || item.starting || !item.quotes.is_empty() {
+            return Err(NodeError::conflict(
+                "work on this request has started, or it was quoted",
+            ));
+        }
+        item.claimed = true;
+        Ok(())
     }
 
     /// Records the task `TalkWork` made for request `id`.
@@ -1016,7 +1053,7 @@ impl<T: Transport> Inner<T> {
                             state_name(item.state)
                         )));
                     }
-                    if item.started || item.starting {
+                    if item.started || item.starting || item.claimed {
                         return Err(NodeError::conflict("work on this request has started"));
                     }
                     let before = std::mem::replace(&mut item.message.to, agent);
@@ -1026,6 +1063,10 @@ impl<T: Transport> Inner<T> {
                     Ok(CallResult::Done)
                 })
             }
+            Command::TalkClaim { id } => self.talk_change(|t| {
+                t.claim(&id)?;
+                Ok(CallResult::Done)
+            }),
             Command::TalkAsk { about, text } => {
                 let text_ok = !text.trim().is_empty()
                     && text.len() <= MAX_ASK_BYTES
@@ -1361,6 +1402,46 @@ mod tests {
         t.work_done(&ok_id, true);
         assert!(t.claim_work(&ok_id).is_err());
         assert!(t.find(&ok_id).unwrap().row().started);
+    }
+
+    #[test]
+    fn a_bridge_claims_a_runnable_request_for_an_agent_once() {
+        let mut t = TalkBox::default();
+        let for_agent = |text: &str, auto_run: bool| {
+            let mut d = delivery(text, auto_run);
+            d.message.to = "echo".into();
+            d
+        };
+        let held = for_agent("held", false);
+        let held_id = held.message.id.clone();
+        put(&mut t, held);
+        let e = t.claim(&held_id).unwrap_err();
+        assert!(matches!(e, NodeError::Invalid { .. }), "{e:?}");
+
+        let front = delivery("for the front door", true);
+        let front_id = front.message.id.clone();
+        put(&mut t, front);
+        let e = t.claim(&front_id).unwrap_err();
+        assert!(matches!(e, NodeError::Invalid { .. }), "{e:?}");
+
+        let ok = for_agent("go", true);
+        let ok_id = ok.message.id.clone();
+        put(&mut t, ok);
+        t.claim(&ok_id).unwrap();
+        let e = t.claim(&ok_id).unwrap_err();
+        assert!(matches!(e, NodeError::Conflict { .. }), "{e:?}");
+        assert!(t.find(&ok_id).unwrap().row().claimed);
+        // claimed is in hand: no session starts on it, and it is not let go to make room
+        assert!(t.claim_work(&ok_id).is_err());
+        assert!(!t.find(&ok_id).unwrap().settled());
+
+        // work that started is not claimed
+        let worked = for_agent("worked", true);
+        let worked_id = worked.message.id.clone();
+        put(&mut t, worked);
+        t.claim_work(&worked_id).unwrap();
+        let e = t.claim(&worked_id).unwrap_err();
+        assert!(matches!(e, NodeError::Conflict { .. }), "{e:?}");
     }
 
     #[test]

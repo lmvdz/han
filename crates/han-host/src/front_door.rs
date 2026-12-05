@@ -209,6 +209,7 @@ mod tests {
             replied: false,
             task: None,
             started: false,
+            claimed: false,
         })
     }
 
