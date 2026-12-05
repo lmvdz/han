@@ -1,8 +1,11 @@
 //! `http_request`: one HTTPS request to an allow-listed host (`ExecConfig.http_hosts`). The executor resolves
 //! the name itself, refuses loopback, private, link-local, CGNAT, ULA, multicast and unspecified addresses
-//! (and IPv4-mapped forms of them), and connects to the address it checked. Redirects are not followed. No
-//! credential is added: credential headers in a plan are refused (a destination credential would come from
-//! the executor's configuration, none is configured yet). The response is summarised as status and size.
+//! (and IPv4-mapped forms of them), and connects to the address it checked. Redirects are not followed.
+//! Credential headers in a plan are refused: a host's credential comes from the executor's configuration
+//! ([`crate::HttpCredential`]), granted by its credential source for each request. A token is sent as
+//! `Authorization: Bearer`; a brokered handle has the source make the call; a refusal fails the request before
+//! anything is sent. A host with no credential configured gets none. The response is summarised as status and
+//! size.
 //!
 //! Plan: `{action: "http_request", target: <host>, args: {method, url, headers?, body?}}`.
 
@@ -13,7 +16,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::creds::{BrokeredCall, Grant, Scope};
 use crate::{Action, ActionCtx, ExecConfig, IdempotencyKey, Outcome, PlanError, plan_args};
+
+/// How long a request asks its credential to stay usable.
+const CREDENTIAL_TTL: Duration = Duration::from_secs(300);
 
 /// The action.
 pub struct HttpRequest;
@@ -154,6 +161,73 @@ impl Action for HttpRequest {
         let Ok(p) = parse_url(&a.url) else {
             return not_started("url".into());
         };
+        let granted = match ctx
+            .config
+            .http_credentials
+            .iter()
+            .find(|c| c.host.eq_ignore_ascii_case(&p.host))
+        {
+            None => None,
+            Some(c) => {
+                let Some(creds) = &ctx.credentials else {
+                    return not_started(format!(
+                        "credential: {} has a credential, and no credential source is configured",
+                        p.host
+                    ));
+                };
+                let resource = c.resource.clone().unwrap_or_else(|| p.host.clone());
+                let req = creds.request(
+                    &c.provider,
+                    Scope::new(resource, c.scope.iter().cloned()),
+                    &format!("http_request {}", p.host),
+                    CREDENTIAL_TTL,
+                    true,
+                );
+                match creds.grant(&req).await {
+                    Ok(g) if g.scope().covers(&req.scope) => Some((creds.clone(), g)),
+                    Ok(g) => {
+                        return not_started(format!(
+                            "credential: refused: granted {}, and the request needs {}",
+                            g.scope(),
+                            req.scope
+                        ));
+                    }
+                    Err(r) => return not_started(format!("credential: {r}")),
+                }
+            }
+        };
+        if let Some((creds, grant @ Grant::Brokered { .. })) = &granted {
+            if let Err(r) = creds.live(grant) {
+                return not_started(format!("credential: {r}"));
+            }
+            let call = BrokeredCall {
+                method: a.method.clone(),
+                url: a.url.clone(),
+                headers: a.headers.clone(),
+                body: a.body.clone(),
+            };
+            let source = creds.source().name();
+            return match creds.broker(grant, &call).await {
+                Ok(reply) => {
+                    let detail = format!(
+                        "HTTP {}, {} bytes from {} (brokered by the {source} source)",
+                        reply.status, reply.size, p.host
+                    );
+                    if (200..300).contains(&reply.status) {
+                        Outcome::Succeeded { detail }
+                    } else {
+                        Outcome::Failed {
+                            started: true,
+                            detail,
+                        }
+                    }
+                }
+                // the source may or may not have made the call
+                Err(r) => Outcome::Unknown {
+                    detail: format!("{}: brokered by the {source} source: {r}", p.host),
+                },
+            };
+        }
         let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((p.host.as_str(), p.port)).await
         {
             Ok(it) => it.collect(),
@@ -187,6 +261,12 @@ impl Action for HttpRequest {
         }
         if let Some(b) = a.body {
             req = req.body(b);
+        }
+        if let Some((creds, grant)) = &granted {
+            if let Err(r) = creds.live(grant) {
+                return not_started(format!("credential: {r}"));
+            }
+            req = req.bearer_auth(grant.secret().expose());
         }
         match req.send().await {
             Ok(resp) => {

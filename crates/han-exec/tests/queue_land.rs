@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::{EXEC, FakeNode, SPACE, TestClock};
 use han_exec::actions::QueueLand;
-use han_exec::github::GithubMinter;
+use han_exec::github::{GithubAccess, GithubMinter};
 use han_exec::{
     Action, ExecConfig, Executor, ExecutorConfig, IdempotencyKey, NeedsApproval, Queues,
     RepoTarget, Secret,
@@ -245,9 +245,11 @@ impl World {
                 gate: Arc::new(NeedsApproval),
                 config: Arc::new(self.config.clone()),
                 vcs: self.vcs.clone(),
-                github: Some(Arc::new(
-                    GithubMinter::from_token(Secret::new("test-token"), None).unwrap(),
-                )),
+                github: Some(Arc::new(GithubAccess::files(
+                    Arc::new(GithubMinter::from_token(Secret::new("test-token"), None).unwrap()),
+                    han_core::SigningKey::from_seed([0xe0; 32]).public_key(),
+                ))),
+                credentials: None,
                 state_dir: self.root.join("exec"),
                 stall_bound: Duration::from_secs(10),
             },

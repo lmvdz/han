@@ -866,6 +866,7 @@ impl Rig {
     }
 
     pub fn executor_with(&self, github: Option<Arc<han_exec::github::GithubMinter>>) -> Executor {
+        let github = github.map(github_access);
         Executor::open(
             ExecutorConfig {
                 actor: EXEC.into(),
@@ -873,6 +874,7 @@ impl Rig {
                 gate: Arc::new(NeedsApproval),
                 config: Arc::new(self.config.clone()),
                 vcs: Arc::new(self.vcs.clone()),
+                credentials: github.as_ref().map(|g| g.credentials().clone()),
                 github,
                 state_dir: self.dir.path().to_path_buf(),
                 stall_bound: Duration::from_secs(10),
@@ -882,6 +884,21 @@ impl Rig {
         )
         .unwrap()
     }
+}
+
+/// The key of the test executor's actor, which credentials are granted for.
+pub fn exec_key() -> han_core::SigningKey {
+    han_core::SigningKey::from_seed([0xe0; 32])
+}
+
+/// GitHub through the files source `minter`, for the test executor.
+pub fn github_access(
+    minter: Arc<han_exec::github::GithubMinter>,
+) -> Arc<han_exec::github::GithubAccess> {
+    Arc::new(han_exec::github::GithubAccess::files(
+        minter,
+        exec_key().public_key(),
+    ))
 }
 
 /// Runs a future; `None` if it does not finish in 300 ms (a "crash": the future is dropped).

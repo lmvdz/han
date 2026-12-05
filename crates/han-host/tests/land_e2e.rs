@@ -122,6 +122,7 @@ async fn a_session_lands_through_the_lane_and_is_pruned_when_it_confirms() {
             &ExecConfig {
                 repos: vec![repo],
                 http_hosts: Vec::new(),
+                http_credentials: Vec::new(),
                 branch_prefixes: vec!["han/".into()],
                 github: None,
                 test_allow_private_http: false,

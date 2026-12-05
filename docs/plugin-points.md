@@ -1,11 +1,12 @@
 # Plug-in points
 
-HAN has seven places where a part can be swapped for another without changing the protocol or the node: the
+HAN has eight places where a part can be swapped for another without changing the protocol or the node: the
 **harness** an agent runs in, the **effect kinds** the executor performs, the **payment rail** priced outcomes pay
 on, the **directory** cards are found in, the **relay** nodes meet through, the **compute provider** instances
-run on, and the **bridges** that let another agent system answer people's requests. For each one, this page gives
-the contract, where it lives in the code, the implementations that keep it, and the check that proves a new one
-does. A new implementation is done when its check passes. Nothing else in HAN names a particular implementation.
+run on, the **bridges** that let another agent system answer people's requests, and the **credential source** the
+executor's effects get their credentials from. For each one, this page gives the contract, where it lives in the
+code, the implementations that keep it, and the check that proves a new one does. A new implementation is done when
+its check passes. Nothing else in HAN names a particular implementation.
 
 | Point | Contract (code) | Implementations | Check |
 |---|---|---|---|
@@ -16,6 +17,7 @@ does. A new implementation is done when its check passes. Nothing else in HAN na
 | Relay | the iroh relay protocol, chosen by `RelayChoice` (the carrier's `quic.rs`) | n0's public relays (`RelayChoice::N0`), a team's own `iroh-relay` (`RelayChoice::Custom`, `deploy/relay`) | `dial_bench` through a named relay (docs/relay.md, "Measured") |
 | Compute provider | `han_cloud::ComputeProvider` + `Platform` (`crates/han-cloud/src/lib.rs`) | `Agent37` (hosted), `SshHost` (a Linux host of one's own); `Memory` for tests | `han_cloud::contract::check`, run live against both: `docs/reviews/round-2/contract-*.txt` |
 | Bridge | the node API's host-class connection (`call`, `view` on `role_endpoint(.., Host)`) with `TalkClaim`; `han_node::bridge` (`crates/han-node/src/bridge.rs`); `han bridge` and the node's runner (`apps/han/src/bridge.rs`) | `han_node::bridge::echo` (`han bridge echo`, the reference) | `han-node` `bridge_conformance::the_reference_bridge_conforms`; any program: `bridge_conformance::an_outside_bridge_conforms` with `HAN_BRIDGE_CMD` |
+| Credential source | `han_exec::creds::CredentialSource` (`crates/han-exec/src/creds/mod.rs`) | `files` (`GithubMinter`: a GitHub App's key file, a minting service, `HAN_GITHUB_TOKEN`), `cred` (`CredSource`, a Cred server) | `han_exec::creds::conformance::run`: `crates/han-exec/tests/creds.rs` |
 
 ## Harness
 
@@ -184,3 +186,43 @@ still a proposal (the Coven bridge, a UI over HAN) is in [bridges.md](bridges.md
   `the_reference_bridge_conforms` runs it against `echo`. For any other bridge:
   `HAN_BRIDGE_CMD="<program> <args>" cargo test -p han-node --test bridge_conformance -- --ignored` starts the
   program with the environment the node gives it.
+
+## Credential source
+
+Where the executor gets the credential an effect needs (a token to push to GitHub, to open a pull request, to
+call an HTTP API), instead of holding it itself.
+
+- **Contract.** `CredentialSource` (`crates/han-exec/src/creds/mod.rs`): `grant(GrantRequest)` answers a request
+  (`actor_key`, the HAN actor the credential is for; `provider`; `scope`, one resource and its actions such as
+  `o/r [contents:write]`; `purpose`, for the source's audit; `ttl`, the longest the effect needs it; `brokered`,
+  whether the effect can use a handle) with `Grant::Token { secret, expires, scope }`, `Grant::Brokered { handle,
+  expires, scope }` (the source makes the call: `broker(handle, call)`), or a `Refusal` with a printable reason.
+  Effects never call a source directly: `Credentials` asks it for the executor's actor and enforces the rules
+  below whatever the source does, and `GithubAccess` is GitHub as effects see it.
+- **Rules.** A grant never allows more than asked (a wider one is refused, not narrowed); it is not used past its
+  own expiry or `now + ttl`, and once expired it is refused and a new one is asked for; secrets are `Secret`s, so
+  no `Debug` or `Display` of a grant, a request, a refusal or a source shows one; a refusal blocks the effect
+  before anything is sent (`credential: refused by the <source> source: <reason>`). A source that authenticates as
+  the actor uses the actor's own Ed25519 key: Cred's agent `did:key` is derived from it (`did_key`), so there is
+  no second identity root.
+- **Implementations.**
+  - `files` (`han_exec::github::GithubMinter`, the default): an installation token per action from the GitHub App
+    whose key file the configuration names, a minting service's token (`--mint-url`), or the fixed token of
+    `HAN_GITHUB_TOKEN`. GitHub only, tokens only.
+  - `cred` (`han_exec::creds::cred::CredSource`): a [Cred](https://github.com/cred-ninja/sdk) server's
+    `POST /api/v1/delegate` with the deployment's agent token, the agent's `did:key`, a DPoP proof (RFC 9449) and a
+    `client_assertion` (RFC 7523) signed by the executor's key; a raw provider token for an effect that needs one
+    (`git push`; the server must allow raw tokens), a Delegation Token exercised through `POST /api/v1/use` for an
+    `http_request`. Scopes map to Cred's (`--cred-scope`); an answer naming any scope beyond the request is
+    refused. A GitHub token from Cred is a user's OAuth token: like `HAN_GITHUB_TOKEN`, its reach is set where it
+    was made (the user's consent and the agent's Permission), not per repository.
+- **Check.** `han_exec::creds::conformance::run(|wall| Subject { .. })`: grants within the request (directly and
+  for a narrower request) and refusals of what the source does not hold; expiry (refused at expiry, a new grant
+  after); no secret in any `Debug`/`Display`; a refused grant failing an `http_request` before it starts. Run in
+  `crates/han-exec/tests/creds.rs` for `files` (an App against a local GitHub token endpoint, a fixed token) and
+  for `cred` against a local fake of its API (raw and brokered), and with `-- --ignored` against a real Cred
+  server that `crates/han-exec/tests/cred_live.mjs` starts on loopback (`@credninja/server` 2.2.0).
+- **Choosing one.** `han exec --credentials <files|cred>` (or `HAN_CREDENTIALS`, default `files`). `cred` reads
+  `--cred-url` (`HAN_CRED_URL`, exactly the server's `REDIRECT_BASE_URI`), `--cred-user` (`HAN_CRED_USER`),
+  `--cred-app-client-id` (default `local`), `--cred-scope <provider>/<action>=<scope>[,…]` and the agent token in
+  `HAN_CRED_AGENT_TOKEN`. An `http_request` host's credential is configured in the executor's `http_credentials`.

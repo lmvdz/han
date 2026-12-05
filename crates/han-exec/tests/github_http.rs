@@ -303,7 +303,7 @@ async fn a_rerun_runs_the_failed_jobs_with_an_actions_token_and_poll_reads_the_n
     }));
     let api = mock_github(seen.clone()).await;
     let (_rig, minter) = github_rig(&api);
-    let checks = GithubChecks::new(minter);
+    let checks = GithubChecks::new(github_access(minter));
     let req = full_request();
     assert_eq!(
         checks.poll(&req).await.unwrap()[0].conclusion,
@@ -355,7 +355,7 @@ async fn a_fixed_token_reads_check_runs_and_the_job_of_a_rerun() {
     }));
     let api = mock_github(seen.clone()).await;
     let minter = Arc::new(GithubMinter::from_token(Secret::new(CANARY), Some(&api)).unwrap());
-    let checks = GithubChecks::new(minter);
+    let checks = GithubChecks::new(github_access(minter));
     let req = full_request();
     assert_eq!(checks.poll(&req).await.unwrap()[0].conclusion, "failure");
     assert!(checks.rerun(&req, &["full".into()]).await.unwrap());
@@ -393,7 +393,7 @@ async fn a_rerun_of_a_name_with_no_actions_run_asks_for_nothing() {
     }));
     let api = mock_github(seen.clone()).await;
     let (_rig, minter) = github_rig(&api);
-    let checks = GithubChecks::new(minter);
+    let checks = GithubChecks::new(github_access(minter));
     assert!(
         !checks
             .rerun(&full_request(), &["other".into()])

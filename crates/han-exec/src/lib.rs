@@ -12,14 +12,18 @@
 //!   after the commit it squash-rebased onto the target ref has passed the repository's [`Checks`].
 //! * [`Queues`]: the merge queues ([`han_queue`]) the deferred action `queue.land` ([`actions::QueueLand`]) feeds,
 //!   for a GitHub repository that has no merge queue of its own (`docs/merge-queue.md`).
-//! * [`github::GithubMinter`]: the single minter of GitHub installation tokens (SR-49): with a GitHub App, each
+//! * [`creds::CredentialSource`]: where the executor's credentials come from (a plug-in point): the `files` source
+//!   [`github::GithubMinter`], the single minter of GitHub installation tokens (SR-49): with a GitHub App, each
 //!   scoped to one repository and the permissions of one action (SR-67); from a minting service that holds the
 //!   App's key (`han exec --mint-url`), one repository's token per signed request; or the holder of one fixed
-//!   token read from `HAN_GITHUB_TOKEN`.
+//!   token read from `HAN_GITHUB_TOKEN`. Or the `cred` source [`creds::cred::CredSource`], a Cred server's
+//!   delegations to the executor's own key (`han exec --credentials cred`). [`creds::Credentials`] holds every
+//!   source to the contract; [`github::GithubAccess`] is GitHub as effects reach it.
 
 pub mod actions;
 pub mod checks;
 pub mod clock;
+pub mod creds;
 mod executor;
 pub mod gate;
 pub mod github;
@@ -136,9 +140,11 @@ pub struct ActionCtx {
     pub vcs: Arc<dyn han_vcs::Vcs>,
     /// Where the action may keep scratch state (a per-attempt directory under the executor's state).
     pub scratch: std::path::PathBuf,
-    /// The GitHub token minter, when a GitHub App, a minting service or a fixed token (`HAN_GITHUB_TOKEN`) is
-    /// configured.
-    pub github: Option<Arc<github::GithubMinter>>,
+    /// GitHub as effects reach it, when a credential source that grants GitHub tokens is configured.
+    pub github: Option<Arc<github::GithubAccess>>,
+    /// The executor's credentials, for effects other than GitHub's (an `http_request` to a host of
+    /// [`ExecConfig::http_credentials`]); `None` when no credential source is configured.
+    pub credentials: Option<Arc<creds::Credentials>>,
     /// The bytes of the plan's `argsBlob`, fetched from the space and checked against its hash and size
     /// before the action sees them (`None` when the plan has none, or after a restart, where only `lookup`
     /// runs).
@@ -226,6 +232,9 @@ pub struct ExecConfig {
     /// The GitHub App, when GitHub actions are configured.
     #[serde(default)]
     pub github: Option<GithubApp>,
+    /// The credential each `http_request` host is called with (default none: requests carry no credential).
+    #[serde(default)]
+    pub http_credentials: Vec<HttpCredential>,
     /// TEST ONLY: let `http_request` use `http://` and loopback or private destinations. Never read from a
     /// configuration file.
     #[serde(skip)]
@@ -433,6 +442,22 @@ pub struct GithubApp {
     pub api_base: Option<String>,
     /// Where the PEM private key is: a file path (the keychain loader lives in han-node).
     pub private_key: String,
+}
+
+/// The credential an `http_request` to one host is made with, granted by the executor's credential source for each
+/// request: a token is sent as `Authorization: Bearer`, a brokered handle has the source make the call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredential {
+    /// The host (one of [`ExecConfig::http_hosts`], compared case-insensitively).
+    pub host: String,
+    /// The provider the source grants for (`github`, or a provider name of the source such as a Cred service).
+    pub provider: String,
+    /// The resource the grant is for (default the host; a repository `owner/name` for a GitHub App's token).
+    #[serde(default)]
+    pub resource: Option<String>,
+    /// The actions the grant must allow (a GitHub permission `issues:write`, a provider's scope names).
+    pub scope: Vec<String>,
 }
 
 /// One kind of effect (PLAN §5). Actions are desired state: running one twice leaves the world as running it

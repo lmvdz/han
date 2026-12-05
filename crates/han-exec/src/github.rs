@@ -1,11 +1,13 @@
-//! The GitHub token minter (SR-49). With a GitHub App, han-exec alone holds the App's private key, signs the App
-//! JWT (RS256, with `ring`) and asks GitHub for an installation token scoped to **one repository** and **the
-//! permissions of one action** (SR-67). With a minting service ([`GithubMinter::from_remote`]) the App's key
-//! never reaches the executor: the executor asks the service for a token for one repository, signing the request
-//! with its own node key, and uses it until shortly before it expires. Tokens live in memory only ([`Secret`],
-//! SR-50).
+//! GitHub credentials. [`GithubMinter`] is the `files` credential source ([`crate::creds`], SR-49): with a GitHub
+//! App, han-exec alone holds the App's private key, signs the App JWT (RS256, with `ring`) and asks GitHub for an
+//! installation token scoped to **one repository** and **the permissions of one action** (SR-67). With a minting
+//! service ([`GithubMinter::from_remote`]) the App's key never reaches the executor: the executor asks the service
+//! for a token for one repository, signing the request with its own node key, and uses it until shortly before it
+//! expires. Tokens live in memory only ([`Secret`], SR-50). [`GithubAccess`] is how effects reach GitHub: tokens
+//! from whichever [`crate::creds::CredentialSource`] the executor runs with, checked by [`Credentials`].
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use crate::clock::{SystemWall, Wall};
+use crate::creds::{CredentialSource, Credentials, Grant, GrantRequest, Refusal, Scope};
 use crate::{GithubApp, Secret};
 
 /// Makes the App's JWT.
@@ -99,8 +102,12 @@ enum Source {
 }
 
 enum Minted {
-    /// A token, used again until `refresh_at` (Unix seconds).
-    Token { token: Secret, refresh_at: i64 },
+    /// A token, used again until `refresh_at` (Unix seconds); it expires at `expires`.
+    Token {
+        token: Secret,
+        refresh_at: i64,
+        expires: i64,
+    },
     /// A failure, answered again without asking until `until` (Unix seconds).
     Failed { why: String, until: i64 },
 }
@@ -204,6 +211,11 @@ impl GithubMinter {
         matches!(self.source, Source::Fixed(_))
     }
 
+    /// Where it reads the time.
+    pub fn wall(&self) -> Arc<dyn Wall> {
+        self.wall.clone()
+    }
+
     /// A minter that reads the App's private key from `app.private_key` (a PEM file).
     pub fn from_app(app: &GithubApp) -> Result<GithubMinter, String> {
         let pem = std::fs::read_to_string(&app.private_key)
@@ -214,22 +226,6 @@ impl GithubMinter {
     /// The API base.
     pub fn api_base(&self) -> &str {
         &self.api_base
-    }
-
-    /// A GitHub client whose installation token is scoped to `repo` (`owner/name`) and exactly `permissions`.
-    pub async fn client(
-        &self,
-        repo: &str,
-        permissions: &[(&str, &str)],
-    ) -> Result<octocrab::Octocrab, String> {
-        let token = self.token(repo, permissions).await?;
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        octocrab::Octocrab::builder()
-            .base_uri(self.api_base())
-            .map_err(|_| "bad API base".to_string())?
-            .personal_token(token.expose().to_owned())
-            .build()
-            .map_err(|_| "building the GitHub client failed".to_string())
     }
 
     /// The permissions the App's installation was granted, by name (`contents` → `write`), as GitHub lists them
@@ -277,48 +273,25 @@ impl GithubMinter {
     /// `permissions` (for example `[("contents", "write")]`); from a minting service, the repository's token
     /// (used again until shortly before it expires); with a fixed token, that token.
     pub async fn token(&self, repo: &str, permissions: &[(&str, &str)]) -> Result<Secret, String> {
-        let name = repo_name(repo)?;
-        match &self.source {
-            Source::Fixed(t) => Ok(t.clone()),
-            Source::App {
-                app_id,
-                installation_id,
-                jwt,
-            } => self
-                .mint_app(*app_id, *installation_id, jwt.as_ref(), name, permissions)
-                .await
-                .map(|(t, _)| t),
-            Source::Remote { url, key } => {
-                self.cached(repo.to_owned(), || self.mint_remote(url, key, repo))
-                    .await
-            }
-        }
+        self.token_until(repo, permissions).await.map(|(t, _)| t)
     }
 
-    /// A token for `repo` (`owner/name`) with `permissions` that may be used again until shortly before it
-    /// expires (what a long-lived user such as a merge queue asks for at every step): an App's installation
-    /// token is kept like a minting service's; a fixed token is that token.
-    pub async fn cached_token(
+    /// [`GithubMinter::token`] with the token's expiry (Unix seconds), when it has one.
+    async fn token_until(
         &self,
         repo: &str,
         permissions: &[(&str, &str)],
-    ) -> Result<Secret, String> {
+    ) -> Result<(Secret, Option<i64>), String> {
         let name = repo_name(repo)?;
         match &self.source {
-            Source::Fixed(t) => Ok(t.clone()),
+            Source::Fixed(t) => Ok((t.clone(), None)),
             Source::App {
                 app_id,
                 installation_id,
                 jwt,
             } => {
-                let mut key = repo.to_owned();
-                for (k, v) in permissions {
-                    key.push_str(&format!(" {k}:{v}"));
-                }
-                self.cached(key, || {
-                    self.mint_app(*app_id, *installation_id, jwt.as_ref(), name, permissions)
-                })
-                .await
+                self.mint_app(*app_id, *installation_id, jwt.as_ref(), name, permissions)
+                    .await
             }
             Source::Remote { url, key } => {
                 self.cached(repo.to_owned(), || self.mint_remote(url, key, repo))
@@ -333,7 +306,7 @@ impl GithubMinter {
 
     /// The token cached under `key`, or a new one from `mint`. Mints are one at a time, so concurrent callers
     /// share one request.
-    async fn cached<F, Fut>(&self, key: String, mint: F) -> Result<Secret, String>
+    async fn cached<F, Fut>(&self, key: String, mint: F) -> Result<(Secret, Option<i64>), String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Secret, Option<i64>), String>>,
@@ -341,24 +314,26 @@ impl GithubMinter {
         let mut cache = self.cache.lock().await;
         let now = self.wall.now_secs();
         match cache.get(&key) {
-            Some(Minted::Token { token, refresh_at }) if now < *refresh_at => {
-                return Ok(token.clone());
+            Some(Minted::Token {
+                token,
+                refresh_at,
+                expires,
+            }) if now < *refresh_at => {
+                return Ok((token.clone(), Some(*expires)));
             }
             Some(Minted::Failed { why, until }) if now < *until => return Err(why.clone()),
             _ => {}
         }
         match mint().await {
             Ok((token, expires_at)) => {
-                match expires_at
-                    .map(|e| e - REFRESH_BEFORE_SECS)
-                    .filter(|r| *r > now)
-                {
-                    Some(refresh_at) => {
+                match expires_at.filter(|e| e - REFRESH_BEFORE_SECS > now) {
+                    Some(expires) => {
                         cache.insert(
                             key,
                             Minted::Token {
                                 token: token.clone(),
-                                refresh_at,
+                                refresh_at: expires - REFRESH_BEFORE_SECS,
+                                expires,
                             },
                         );
                     }
@@ -366,7 +341,7 @@ impl GithubMinter {
                         cache.remove(&key);
                     }
                 }
-                Ok(token)
+                Ok((token, expires_at))
             }
             Err(why) => {
                 cache.insert(
@@ -485,6 +460,195 @@ impl GithubMinter {
             .and_then(rfc3339_secs)
             .ok_or_else(|| "token response has no RFC 3339 expires_at".to_string())?;
         Ok((token, Some(expires_at)))
+    }
+}
+
+impl fmt::Debug for GithubMinter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let source = match &self.source {
+            Source::App { app_id, .. } => format!("App {app_id}"),
+            Source::Fixed(_) => "fixed token".into(),
+            Source::Remote { url, .. } => format!("minting service {url}"),
+        };
+        f.debug_struct("GithubMinter")
+            .field("source", &source)
+            .field("api_base", &self.api_base)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `files` credential source: GitHub tokens from the App's key file, a minting service, or the fixed token
+/// of [`TOKEN_ENV`]. It grants only `github` credentials, as tokens; an App's token carries exactly the asked
+/// permissions, and a fixed or service token is granted for the asked scope (its own scope was set where it was
+/// made). A grant without an expiry of its own expires after the request's `ttl`.
+#[async_trait::async_trait]
+impl CredentialSource for GithubMinter {
+    fn name(&self) -> &'static str {
+        "files"
+    }
+
+    async fn grant(&self, req: &GrantRequest) -> Result<Grant, Refusal> {
+        if req.provider != "github" {
+            return Err(Refusal::new(format!(
+                "the files source holds only GitHub credentials, not {}",
+                req.provider
+            )));
+        }
+        let mut permissions = Vec::with_capacity(req.scope.actions.len());
+        for action in &req.scope.actions {
+            let (k, v) = action
+                .split_once(':')
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .ok_or_else(|| {
+                    Refusal::new(format!(
+                        "{action:?} is not a GitHub permission (<name>:<level>)"
+                    ))
+                })?;
+            permissions.push((k, v));
+        }
+        let (secret, expires) = self
+            .token_until(&req.scope.resource, &permissions)
+            .await
+            .map_err(Refusal::new)?;
+        let ttl = i64::try_from(req.ttl.as_secs()).unwrap_or(i64::MAX);
+        Ok(Grant::Token {
+            secret,
+            expires: expires.unwrap_or_else(|| self.wall.now_secs().saturating_add(ttl)),
+            scope: req.scope.clone(),
+        })
+    }
+}
+
+/// How long a GitHub effect asks its token to stay usable (GitHub's installation tokens live an hour).
+pub const TOKEN_TTL: Duration = Duration::from_secs(3600);
+
+/// GitHub as effects reach it: tokens from the executor's [`Credentials`] (provider `github`, one repository and
+/// the permissions of one action per grant), at an API base.
+pub struct GithubAccess {
+    creds: Arc<Credentials>,
+    api_base: String,
+    fixed: bool,
+}
+
+impl fmt::Debug for GithubAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GithubAccess")
+            .field("creds", &self.creds)
+            .field("api_base", &self.api_base)
+            .field("fixed", &self.fixed)
+            .finish()
+    }
+}
+
+impl GithubAccess {
+    /// GitHub through `creds`, at `api_base` (default [`GITHUB_API`]). `fixed`: its tokens are not minted per
+    /// action (a fixed token, or a user's OAuth token from a broker), so checks are read through check runs.
+    pub fn new(creds: Arc<Credentials>, api_base: Option<&str>, fixed: bool) -> GithubAccess {
+        GithubAccess {
+            creds,
+            api_base: api_base
+                .unwrap_or(GITHUB_API)
+                .trim_end_matches('/')
+                .to_owned(),
+            fixed,
+        }
+    }
+
+    /// GitHub through the `files` source `minter`, for the executor whose key is `actor`, on the minter's clock and
+    /// API base.
+    pub fn files(minter: Arc<GithubMinter>, actor: han_core::PublicKey) -> GithubAccess {
+        let wall = minter.wall();
+        let api_base = minter.api_base().to_owned();
+        let fixed = minter.is_fixed();
+        GithubAccess::new(
+            Arc::new(Credentials::new(minter, actor, wall)),
+            Some(&api_base),
+            fixed,
+        )
+    }
+
+    /// The credentials it asks.
+    pub fn credentials(&self) -> &Arc<Credentials> {
+        &self.creds
+    }
+
+    /// The API base.
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    /// Whether its tokens are not minted per action (see [`GithubAccess::new`]).
+    pub fn is_fixed(&self) -> bool {
+        self.fixed
+    }
+
+    fn request(&self, repo: &str, permissions: &[(&str, &str)], purpose: &str) -> GrantRequest {
+        self.creds.request(
+            "github",
+            Scope::github(repo, permissions),
+            purpose,
+            TOKEN_TTL,
+            false,
+        )
+    }
+
+    /// The token of a checked grant that allows everything `req` asked (a narrower one would fail at GitHub).
+    fn token_of(
+        &self,
+        req: &GrantRequest,
+        grant: Result<Grant, Refusal>,
+    ) -> Result<Secret, String> {
+        let grant = grant.map_err(|r| r.to_string())?;
+        if !grant.scope().covers(&req.scope) {
+            return Err(format!(
+                "refused: the {} source granted {}, and {} needs {}",
+                self.creds.source().name(),
+                grant.scope(),
+                req.purpose,
+                req.scope
+            ));
+        }
+        Ok(grant.secret().clone())
+    }
+
+    /// A token for `repo` (`owner/name`) with exactly `permissions`, for `purpose` (the effect and target).
+    pub async fn token(
+        &self,
+        repo: &str,
+        permissions: &[(&str, &str)],
+        purpose: &str,
+    ) -> Result<Secret, String> {
+        let req = self.request(repo, permissions, purpose);
+        self.token_of(&req, self.creds.grant(&req).await)
+    }
+
+    /// Like [`GithubAccess::token`], used again until shortly before it expires (what a long-lived user such as a
+    /// merge queue asks for at every step; [`Credentials::reusable`]).
+    pub async fn cached_token(
+        &self,
+        repo: &str,
+        permissions: &[(&str, &str)],
+        purpose: &str,
+    ) -> Result<Secret, String> {
+        let req = self.request(repo, permissions, purpose);
+        self.token_of(&req, self.creds.reusable(&req).await)
+    }
+
+    /// A GitHub client whose token is scoped to `repo` (`owner/name`) and exactly `permissions`.
+    pub async fn client(
+        &self,
+        repo: &str,
+        permissions: &[(&str, &str)],
+        purpose: &str,
+    ) -> Result<octocrab::Octocrab, String> {
+        let token = self.token(repo, permissions, purpose).await?;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        octocrab::Octocrab::builder()
+            .base_uri(self.api_base())
+            .map_err(|_| "bad API base".to_string())?
+            .personal_token(token.expose().to_owned())
+            .build()
+            .map_err(|_| "building the GitHub client failed".to_string())
     }
 }
 

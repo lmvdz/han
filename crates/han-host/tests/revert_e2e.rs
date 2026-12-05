@@ -242,6 +242,7 @@ async fn a_tier_1_culprit_is_reverted_through_the_real_node_with_no_person() {
     let config = ExecConfig {
         repos: vec![repo],
         http_hosts: Vec::new(),
+        http_credentials: Vec::new(),
         branch_prefixes: vec!["han/".into()],
         github: None,
         test_allow_private_http: false,
@@ -255,6 +256,7 @@ async fn a_tier_1_culprit_is_reverted_through_the_real_node_with_no_person() {
                 config: Arc::new(config),
                 vcs: vcs.clone(),
                 github: None,
+                credentials: None,
                 state_dir: root.join("exec-state"),
                 stall_bound: Duration::from_secs(10),
             },

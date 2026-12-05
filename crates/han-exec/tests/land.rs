@@ -144,6 +144,7 @@ impl World {
             vcs: self.vcs.clone(),
             scratch: self.work.join(".git").join("scratch"),
             github: None,
+            credentials: None,
             args_blob: blob.then(|| Arc::new(self.bundle())),
             lane: lane.map(|(onto, commit)| LaneInstruction {
                 onto: onto.into(),

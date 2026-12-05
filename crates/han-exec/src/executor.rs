@@ -52,9 +52,10 @@ pub struct ExecutorConfig {
     pub config: Arc<ExecConfig>,
     /// The version-control backend.
     pub vcs: Arc<dyn han_vcs::Vcs>,
-    /// The GitHub token minter, when a GitHub App, a minting service or a fixed token (`HAN_GITHUB_TOKEN`) is
-    /// configured.
-    pub github: Option<Arc<crate::github::GithubMinter>>,
+    /// GitHub as effects reach it, when the credential source grants GitHub tokens.
+    pub github: Option<Arc<crate::github::GithubAccess>>,
+    /// The executor's credentials (the configured credential source), for effects other than GitHub's.
+    pub credentials: Option<Arc<crate::creds::Credentials>>,
     /// The state directory (ledger, lock, scratch).
     pub state_dir: std::path::PathBuf,
     /// `stallBound` (X-04), 10 s by the spec.
@@ -192,7 +193,7 @@ impl Executor {
         &self.cfg.actor
     }
 
-    pub(crate) fn github(&self) -> Option<&Arc<crate::github::GithubMinter>> {
+    pub(crate) fn github(&self) -> Option<&Arc<crate::github::GithubAccess>> {
         self.cfg.github.as_ref()
     }
 
@@ -250,6 +251,7 @@ impl Executor {
             vcs: Arc::clone(&self.cfg.vcs),
             scratch,
             github: self.cfg.github.clone(),
+            credentials: self.cfg.credentials.clone(),
             args_blob: None,
             lane: None,
         }

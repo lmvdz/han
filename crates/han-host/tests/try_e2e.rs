@@ -199,6 +199,7 @@ async fn a_red_try_steers_the_agent_and_a_green_one_succeeds_with_nothing_landed
     let config = ExecConfig {
         repos: vec![repo.clone()],
         http_hosts: Vec::new(),
+        http_credentials: Vec::new(),
         branch_prefixes: vec!["han/".into()],
         github: None,
         test_allow_private_http: false,
@@ -212,6 +213,7 @@ async fn a_red_try_steers_the_agent_and_a_green_one_succeeds_with_nothing_landed
                 config: Arc::new(config.clone()),
                 vcs: Arc::new(GitVcs::new(root.join("exec-store"))),
                 github: None,
+                credentials: None,
                 state_dir: root.join("exec-state"),
                 stall_bound: Duration::from_secs(10),
             },
