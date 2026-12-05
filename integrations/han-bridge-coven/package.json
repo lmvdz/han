@@ -1,0 +1,21 @@
+{
+  "name": "han-bridge-coven",
+  "version": "0.1.0",
+  "description": "A HAN bridge: runnable HAN requests for a card become sessions in the person's local Coven daemon",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "han-bridge-coven": "bin/han-bridge-coven.js"
+  },
+  "exports": {
+    ".": "./src/bridge.js",
+    "./coven": "./src/coven.js",
+    "./neutral": "./src/neutral.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
