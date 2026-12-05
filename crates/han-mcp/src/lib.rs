@@ -41,8 +41,13 @@
 //! (the state the person or the trust book gave a request, the level's effect gate, the hold on the rail), and
 //! the front door has no `propose`: work that leads to an outside effect runs in a session the space's Policy
 //! governs.
+//!
+//! [`serve_person`] is a third server, not a [`Toolset`]: the person's own MCP server for the harness they work
+//! in (`han mcp`), which messages other people by `@@name` over the person's node as a face
+//! ([`PERSON_TOOL_NAMES`]).
 
 mod front_door;
+mod person;
 mod tools;
 
 use std::sync::Arc;
@@ -54,6 +59,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use front_door::{Work, front_door_tool_list, work_by_task, work_query};
+pub use person::{
+    CONTACTS_URI, Connect, INBOX_URI, PERSON_INSTRUCTIONS, PERSON_TOOL_NAMES, PersonTools, SETUP_URL,
+    invite_prompt, render_arrivals,
+    person_tool_list, serve_person, serve_person_stdio,
+};
 pub use tools::{HanTools, tool_list};
 
 /// The MCP names of the team tools, in the order they are listed. A snapshot test pins this list (SR-29).

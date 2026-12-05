@@ -45,6 +45,21 @@ const MAX_RATE_ENTRIES: usize = 65_536;
 /// as the person's node knows: [`han_trust::TrustBook::decide`]'s `in_group`.
 pub type Groups = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Checks an `introduce` message from `peer` (the node id its connection proved) that names `actor` and the
+/// `secret` of a contact invite: when the invite is valid, the person's node makes `peer` a contact (and hands
+/// han-talk the new book) before answering `Ok`, so the introduction is then judged at that contact's level.
+pub type Introductions = Arc<dyn Fn(&str, &str, &str) -> Result<(), Refusal> + Send + Sync>;
+
+/// Introductions per minute one node may make: a stranger guessing at invite secrets is bounded by it.
+const INTRODUCTIONS_PER_MINUTE: u32 = 10;
+
+fn no_introductions(_: &str, _: &str, _: &str) -> Result<(), Refusal> {
+    Err(Refusal::new(
+        "denied",
+        "this node takes no contact invites",
+    ))
+}
+
 /// A message a node took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
@@ -91,6 +106,8 @@ struct Inner<T: Transport> {
     sink: Arc<dyn Sink>,
     /// The current minute, for the rate windows.
     minute: Minute,
+    /// Checks the contact invites `introduce` messages use (by default, none).
+    introductions: RwLock<Introductions>,
 }
 
 /// A node's side of `han-talk/1`: it accepts messages and sends them.
@@ -138,6 +155,7 @@ impl<T: Transport> Talk<T> {
             }),
             sink,
             minute,
+            introductions: RwLock::new(Arc::new(no_introductions)),
         });
         let accept = tokio::spawn(accept_loop(Arc::clone(&inner)));
         Talk { inner, accept }
@@ -159,6 +177,15 @@ impl<T: Transport> Talk<T> {
             .book
             .write()
             .unwrap_or_else(PoisonError::into_inner) = book;
+    }
+
+    /// Replaces how `introduce` messages are checked (by default every one is refused).
+    pub fn set_introductions(&self, introductions: Introductions) {
+        *self
+            .inner
+            .introductions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = introductions;
     }
 
     /// Replaces the group predicate (by default nobody shares a group): the book's `group` level goes to the
@@ -266,6 +293,19 @@ fn take<T: Transport>(inner: &Inner<T>, peer: &str, text: &str) -> Result<Accept
     let env = read_request(text)?;
     if let Some(why) = env.message.verdict() {
         return Err(Refusal::new("invalid", why));
+    }
+    if env.message.kind == Kind::Introduce {
+        admit_rate(inner, peer, INTRODUCTIONS_PER_MINUTE, true)?;
+        let introduce = inner
+            .introductions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        introduce(
+            peer,
+            &env.message.text,
+            env.message.invite.as_deref().unwrap_or_default(),
+        )?;
     }
     let (decision, run, rate, effects) = {
         let book = inner.book.read().unwrap_or_else(PoisonError::into_inner);

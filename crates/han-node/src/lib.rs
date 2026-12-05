@@ -42,6 +42,8 @@ pub mod supervisor;
 #[cfg(feature = "runtime")]
 mod sync;
 #[cfg(feature = "runtime")]
+mod contact_invite;
+#[cfg(feature = "runtime")]
 mod talk;
 #[cfg(feature = "runtime")]
 pub mod timeline;

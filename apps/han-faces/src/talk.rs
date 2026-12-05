@@ -72,6 +72,7 @@ fn state(s: TalkState) -> &'static str {
         TalkState::Declined => "declined",
         TalkState::Reply => "reply",
         TalkState::Ask => "ask",
+        TalkState::Joined => "joined",
     }
 }
 

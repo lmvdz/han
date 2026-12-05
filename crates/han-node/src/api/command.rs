@@ -531,6 +531,30 @@ pub enum Command {
     },
     /// The trust book: levels, own devices, contacts and the level an invite gives.
     TrustBookGet,
+    /// Makes a contact invite (`han1contact.…`), with no home: whoever uses it (`ContactJoin`) while it is valid
+    /// becomes a contact at the book's invite level, on the node id their connection proves, and this person
+    /// becomes theirs. The text carries this node's actor, node id, relays and a secret.
+    ContactInvite {
+        /// Seconds the invite lives (default 7 days, at most 30 days).
+        #[serde(default)]
+        #[ts(optional)]
+        ttl_secs: Option<u64>,
+        /// How many people may use it (default 1, at most 100).
+        #[serde(default)]
+        #[ts(optional)]
+        uses: Option<u32>,
+    },
+    /// Uses a contact invite: makes its sender a contact at the book's invite level, then introduces this node
+    /// to theirs over `han-talk/1` with the invite's secret, so they make this person a contact too.
+    ContactJoin {
+        /// The invite text (`han1contact.…`).
+        ticket: String,
+    },
+    /// Sets the level a contact made by an invite starts at (a level the book has).
+    InviteLevelSet {
+        /// The level.
+        level: String,
+    },
     /// Sends a request to another person's node, with no home in between (`han-talk/1`). Their node judges it by
     /// the level its book puts this node at: it refuses it (`denied`), holds it for the person, or lets the
     /// addressed agent start on it.
@@ -809,6 +833,9 @@ impl Command {
             | Command::ContactSet { .. }
             | Command::LevelSet { .. }
             | Command::TrustBookGet
+            | Command::ContactInvite { .. }
+            | Command::ContactJoin { .. }
+            | Command::InviteLevelSet { .. }
             // what the person shows of their agents, and where
             | Command::CardPublish { .. }
             | Command::CardRemove { .. }
@@ -875,7 +902,10 @@ impl Command {
             | Command::SessionInput { .. }
             // raising a peer's level lets their requests start work here on their own
             | Command::ContactSet { .. }
-            | Command::LevelSet { .. } => true,
+            | Command::LevelSet { .. }
+            | Command::ContactInvite { .. }
+            | Command::ContactJoin { .. }
+            | Command::InviteLevelSet { .. } => true,
             // a home given by ticket is pinned (its node and receipt keys become the trust anchor of its
             // server), which is `HomePin` by another door
             Command::SpaceCreate { home, .. } | Command::SpaceFollow { home, .. } => {
@@ -1022,6 +1052,13 @@ pub enum CallResult {
     Status {
         /// The item's number on the session's stream.
         n: u64,
+    },
+    /// A contact was made by a contact invite (`ContactJoin`).
+    Contact {
+        /// Their actor, as this person's book files them.
+        actor: String,
+        /// The node id of their device.
+        node: String,
     },
     /// The trust book (`TrustBookGet`).
     TrustBook {

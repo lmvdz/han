@@ -89,6 +89,9 @@ pub enum TalkState {
     /// A question the person's front door asks the person (`TalkAsk`): nothing to run, nothing sent to anyone.
     /// `in_reply_to` names the message it is about.
     Ask,
+    /// Someone used one of the person's contact invites (`ContactInvite`) and is now a contact: the text is
+    /// their actor. Nothing to run.
+    Joined,
 }
 
 /// What a message quotes, or the terms a request accepts.

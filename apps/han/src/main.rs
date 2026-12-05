@@ -18,9 +18,12 @@ mod exec;
 mod executor;
 mod gate;
 mod harness;
+mod home_dir;
+mod hook;
 mod homecmd;
 mod host;
 mod keys;
+mod mcp;
 mod node;
 mod replay;
 mod review;
@@ -35,6 +38,7 @@ mod service;
 mod setup;
 mod shutdown;
 mod tui;
+mod up;
 mod update;
 
 use clap::{Parser, Subcommand};
@@ -52,6 +56,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Set yourself up on this machine in one go: your node (started at logon), your coding harnesses (Claude
+    /// Code, Codex, omp) and, with `--join`, a teammate. Safe to run again.
+    Up(up::UpArgs),
+    /// Make a contact invite for a teammate (`han join` or `han up --join` on their side), from the running node.
+    Invite(up::InviteArgs),
+    /// Use a teammate's contact invite on the running node: you become each other's contacts.
+    Join(up::JoinArgs),
+    /// Your own MCP server on stdio, for the coding harness you work in: `@@name` messages, your inbox, your
+    /// contacts and invites, over the running node.
+    Mcp(mcp::McpArgs),
+    /// For a coding harness's prompt hook: prints the HAN messages that arrived since the last time (`han up`
+    /// registers it in Claude Code), so they reach the agent with the next prompt.
+    Hook(hook::HookArgs),
     /// Set up a local home and your person node, then open the terminal setup flow. Safe to resume.
     Setup(setup::SetupArgs),
     /// Run the daemon of this device: keys, endpoint, sync, views, and the node API on a local pipe.
@@ -160,6 +177,11 @@ async fn run(cli: Cli) {
         .with_writer(std::io::stderr)
         .init();
     let result = match cli.command {
+        Cmd::Up(a) => Box::pin(up::up(a)).await,
+        Cmd::Invite(a) => up::invite(a).await,
+        Cmd::Join(a) => up::join(a).await,
+        Cmd::Mcp(a) => mcp::run(a).await,
+        Cmd::Hook(a) => hook::run(a).await,
         Cmd::Setup(a) => Box::pin(setup::run(a)).await,
         Cmd::Node(a) => node::run(*a).await,
         Cmd::Board(a) => han_faces::board::run(a).await,

@@ -21,7 +21,7 @@ arguments, class and answer: `PayCapture` moves money and needs the person (Face
 a provider may send it (Agent), so a single `Pay { op }` would need the class to depend on a field and hide the
 difference from the type. Variants that differ only in a preset are merged instead (see the last section).
 
-## Commands (60)
+## Commands (63)
 
 ### Spaces, homes and membership
 
@@ -89,6 +89,9 @@ difference from the type. Variants that differ only in a preset are merged inste
 | `ContactSet` | Face | Puts a contact in the trust book at a level. |
 | `LevelSet` | Face | Adds or changes a level of the trust book. |
 | `TrustBookGet` | Face | Reads the whole trust book (levels, own devices, contacts). |
+| `ContactInvite` | Face | Makes a contact invite (`han1contact.…`) with no home: whoever uses it becomes a contact at the book's invite level. |
+| `ContactJoin` | Face | Uses a contact invite: files the inviter, then introduces this node to theirs with the invite's secret so they file this person too. |
+| `InviteLevelSet` | Face | Sets the level a contact made by an invite starts at. |
 | `TalkSend` | Face / Agent | Sends a request to another person's node. With `terms` it accepts a quote and holds its price, so it is Face; without, an agent may ask another person's agent (Agent). |
 | `TalkAccept` | Face | Accepts a held request: the person lets it run. |
 | `TalkDecline` | Face | Declines a held request and tells the sender. |

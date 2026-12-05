@@ -12,7 +12,8 @@ rmcp = { version = "=3.5.1", default-features = false, features = ["server"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# `io-std`: `han mcp` serves the person's tools on stdin and stdout.
+tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 
 [lints]

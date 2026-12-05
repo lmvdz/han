@@ -26,6 +26,8 @@ han-cards = { path = "../../crates/han-cards", version = "0.1.0" }
 han-cloud = { path = "../../crates/han-cloud", version = "0.1.0" }
 han-exec = { path = "../../crates/han-exec", version = "0.1.0" }
 han-host = { path = "../../crates/han-host", version = "0.1.0" }
+# `han mcp`: the person's own MCP server for their coding harness.
+han-mcp = { path = "../../crates/han-mcp", version = "0.1.0" }
 han-pay = { path = "../../crates/han-pay", version = "0.1.0" }
 han-faces = { path = "../han-faces", version = "0.1.0" }
 han-tui = { path = "../han-tui", version = "0.1.0" }

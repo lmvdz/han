@@ -115,7 +115,7 @@ impl TalkItem {
     fn settled(&self) -> bool {
         !self.starting
             && match self.state {
-                TalkState::Reply | TalkState::Declined => true,
+                TalkState::Reply | TalkState::Declined | TalkState::Joined => true,
                 TalkState::Runnable => self.started || (self.replied && self.quotes.is_empty()),
                 TalkState::Held | TalkState::Ask => false,
             }
@@ -175,6 +175,7 @@ impl TalkBox {
             Kind::Reply => TalkState::Reply,
             Kind::Request if d.auto_run || self.accepts_quote(&d) => TalkState::Runnable,
             Kind::Request => TalkState::Held,
+            Kind::Introduce => TalkState::Joined,
         };
         self.push(TalkItem {
             n: 0,
@@ -267,6 +268,7 @@ impl TalkBox {
             in_reply_to: about,
             terms: None,
             deadline: None,
+            invite: None,
         };
         let id = message.id.clone();
         self.push(TalkItem {
@@ -498,6 +500,7 @@ fn state_name(s: TalkState) -> &'static str {
         TalkState::Declined => "declined",
         TalkState::Reply => "a reply",
         TalkState::Ask => "a question for the person",
+        TalkState::Joined => "joined",
     }
 }
 
@@ -709,7 +712,7 @@ impl<T: Transport> Inner<T> {
 
     /// Sends `message` to the first of `targets` that takes it. A node that cannot be reached is skipped; a
     /// refusal is the answer (another device of the same person judges by the same book).
-    async fn talk_to(
+    pub(crate) async fn talk_to(
         &self,
         targets: &[NodeAddr],
         message: &Message,
@@ -857,6 +860,9 @@ impl<T: Transport> Inner<T> {
                 })?;
                 Ok(CallResult::Done)
             }
+            Command::ContactInvite { ttl_secs, uses } => self.contact_invite(ttl_secs, uses),
+            Command::ContactJoin { ticket } => self.contact_join(&ticket).await,
+            Command::InviteLevelSet { level } => self.invite_level_set(&level),
             Command::TrustBookGet => Ok(CallResult::TrustBook {
                 book: book_info(&self.book(), self.groups.nodes()),
             }),

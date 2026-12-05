@@ -766,6 +766,15 @@ impl<T: Transport> Node<T> {
             cards,
             groups,
         });
+        if let Some(t) = &inner.talk {
+            let weak = Arc::downgrade(&inner);
+            t.set_introductions(Arc::new(move |peer: &str, actor: &str, secret: &str| {
+                let inner = weak.upgrade().ok_or_else(|| {
+                    han_talk::Refusal::new("busy", "this node is stopping")
+                })?;
+                inner.introduce(peer, actor, secret)
+            }));
+        }
         let node = Node { inner };
         let pinned: Vec<HomeTicket> = node
             .inner
@@ -2493,6 +2502,9 @@ impl<T: Transport> Node<T> {
             cmd @ (Command::ContactSet { .. }
             | Command::LevelSet { .. }
             | Command::TrustBookGet
+            | Command::ContactInvite { .. }
+            | Command::ContactJoin { .. }
+            | Command::InviteLevelSet { .. }
             | Command::TalkSend { .. }
             | Command::TalkAccept { .. }
             | Command::TalkDecline { .. }

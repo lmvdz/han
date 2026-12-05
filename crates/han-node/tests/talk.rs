@@ -630,3 +630,79 @@ fn shows(rows: &[Row], kept: &[String]) -> (usize, bool, bool) {
     let dropped = rows.iter().any(|r| matches!(r, Row::TalkDropped(_)));
     (public, all_kept, dropped)
 }
+
+/// A contact invite makes two people with no home anywhere contacts of each other, each at their own invite
+/// level: the inviter's view shows who joined, requests run both ways without anyone accepting them, and a used-up
+/// invite admits nobody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contact_invite_makes_two_people_contacts_of_each_other() {
+    let dir = temp_dir("invite");
+    let talk = MemNetwork::default();
+    let alice = homeless(&dir, &talk, ALICE, 1);
+    let bob = homeless(&dir, &talk, BOB, 2);
+    let carol = homeless(&dir, &talk, "@carol:c.example", 3);
+    for node in [&alice, &bob, &carol] {
+        call(
+            node,
+            Command::InviteLevelSet {
+                level: "trusted".into(),
+            },
+        )
+        .await;
+    }
+    let mut alice_inbox = Watched::open(&alice, talk_view());
+    let CallResult::Ticket { text: ticket } = call(
+        &alice,
+        Command::ContactInvite {
+            ttl_secs: None,
+            uses: None,
+        },
+    )
+    .await
+    else {
+        panic!("no ticket")
+    };
+    assert!(ticket.starts_with("han1contact."), "{ticket}");
+
+    let joined = call(
+        &bob,
+        Command::ContactJoin {
+            ticket: ticket.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        joined,
+        CallResult::Contact {
+            actor: ALICE.into(),
+            node: pubkey(1),
+        }
+    );
+    until("bob joined at alice's", || {
+        alice_inbox.rows().iter().any(|r| {
+            matches!(r, Row::Talk(t) if t.state == TalkState::Joined && t.actor.as_deref() == Some(BOB))
+        })
+    })
+    .await;
+    for (node, other, their_node) in [(&alice, BOB, pubkey(2)), (&bob, ALICE, pubkey(1))] {
+        let CallResult::TrustBook { book } = call(node, Command::TrustBookGet).await else {
+            panic!("no book")
+        };
+        let c = book.contacts.iter().find(|c| c.actor == other).unwrap();
+        assert_eq!((c.level.as_str(), c.nodes.clone()), ("trusted", vec![their_node]));
+    }
+    let (_, held) = send(&bob, ALICE, "can you review PR 12?").await.unwrap();
+    assert!(!held, "a trusted contact's request runs on its own");
+    let (_, held) = send(&alice, BOB, "on it").await.unwrap();
+    assert!(!held);
+
+    let used_up = carol
+        .call(Command::ContactJoin { ticket })
+        .await
+        .unwrap_err();
+    assert_eq!(used_up.code(), "denied", "{used_up}");
+    let CallResult::TrustBook { book } = call(&carol, Command::TrustBookGet).await else {
+        panic!("no book")
+    };
+    assert!(book.contacts.is_empty(), "a refused join leaves the book as it was");
+}

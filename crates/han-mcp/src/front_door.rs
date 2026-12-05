@@ -313,6 +313,7 @@ fn state_name(s: TalkState) -> &'static str {
         TalkState::Declined => "declined",
         TalkState::Reply => "reply",
         TalkState::Ask => "ask",
+        TalkState::Joined => "joined",
     }
 }
 
@@ -543,7 +544,7 @@ impl HanTools {
                     // not started yet, or its work ended and nothing was delivered
                     TalkState::Runnable => !r.started || (!r.replied && work_ended(work_of(r))),
                     TalkState::Reply => r.terms.is_some(),
-                    TalkState::Declined | TalkState::Ask => false,
+                    TalkState::Declined | TalkState::Ask | TalkState::Joined => false,
                 };
                 let mut keep: Vec<&TalkRow> = rows.iter().filter(|r| all || pending(r)).collect();
                 let skip = keep.len().saturating_sub(limit as usize);

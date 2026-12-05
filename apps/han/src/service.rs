@@ -1,10 +1,12 @@
-//! `han node install-service` and `han node status`: the node as a per-user background service that starts at
-//! logon, with no admin rights.
+//! `han node install-service`, `han up` and `han node status`: the node as a per-user background service that
+//! starts at logon, with no admin rights.
 //!
 //! * Windows: a scheduled task `HAN Node` for the current user, triggered at logon (`Register-ScheduledTask`
 //!   works for your own tasks without elevation), restarted if it fails.
 //! * Linux: a systemd user unit `han-node.service` in `~/.config/systemd/user`. For it to run without a login
 //!   session, an admin runs `loginctl enable-linger <user>` once.
+//! * macOS: a LaunchAgent `net.han.node` in `~/Library/LaunchAgents`, loaded with `launchctl bootstrap
+//!   gui/<uid>`, restarted if it fails; it logs to `node.log` in the node's data directory.
 
 use han_proc::NoWindow as _;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,9 @@ pub const TASK_NAME: &str = "HAN Node";
 
 /// The systemd user unit's name.
 pub const UNIT_NAME: &str = "han-node.service";
+
+/// The launchd label of the macOS LaunchAgent.
+pub const LAUNCHD_LABEL: &str = "net.han.node";
 
 /// What the service runs: `<exe> node <args>`.
 pub struct Spec {
@@ -102,6 +107,111 @@ fn run(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("{program}: {e}"))
 }
 
+/// Escapes text for a plist `<string>`.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Where the node logs under launchd: `node.log` in its `--data` directory, when the arguments name one.
+fn launchd_log(spec: &Spec) -> Option<PathBuf> {
+    let i = spec.args.iter().position(|a| a == "--data")?;
+    spec.args.get(i + 1).map(|d| Path::new(d).join("node.log"))
+}
+
+/// The text of the macOS LaunchAgent.
+pub fn plist_text(spec: &Spec) -> String {
+    let args = std::iter::once(spec.exe.to_string_lossy().into_owned())
+        .chain(std::iter::once("node".to_owned()))
+        .chain(spec.args.iter().cloned())
+        .map(|a| format!("    <string>{}</string>\n", xml_escape(&a)))
+        .collect::<String>();
+    let log = launchd_log(spec)
+        .map(|l| {
+            let l = xml_escape(&l.to_string_lossy());
+            format!(
+                "  <key>StandardOutPath</key>\n  <string>{l}</string>\n  \
+                 <key>StandardErrorPath</key>\n  <string>{l}</string>\n"
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n  \
+         <key>Label</key>\n  <string>{LAUNCHD_LABEL}</string>\n  \
+         <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n  \
+         <key>RunAtLoad</key>\n  <true/>\n  \
+         <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n  \
+         <key>ProcessType</key>\n  <string>Background</string>\n\
+         {log}</dict>\n</plist>\n"
+    )
+}
+
+/// Where the LaunchAgent goes.
+pub fn plist_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist")))
+}
+
+/// The launchd domain of the current user's GUI session: `gui/<uid>`.
+fn gui_domain() -> Result<String, String> {
+    let out = run("id", &["-u"])?;
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || uid.is_empty() {
+        return Err("id -u: no user id".into());
+    }
+    Ok(format!("gui/{uid}"))
+}
+
+/// Writes the LaunchAgent and, with `start`, (re)loads it so launchd starts the node now.
+fn launchd_install(spec: &Spec, start: bool, dry_run: bool) -> Result<String, String> {
+    let text = plist_text(spec);
+    if dry_run {
+        return Ok(text);
+    }
+    let path = plist_path()?;
+    for dir in [path.parent(), launchd_log(spec).as_deref().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+    {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if start {
+        let domain = gui_domain()?;
+        // An older copy may be loaded: unload it first (an error here only means there was none).
+        let _ = run("launchctl", &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
+        let plist = path.to_string_lossy();
+        let mut tries = 0;
+        loop {
+            let out = run("launchctl", &["bootstrap", &domain, &plist])?;
+            if out.status.success() {
+                break;
+            }
+            // `bootout` finishes asynchronously; `bootstrap` fails until it has.
+            tries += 1;
+            if tries == 10 {
+                return Err(format!(
+                    "launchctl bootstrap {domain} {plist}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    Ok(format!(
+        "{} installed; launchd starts the node at login{}",
+        path.display(),
+        if start { " (started now)" } else { "" }
+    ))
+}
+
 /// Installs the service for the current user. With `dry_run` it only returns what it would do.
 pub fn install(
     spec: &Spec,
@@ -158,8 +268,10 @@ pub fn install(
             "{} installed; it starts with your session (for a headless runner an admin runs `loginctl enable-linger $USER` once)",
             path.display()
         ))
+    } else if cfg!(target_os = "macos") {
+        launchd_install(spec, start, dry_run)
     } else {
-        Err("install-service is for Windows and Linux".into())
+        Err("install-service is for Windows, Linux and macOS".into())
     }
 }
 
@@ -178,6 +290,13 @@ pub fn uninstall() -> Result<String, String> {
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
         }
+    } else if cfg!(target_os = "macos") {
+        let path = plist_path()?;
+        if let Ok(domain) = gui_domain() {
+            let _ = run("launchctl", &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
+        }
+        let _ = std::fs::remove_file(&path);
+        Ok(format!("{} removed", path.display()))
     } else {
         let _ = run("systemctl", &["--user", "disable", "--now", UNIT_NAME]);
         let path = unit_path()?;
@@ -200,6 +319,21 @@ pub fn service_state() -> String {
                 String::from_utf8_lossy(&o.stdout).trim()
             ),
             _ => format!("no scheduled task \"{TASK_NAME}\" (han node install-service)"),
+        }
+    } else if cfg!(target_os = "macos") {
+        let Ok(domain) = gui_domain() else {
+            return "launchctl is not available".into();
+        };
+        match run("launchctl", &["print", &format!("{domain}/{LAUNCHD_LABEL}")]) {
+            Ok(o) if o.status.success() => {
+                let out = String::from_utf8_lossy(&o.stdout);
+                let state = out
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("state = "))
+                    .unwrap_or("loaded");
+                format!("LaunchAgent {LAUNCHD_LABEL}: {state}")
+            }
+            _ => format!("no LaunchAgent {LAUNCHD_LABEL} (han node install-service)"),
         }
     } else {
         match run("systemctl", &["--user", "is-active", UNIT_NAME]) {
@@ -287,5 +421,29 @@ mod tests {
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("User="), "a user unit runs as its user");
         assert_eq!(unit_quote("50%"), "50%%");
+    }
+
+    #[test]
+    fn the_launch_agent_restarts_the_node_logs_to_its_data_and_escapes_its_args() {
+        let p = plist_text(&Spec {
+            exe: PathBuf::from("/Applications/han & co/han"),
+            args: vec![
+                "--actor".into(),
+                "@l:p2p.han.arpa".into(),
+                "--data".into(),
+                "/Users/l/han <me>".into(),
+            ],
+        });
+        assert!(
+            p.contains(
+                "    <string>/Applications/han &amp; co/han</string>\n    <string>node</string>\n"
+            ),
+            "{p}"
+        );
+        let log = Path::new("/Users/l/han <me>").join("node.log");
+        let log = xml_escape(&log.to_string_lossy());
+        assert!(p.contains(&format!("<key>StandardOutPath</key>\n  <string>{log}</string>")), "{p}");
+        assert!(p.contains("<key>SuccessfulExit</key>\n    <false/>"));
+        assert!(p.contains(&format!("<string>{LAUNCHD_LABEL}</string>")));
     }
 }

@@ -23,6 +23,9 @@ pub enum Kind {
     Request,
     /// Answers a request (`inReplyTo`): a result, a quote, a refusal.
     Reply,
+    /// Introduces the sender with a contact invite the receiver made (`invite`): the text is the sender's
+    /// actor. The receiver checks the invite and, if it is valid, makes the sender a contact.
+    Introduce,
 }
 
 /// What an outcome costs and when it is due, when a message quotes or accepts one.
@@ -61,6 +64,9 @@ pub struct Message {
     /// When the sender stops waiting, in seconds since the epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<i64>,
+    /// The secret of the contact invite an `introduce` message uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
 }
 
 /// A request frame.
@@ -130,7 +136,8 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
+    /// A refusal with `code` (`invalid`, `denied`, `limit` or `busy`) and a reason for people.
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
         Refusal {
             code: code.to_owned(),
             message: message.into(),
@@ -161,6 +168,7 @@ impl Message {
             in_reply_to: None,
             terms: None,
             deadline: None,
+            invite: None,
         }
     }
 
@@ -174,6 +182,21 @@ impl Message {
             in_reply_to: Some(request.id.clone()),
             terms: None,
             deadline: None,
+            invite: None,
+        }
+    }
+
+    /// Introduces `actor` (the sender) with the secret of a contact invite the receiver made.
+    pub fn introduce(actor: &str, invite: &str) -> Self {
+        Message {
+            id: new_id(),
+            kind: Kind::Introduce,
+            to: String::new(),
+            text: actor.to_owned(),
+            in_reply_to: None,
+            terms: None,
+            deadline: None,
+            invite: Some(invite.to_owned()),
         }
     }
 
@@ -190,12 +213,22 @@ impl Message {
         if !to_ok {
             return Some("to: an agent's name or empty");
         }
+        let introduce_ok = match (self.kind, &self.invite) {
+            (Kind::Introduce, Some(secret)) => {
+                id_ok(secret) && han_core::grammar::is_actor_id(&self.text)
+            }
+            (Kind::Introduce, None) => false,
+            (_, invite) => invite.is_none(),
+        };
+        if !introduce_ok {
+            return Some("invite: an introduce message carries its invite's secret and its sender's actor");
+        }
         if self.text.trim().is_empty() || self.text.len() > MAX_TEXT_BYTES || !text_ok(&self.text) {
             return Some("text: 1 to 60 KiB, no control characters");
         }
         match (self.kind, &self.in_reply_to) {
             (Kind::Reply, Some(r)) if id_ok(r) => {}
-            (Kind::Request, None) => {}
+            (Kind::Request | Kind::Introduce, None) => {}
             (Kind::Request, Some(r)) if id_ok(r) => {} // a request may answer a reply: accepting a quote
             _ => return Some("inReplyTo: a reply names its request"),
         }

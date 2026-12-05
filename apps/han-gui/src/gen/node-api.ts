@@ -656,7 +656,23 @@ name: string,
 /**
  * What a peer at it may do.
  */
-level: TrustLevel, } | { "type": "trust_book_get" } | { "type": "talk_send", 
+level: TrustLevel, } | { "type": "trust_book_get" } | { "type": "contact_invite", 
+/**
+ * Seconds the invite lives (default 7 days, at most 30 days).
+ */
+ttl_secs?: number, 
+/**
+ * How many people may use it (default 1, at most 100).
+ */
+uses?: number, } | { "type": "contact_join", 
+/**
+ * The invite text (`han1contact.…`).
+ */
+ticket: string, } | { "type": "invite_level_set", 
+/**
+ * The level.
+ */
+level: string, } | { "type": "talk_send", 
 /**
  * A contact's actor (their devices are tried in order) or a node id.
  */
@@ -910,7 +926,15 @@ media_type: string, } | { "type": "status",
 /**
  * The item's number on the session's stream.
  */
-n: number, } | { "type": "trust_book", 
+n: number, } | { "type": "contact", 
+/**
+ * Their actor, as this person's book files them.
+ */
+actor: string, 
+/**
+ * The node id of their device.
+ */
+node: string, } | { "type": "trust_book", 
 /**
  * The book.
  */
@@ -3103,7 +3127,7 @@ invite_level: string,
  */
 fellows: Array<string>, };
 
-export type TalkState = "held" | "runnable" | "declined" | "reply" | "ask";
+export type TalkState = "held" | "runnable" | "declined" | "reply" | "ask" | "joined";
 
 export type TalkTerms = { 
 /**

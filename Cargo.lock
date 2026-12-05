@@ -1955,6 +1955,7 @@ dependencies = [
  "han-exec",
  "han-faces",
  "han-host",
+ "han-mcp",
  "han-net",
  "han-node",
  "han-pay",

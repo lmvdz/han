@@ -38,6 +38,14 @@ Semantic gates and risk tiers (P-17) are implemented; the optional tier-1 machin
 - the broader in-flight query and landing designs beyond the implemented lane;
 - verified beta acceptance: fresh-user timing and the multi-person, two-week dogfood with its authorization audit remain unverified. Recorded Codex trials include manual approval and a [Trusted team automatic landing](docs/reviews/trusted-landing-2026-10-20.md); these do not establish the broader acceptance targets.
 
+## `@@name` from any coding agent (proof of concept)
+
+Tell your coding agent *"Set up HAN: https://github.com/lmvdz/han/blob/feat/at-at/docs/agent-setup.md"*, or run
+`han up` yourself. It makes your identity, starts HAN at logon, and adds HAN to Claude Code, Codex and omp.
+`han invite` prints one line for a teammate to paste to their agent; after that, `@@them <message>` in any session
+reaches them and their agents, directly between your machines (no server; an iroh relay only helps the two meet).
+This proof of concept trusts invited people fully: their requests may start work without you accepting them.
+
 ## Try it
 
 Build the binaries. The Rust toolchain is pinned by `rust-toolchain.toml`.
