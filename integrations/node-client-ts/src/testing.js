@@ -141,7 +141,7 @@ export async function startFakeTalkNode({ endpoint, rows = [] } = {}) {
     replies: [],
     asks: [],
     claims: [],
-    /** Set to lose the next claim's acknowledgement: the claim lands, then the connection drops. */
+    /** Set to lose the next claim's answer: the claim lands, the caller gets `unavailable`. */
     loseNextClaimAck: false,
     row: (id) => talk.find((r) => r.id === id),
     addRow,
@@ -205,9 +205,9 @@ export async function startFakeTalkNode({ endpoint, rows = [] } = {}) {
           model.claims.push(cmd.id);
           update(cmd.id, { claimed: true });
           if (model.loseNextClaimAck) {
+            // as the node's conformance recorder does: the claim lands, its answer is lost on the way back
             model.loseNextClaimAck = false;
-            conn.socket.destroy();
-            return undefined;
+            throw new FakeNodeError('unavailable', 'the connection was lost');
           }
           return { type: 'done' };
         }
@@ -216,7 +216,7 @@ export async function startFakeTalkNode({ endpoint, rows = [] } = {}) {
           if (row.state === 'reply' || row.state === 'ask' || row.state === 'joined') {
             throw new FakeNodeError('invalid', `message ${cmd.id} is not a request`);
           }
-          model.replies.push({ id: cmd.id, text: cmd.text });
+          model.replies.push({ id: cmd.id, text: cmd.text, at: Date.now() });
           update(cmd.id, { replied: true });
           return { type: 'talk_sent', id: `out-${++nextMsg}`, held: false };
         }

@@ -32,7 +32,7 @@ export declare const FACE_COMMANDS: Set<string>;
 
 export interface FakeTalkNode extends FakeNode {
   rows: TalkRow[];
-  replies: { id: string; text: string }[];
+  replies: { id: string; text: string; at: number }[];
   asks: { about?: string; text: string }[];
   claims: string[];
   calls: Command[];
