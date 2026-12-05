@@ -115,7 +115,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ needs.plan.outputs.tag }}"
-          gh release create "$tag" --repo "${{ github.repository }}" --title "$tag" --notes "Release $tag. Verify downloads against the .sha256 files." --verify-tag artifacts/*
+          # the local builds' artifacts carry their target/distrib tree: upload the files, not the directories
+          mapfile -t files < <(find artifacts -type f ! -name '*dist-manifest.json')
+          gh release create "$tag" --repo "${{ github.repository }}" --title "$tag" --notes "Release $tag. Verify downloads against the .sha256 files." --verify-tag "${files[@]}"
 
   # TODO(maintainer, needs secrets): publish the Homebrew formula to the tap.
   #   1. Create github.com/lmvdz/homebrew-tap.
