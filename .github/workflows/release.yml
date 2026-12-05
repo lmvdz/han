@@ -1,7 +1,7 @@
 name: release
 
 # Releases are cut by pushing a tag such as v0.1.0 (a maintainer does that; nothing here creates tags).
-# Built with cargo-dist (dist-workspace.toml): archives, a shell installer, a Homebrew formula and an MSI.
+# Built with cargo-dist (dist-workspace.toml): archives, shell and PowerShell installers and a Homebrew formula.
 # Never runs on pull requests. See docs/release.md.
 on:
   push:

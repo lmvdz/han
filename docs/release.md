@@ -19,7 +19,7 @@ Every action is pinned to a full commit SHA with its version in a trailing comme
 
 1. Set the workspace version in `Cargo.toml` (`[workspace.package] version`) and the matching `version = "..."` in the `workspace.dependencies` path entries; merge.
 2. `git tag v0.X.Y && git push origin v0.X.Y`. The `plan` job fails if the tag does not match the crate version.
-3. `release.yml` builds the archives (`.tar.xz` on Unix, `.zip` on Windows, with `.sha256` files), the shell installer, the Homebrew formula and the MSI, and creates the GitHub Release.
+3. `release.yml` builds the archives (`.tar.xz` on Unix, `.zip` on Windows, with `.sha256` files), the shell and PowerShell installers and the Homebrew formula, and creates the GitHub Release.
 
 Targets (`dist-workspace.toml`): x86_64 and aarch64 Linux (the aarch64 build runs natively on `ubuntu-24.04-arm`, no cross-compiling), x86_64 and aarch64 macOS, x86_64 Windows. Windows aarch64 is left out until there is a reason to ship it. Try a plan locally with `cargo install cargo-dist --locked` and `dist plan`.
 
