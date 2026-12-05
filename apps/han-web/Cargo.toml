@@ -15,7 +15,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap.workspace = true
 getrandom.workspace = true
 # A face: the node API types and the JSON-RPC client only, never the runtime (PLAN section 4).
-han-node = { path = "../../crates/han-node", version = "0.1.0", default-features = false }
+han-node = { path = "../../crates/han-node", version = "0.1.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,8 +29,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 # The tests bridge to a real in-process node (crates/han-node/tests/common) on the passkey backend.
 han-core.workspace = true
 han-net.workspace = true
-han-node = { path = "../../crates/han-node", version = "0.1.0" }
-han-presence = { path = "../../crates/han-presence", version = "0.1.0", features = ["test-doubles"] }
+han-node = { path = "../../crates/han-node", version = "0.1.1" }
+han-presence = { path = "../../crates/han-presence", version = "0.1.1", features = ["test-doubles"] }
 han-seq.workspace = true
 p256.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

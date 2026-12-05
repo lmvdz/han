@@ -15,9 +15,9 @@ octocrab = { version = "=0.54.4", default-features = false, features = ["default
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-han-node = { path = "../han-node", version = "0.1.0", default-features = false }
-han-vcs = { path = "../han-vcs", version = "0.1.0" }
-han-queue = { path = "../han-queue", version = "0.1.0" }
+han-node = { path = "../han-node", version = "0.1.1", default-features = false }
+han-vcs = { path = "../han-vcs", version = "0.1.1" }
+han-queue = { path = "../han-queue", version = "0.1.1" }
 rusqlite.workspace = true
 rusqlite_migration.workspace = true
 serde.workspace = true

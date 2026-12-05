@@ -22,18 +22,18 @@ han-node.workspace = true
 han-registry.workspace = true
 han-seq.workspace = true
 # `han directory serve`: a public directory of agent cards.
-han-cards = { path = "../../crates/han-cards", version = "0.1.0" }
-han-cloud = { path = "../../crates/han-cloud", version = "0.1.0" }
-han-exec = { path = "../../crates/han-exec", version = "0.1.0" }
-han-host = { path = "../../crates/han-host", version = "0.1.0" }
+han-cards = { path = "../../crates/han-cards", version = "0.1.1" }
+han-cloud = { path = "../../crates/han-cloud", version = "0.1.1" }
+han-exec = { path = "../../crates/han-exec", version = "0.1.1" }
+han-host = { path = "../../crates/han-host", version = "0.1.1" }
 # `han mcp`: the person's own MCP server for their coding harness.
-han-mcp = { path = "../../crates/han-mcp", version = "0.1.0" }
-han-pay = { path = "../../crates/han-pay", version = "0.1.0" }
-han-faces = { path = "../han-faces", version = "0.1.0" }
-han-tui = { path = "../han-tui", version = "0.1.0" }
-han-web = { path = "../han-web", version = "0.1.0" }
-han-vcs = { path = "../../crates/han-vcs", version = "0.1.0" }
-han-review = { path = "../../crates/han-review", version = "0.1.0" }
+han-mcp = { path = "../../crates/han-mcp", version = "0.1.1" }
+han-pay = { path = "../../crates/han-pay", version = "0.1.1" }
+han-faces = { path = "../han-faces", version = "0.1.1" }
+han-tui = { path = "../han-tui", version = "0.1.1" }
+han-web = { path = "../han-web", version = "0.1.1" }
+han-vcs = { path = "../../crates/han-vcs", version = "0.1.1" }
+han-review = { path = "../../crates/han-review", version = "0.1.1" }
 getrandom.workspace = true
 interprocess = { version = "2.4", features = ["tokio"] }
 serde.workspace = true
@@ -45,7 +45,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-han-cloud = { path = "../../crates/han-cloud", version = "0.1.0", features = ["memory"] }
+han-cloud = { path = "../../crates/han-cloud", version = "0.1.1", features = ["memory"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

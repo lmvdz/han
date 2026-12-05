@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 # A face: the node API types and the JSON-RPC client only, never the runtime (crates/han-node/tests/layering.rs).
-han-node = { path = "../../crates/han-node", version = "0.1.0", default-features = false }
+han-node = { path = "../../crates/han-node", version = "0.1.1", default-features = false }
 ratatui = "0.30"
 serde.workspace = true
 serde_json.workspace = true

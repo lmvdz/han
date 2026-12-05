@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 async-trait = "0.1"
-han-vcs = { path = "../han-vcs", version = "0.1.0" }
+han-vcs = { path = "../han-vcs", version = "0.1.1" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rusqlite.workspace = true
 rusqlite_migration.workspace = true

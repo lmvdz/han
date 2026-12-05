@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/lmvdz/han"
@@ -42,12 +42,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-han-core = { path = "crates/han-core", version = "0.1.0" }
-han-proc = { path = "crates/han-proc", version = "0.1.0" }
-han-seq = { path = "crates/han-seq", version = "0.1.0" }
-han-net = { path = "crates/han-net", version = "0.1.0" }
-han-node = { path = "crates/han-node", version = "0.1.0" }
-han-registry = { path = "crates/han-registry", version = "0.1.0" }
+han-core = { path = "crates/han-core", version = "0.1.1" }
+han-proc = { path = "crates/han-proc", version = "0.1.1" }
+han-seq = { path = "crates/han-seq", version = "0.1.1" }
+han-net = { path = "crates/han-net", version = "0.1.1" }
+han-node = { path = "crates/han-node", version = "0.1.1" }
+han-registry = { path = "crates/han-registry", version = "0.1.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 rusqlite_migration = "2"

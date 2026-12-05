@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "han"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "clap",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "han-cards"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "han-core",
  "han-net",
@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "han-cloud"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "han-proc",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "han-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "han-exec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "han-faces"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "han-node",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "han-github"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "han-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "han-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "han-core",
  "han-net",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "han-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "han-core",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "han-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-core",
  "getrandom 0.3.4",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "han-pay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "han-net",
  "rusqlite",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "han-presence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "han-core",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "han-proc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "windows-sys 0.61.2",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "han-queue"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "han-proc",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "han-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "han-review"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "han-core",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "han-seq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "han-core",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "han-talk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "han-core",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "han-timeline"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "han-core",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "han-trust"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2345,7 +2345,7 @@ dependencies = [
 
 [[package]]
 name = "han-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "han-node",
  "ratatui",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "han-vcs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "han-core",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "han-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",

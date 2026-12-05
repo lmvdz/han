@@ -43,14 +43,14 @@ tracing.workspace = true
 ts-rs = "12"
 
 han-core = { workspace = true, optional = true }
-han-cards = { path = "../han-cards", version = "0.1.0", optional = true }
+han-cards = { path = "../han-cards", version = "0.1.1", optional = true }
 han-net = { workspace = true, optional = true }
-han-pay = { path = "../han-pay", version = "0.1.0", optional = true }
-han-presence = { path = "../han-presence", version = "0.1.0", optional = true }
+han-pay = { path = "../han-pay", version = "0.1.1", optional = true }
+han-presence = { path = "../han-presence", version = "0.1.1", optional = true }
 han-seq = { workspace = true, optional = true }
-han-talk = { path = "../han-talk", version = "0.1.0", optional = true }
-han-timeline = { path = "../han-timeline", version = "0.1.0", optional = true }
-han-trust = { path = "../han-trust", version = "0.1.0", optional = true }
+han-talk = { path = "../han-talk", version = "0.1.1", optional = true }
+han-timeline = { path = "../han-timeline", version = "0.1.1", optional = true }
+han-trust = { path = "../han-trust", version = "0.1.1", optional = true }
 getrandom = { workspace = true, optional = true }
 keyring = { version = "4", optional = true }
 rusqlite = { workspace = true, optional = true }
@@ -63,10 +63,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", 
 
 [dev-dependencies]
 # The doubles that allow a prompt exist only for tests; a release build of the node never has them.
-han-presence = { path = "../han-presence", version = "0.1.0", features = ["test-doubles"] }
+han-presence = { path = "../han-presence", version = "0.1.1", features = ["test-doubles"] }
 # The terminal face is tested against a real in-process node (tests/tui.rs). A dev-dependency cycle is allowed:
 # han-tui depends on this crate without the runtime, and only tests depend on han-tui.
-han-tui = { path = "../../apps/han-tui", version = "0.1.0" }
+han-tui = { path = "../../apps/han-tui", version = "0.1.1" }
 rusqlite.workspace = true
 proptest = "1"
 tokio = { workspace = true, features = ["test-util"] }

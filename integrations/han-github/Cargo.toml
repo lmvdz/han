@@ -14,7 +14,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap.workspace = true
 base64.workspace = true
-han-node = { path = "../../crates/han-node", version = "0.1.0" }
+han-node = { path = "../../crates/han-node", version = "0.1.1" }
 octocrab = { version = "=0.54.4", default-features = false, features = ["default-client", "rustls", "rustls-ring", "tracing"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 ring = "0.17"
